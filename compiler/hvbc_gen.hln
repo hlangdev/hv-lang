@@ -1,0 +1,571 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# HVBC v0.0004 binary builder, disassembler, .note.hv manifest builder,
+# and ELF64 section inspector for `hvc inspect-bc`.
+
+import "std/binary" as binary
+import "std/hex" as hex
+import "std/fs" as fs
+import "runtime/hv_types" as hvt
+import "runtime/hv_blake3" as b3
+import "runtime/hv_verifier" as ver
+
+class HvbcBuilder
+  flags: U16
+  intents: Array[hvt.IntentDesc]
+  edges: Array[hvt.DcaEdge]
+  handlers: Array[hvt.HandlerEntry]
+  insns: Array[U32]
+  str_bytes: Array[U8]
+
+  def initialize(@flags: U16)
+    @intents = Array[hvt.IntentDesc].new()
+    @edges = Array[hvt.DcaEdge].new()
+    @handlers = Array[hvt.HandlerEntry].new()
+    @insns = Array[U32].new()
+    @str_bytes = Array[U8].new()
+  end
+
+  def add_string(s: String) -> U32
+    off = @str_bytes.len.to_u32
+    p = s.cstr
+    i: Usize = 0
+    while i < s.len
+      @str_bytes.push(p[i])
+      i += 1
+    end
+    @str_bytes.push(0)
+    off
+  end
+
+  def add_intent(desc: hvt.IntentDesc) -> Void
+    @intents.push(desc)
+  end
+
+  def add_edge(edge: hvt.DcaEdge) -> Void
+    @edges.push(edge)
+  end
+
+  def emit(insn: U32) -> U32
+    pc = @insns.len.to_u32
+    @insns.push(insn)
+    pc
+  end
+
+  def patch(pc: U32, insn: U32) -> Void
+    @insns[pc.to_usize] = insn
+  end
+
+  def current_pc() -> U32
+    @insns.len.to_u32
+  end
+
+  def add_handler(kind: hvt.EventKind, pc_start: U32, pc_end: U32) -> Void
+    h = hvt.HandlerEntry.zero()
+    h.event_kind = kind.to_u16
+    h.pc_start = pc_start
+    h.pc_end = pc_end
+    @handlers.push(h)
+  end
+
+  def push_u16(out: Array[U8], v: U16) -> Void
+    out.push((v & 0xFF).to_u8)
+    out.push(((v >> 8) & 0xFF).to_u8)
+  end
+
+  def push_u32(out: Array[U8], v: U32) -> Void
+    out.push((v & 0xFF).to_u8)
+    out.push(((v >> 8) & 0xFF).to_u8)
+    out.push(((v >> 16) & 0xFF).to_u8)
+    out.push(((v >> 24) & 0xFF).to_u8)
+  end
+
+  def push_u64(out: Array[U8], v: U64) -> Void
+    self.push_u32(out, (v & 0xFFFFFFFF).to_u32)
+    self.push_u32(out, ((v >> 32) & 0xFFFFFFFF).to_u32)
+  end
+
+  def finalize() -> Array[U8]
+    # Build payload bytes [32..end) first so we can hash them for blake3_prefix.
+    payload = Array[U8].new()
+    self.push_u32(payload, @intents.len.to_u32)
+
+    ii: Usize = 0
+    while ii < @intents.len
+      d = @intents[ii]
+      self.push_u32(payload, d.intent_id)
+      self.push_u32(payload, d.caps_mask)
+      self.push_u32(payload, d.max_ops)
+      self.push_u32(payload, d.egress_bytes_max)
+      self.push_u16(payload, d.max_entropy_delta_q8.to_u16)
+      payload.push(d.mode)
+      payload.push(d.auth)
+      self.push_u32(payload, d.label_off)
+      self.push_u32(payload, d.prefix_off)
+      self.push_u32(payload, d.net_allow_off)
+      ii += 1
+    end
+
+    ei: Usize = 0
+    while ei < @edges.len
+      e = @edges[ei]
+      self.push_u32(payload, e.intent_id)
+      self.push_u16(payload, e.state_current)
+      self.push_u16(payload, e.call_site_id)
+      self.push_u16(payload, e.cap_kind)
+      self.push_u16(payload, e.state_next)
+      self.push_u32(payload, e.flags)
+      ei += 1
+    end
+
+    hi: Usize = 0
+    while hi < @handlers.len
+      h = @handlers[hi]
+      self.push_u16(payload, h.event_kind)
+      self.push_u16(payload, h.reserved)
+      self.push_u32(payload, h.pc_start)
+      self.push_u32(payload, h.pc_end)
+      self.push_u32(payload, h.reserved2)
+      hi += 1
+    end
+
+    ci: Usize = 0
+    while ci < @insns.len
+      self.push_u32(payload, @insns[ci])
+      ci += 1
+    end
+
+    si: Usize = 0
+    while si < @str_bytes.len
+      payload.push(@str_bytes[si])
+      si += 1
+    end
+
+    prefix = b3.hash_prefix_u64(payload.as_slice)
+
+    out = Array[U8].new()
+    # Magic "HVBC"
+    out.push(72)
+    out.push(86)
+    out.push(66)
+    out.push(67)
+    self.push_u16(out, hvt.hvbc_version())
+    self.push_u16(out, @flags)
+    self.push_u32(out, @edges.len.to_u32)
+    self.push_u32(out, @handlers.len.to_u32)
+    self.push_u32(out, @insns.len.to_u32)
+    self.push_u32(out, @str_bytes.len.to_u32)
+    self.push_u64(out, prefix)
+
+    pi: Usize = 0
+    while pi < payload.len
+      out.push(payload[pi])
+      pi += 1
+    end
+    out
+  end
+end
+
+def build_note_hv(
+  source_bytes: Slice[U8],
+  hvbc_bytes: Slice[U8],
+  policy_flags: U16,
+  ffi_posture: U16,
+  attested: Bool
+) -> Array[U8]
+  src_hash = b3.hash(source_bytes)
+  bc_hash = b3.hash(hvbc_bytes)
+  out = Array[U8].new()
+  # Magic "HVNT"
+  out.push(72)
+  out.push(86)
+  out.push(78)
+  out.push(84)
+  ver_u16 = hvt.hvbc_version()
+  out.push((ver_u16 & 0xFF).to_u8)
+  out.push(((ver_u16 >> 8) & 0xFF).to_u8)
+  out.push((policy_flags & 0xFF).to_u8)
+  out.push(((policy_flags >> 8) & 0xFF).to_u8)
+  out.push((ffi_posture & 0xFF).to_u8)
+  out.push(((ffi_posture >> 8) & 0xFF).to_u8)
+  att_u16: U16 = 0
+  if attested
+    att_u16 = 1
+  end
+  out.push((att_u16 & 0xFF).to_u8)
+  out.push(((att_u16 >> 8) & 0xFF).to_u8)
+  # reserved U32
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  i: Usize = 0
+  while i < 32
+    out.push(src_hash[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    out.push(bc_hash[i])
+    i += 1
+  end
+  # Deterministic attestation commitment over (src_hash || bc_hash) when --attest is set.
+  sig_input = Array[U8].new()
+  i = 0
+  while i < 32
+    sig_input.push(src_hash[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    sig_input.push(bc_hash[i])
+    i += 1
+  end
+  sig_h = b3.hash(sig_input.as_slice)
+  i = 0
+  while i < 48
+    if attested and i < 32
+      out.push(sig_h[i])
+    else
+      out.push(0)
+    end
+    i += 1
+  end
+  out
+end
+
+def reg_name(r: U8) -> String
+  if r < 16
+    return "r#{r}"
+  end
+  "s#{r - 16}"
+end
+
+def event_kind_name(k: U16) -> String
+  if k == hvt.EventKind.ipc_burst.to_u16
+    return "Event.ipc_burst"
+  elsif k == hvt.EventKind.entropy_spike.to_u16
+    return "Event.entropy_spike"
+  elsif k == hvt.EventKind.residual_exceeded.to_u16
+    return "Event.residual_exceeded"
+  elsif k == hvt.EventKind.branch_budget_exceeded.to_u16
+    return "Event.branch_budget_exceeded"
+  elsif k == hvt.EventKind.intent_violation.to_u16
+    return "Event.intent_violation"
+  elsif k == hvt.EventKind.pre_commit.to_u16
+    return "Event.pre_commit"
+  end
+  "Event.unknown(#{k})"
+end
+
+def action_kind_name(k: U8) -> String
+  if k == hvt.ActionKind.allow.to_u8
+    return "Action.allow"
+  elsif k == hvt.ActionKind.throttle.to_u8
+    return "Action.throttle"
+  elsif k == hvt.ActionKind.degrade.to_u8
+    return "Action.degrade"
+  elsif k == hvt.ActionKind.step_up_auth.to_u8
+    return "Action.step_up_auth"
+  elsif k == hvt.ActionKind.revoke.to_u8
+    return "Action.revoke"
+  elsif k == hvt.ActionKind.abort.to_u8
+    return "Action.abort"
+  end
+  "Action.unknown(#{k})"
+end
+
+def cap_kind_name(k: U16) -> String
+  if k == hvt.Cap.fs_read.to_u16
+    return "Cap.fs_read"
+  elsif k == hvt.Cap.fs_write.to_u16
+    return "Cap.fs_write"
+  elsif k == hvt.Cap.fs_delete.to_u16
+    return "Cap.fs_delete"
+  elsif k == hvt.Cap.net_dial.to_u16
+    return "Cap.net_dial"
+  elsif k == hvt.Cap.net_listen.to_u16
+    return "Cap.net_listen"
+  elsif k == hvt.Cap.process_spawn.to_u16
+    return "Cap.process_spawn"
+  elsif k == hvt.Cap.crypto_sign.to_u16
+    return "Cap.crypto_sign"
+  elsif k == hvt.Cap.env_read.to_u16
+    return "Cap.env_read"
+  end
+  "Cap.unknown(#{k})"
+end
+
+def read_ro_str(img: Slice[U8], str_off: Usize, str_size: Usize, off: U32) -> String
+  if off == 0xFFFFFFFF or off.to_usize >= str_size
+    return ""
+  end
+  start = str_off + off.to_usize
+  stop = start
+  limit = str_off + str_size
+  while stop < limit and img[stop] != 0
+    stop += 1
+  end
+  img.slice(start, stop).to_string
+end
+
+def disasm_insn(img: Slice[U8], layout: Ptr[ver.HvbcLayout], insn: U32) -> String
+  op = ((insn >> 24) & 0xFF).to_u8
+  dst = ((insn >> 16) & 0xFF).to_u8
+  sa = ((insn >> 8) & 0xFF).to_u8
+  sb = (insn & 0xFF).to_u8
+  imm = (insn & 0xFFFF).to_u16
+  if op == hvt.HvbcOp.nop.to_u8
+    return "NOP"
+  elsif op == hvt.HvbcOp.mov.to_u8
+    return "MOV #{reg_name(dst)}, #{reg_name(sa)}"
+  elsif op == hvt.HvbcOp.load_i16.to_u8
+    return "LOAD_I16 #{reg_name(dst)}, #{imm}"
+  elsif op == hvt.HvbcOp.load_u16.to_u8
+    return "LOAD_U16 #{reg_name(dst)}, #{imm}"
+  elsif op == hvt.HvbcOp.shl_or_u16.to_u8
+    return "SHL_OR_U16 #{reg_name(dst)}, #{imm}"
+  elsif op == hvt.HvbcOp.add.to_u8
+    return "ADD #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.sub.to_u8
+    return "SUB #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.mul_q8.to_u8
+    return "MUL_Q8 #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.cmp_lt.to_u8
+    return "CMP_LT #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.cmp_le.to_u8
+    return "CMP_LE #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.cmp_gt.to_u8
+    return "CMP_GT #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.cmp_ge.to_u8
+    return "CMP_GE #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.cmp_eq.to_u8
+    return "CMP_EQ #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.cmp_ne.to_u8
+    return "CMP_NE #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.log_and.to_u8
+    return "AND #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.log_or.to_u8
+    return "OR #{reg_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.log_not.to_u8
+    return "NOT #{reg_name(dst)}, #{reg_name(sa)}"
+  elsif op == hvt.HvbcOp.jmp.to_u8
+    return "JMP +#{imm}"
+  elsif op == hvt.HvbcOp.jz.to_u8
+    return "JZ #{reg_name(dst)}, +#{imm}"
+  elsif op == hvt.HvbcOp.jnz.to_u8
+    return "JNZ #{reg_name(dst)}, +#{imm}"
+  elsif op == hvt.HvbcOp.jeq.to_u8
+    return "JEQ #{reg_name(dst)}, #{reg_name(sa)}, +#{sb}"
+  elsif op == hvt.HvbcOp.jgt.to_u8
+    return "JGT #{reg_name(dst)}, #{reg_name(sa)}, +#{sb}"
+  elsif op == hvt.HvbcOp.jge.to_u8
+    return "JGE #{reg_name(dst)}, #{reg_name(sa)}, +#{sb}"
+  elsif op == hvt.HvbcOp.ret_action.to_u8
+    return "RET_ACTION #{action_kind_name(dst)}, #{reg_name(sa)}, #{reg_name(sb)}"
+  elsif op == hvt.HvbcOp.ret_action_str.to_u8
+    s = read_ro_str(img, layout.str_off, layout.header.ro_str_size.to_usize, imm.to_u32)
+    return "RET_ACTION_STR #{action_kind_name(dst)}, \"#{s}\""
+  end
+  "UNKNOWN(0x#{op})"
+end
+
+# Extract a named section from a 64-bit little-endian ELF binary.
+def extract_elf64_section(bin: Slice[U8], target_name: String) -> Array[U8]?
+  if bin.len < 64
+    return nil
+  end
+  # ELF magic 0x7F 'E' 'L' 'F', class=2 (64-bit), data=1 (LE)
+  if bin[0] != 0x7F or bin[1] != 69 or bin[2] != 76 or bin[3] != 70
+    return nil
+  end
+  if bin[4] != 2 or bin[5] != 1
+    return nil
+  end
+  e_shoff = binary.get_u64_le(bin, 40).to_usize
+  e_shentsize = binary.get_u16_le(bin, 58).to_usize
+  e_shnum = binary.get_u16_le(bin, 60).to_usize
+  e_shstrndx = binary.get_u16_le(bin, 62).to_usize
+  if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum
+    return nil
+  end
+  if e_shoff + e_shnum * e_shentsize > bin.len
+    return nil
+  end
+
+  str_hdr = e_shoff + e_shstrndx * e_shentsize
+  shstr_off = binary.get_u64_le(bin, str_hdr + 24).to_usize
+  shstr_size = binary.get_u64_le(bin, str_hdr + 32).to_usize
+  if shstr_off + shstr_size > bin.len
+    return nil
+  end
+
+  i: Usize = 0
+  while i < e_shnum
+    sh = e_shoff + i * e_shentsize
+    name_off = binary.get_u32_le(bin, sh).to_usize
+    if name_off < shstr_size
+      ns = shstr_off + name_off
+      ne = ns
+      while ne < shstr_off + shstr_size and bin[ne] != 0
+        ne += 1
+      end
+      sname = bin.slice(ns, ne).to_string
+      if sname == target_name
+        sec_off = binary.get_u64_le(bin, sh + 24).to_usize
+        sec_size = binary.get_u64_le(bin, sh + 32).to_usize
+        if sec_off + sec_size <= bin.len
+          res = Array[U8].new()
+          k: Usize = 0
+          while k < sec_size
+            res.push(bin[sec_off + k])
+            k += 1
+          end
+          return res
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def find_hvbc_in_rodata(rodata: Slice[U8]) -> Array[U8]?
+  if rodata.len < 36
+    return nil
+  end
+  i: Usize = 0
+  limit = rodata.len - 36
+  while i <= limit
+    if rodata[i] == 72 and rodata[i + 1] == 86 and rodata[i + 2] == 66 and rodata[i + 3] == 67
+      cand = rodata.slice(i, rodata.len)
+      layout = ver.HvbcLayout.zero()
+      if ver.verify_image(cand, &layout) == hvt.VerifyErr.ok
+        out = Array[U8].new()
+        k: Usize = 0
+        while k < layout.total_len
+          out.push(cand[k])
+          k += 1
+        end
+        return out
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def inspect_binary_file(path: String) -> I32
+  raw_res = fs.read_bytes(path)
+  raw = Array[U8].new()
+  match raw_res
+  when .err(msg)
+    puts("hvc inspect-bc: failed to read '#{path}': #{msg}")
+    return 1
+  when .ok(bytes)
+    raw = bytes
+  end
+  bc_opt = extract_elf64_section(raw.as_slice, ".rodata.hv_bc")
+  if bc_opt == nil
+    ro_opt = extract_elf64_section(raw.as_slice, ".rodata")
+    if ro_opt != nil
+      bc_opt = find_hvbc_in_rodata(ro_opt.as_slice)
+    end
+  end
+  if bc_opt == nil
+    puts("hvc inspect-bc: section '.rodata.hv_bc' not found in '#{path}'")
+    return 1
+  end
+  bc = bc_opt
+  layout = ver.HvbcLayout.zero()
+  verr = ver.verify_image(bc.as_slice, &layout)
+  if verr != hvt.VerifyErr.ok
+    puts("hvc inspect-bc: HVBC verification FAILED (err=#{verr.to_u16})")
+    return 126
+  end
+
+  puts("=== .rodata.hv_bc (VERIFIED OK) ===")
+  puts("  version       : 0x000#{layout.header.version}")
+  puts("  flags         : 0x#{layout.header.flags}")
+  puts("  intents       : #{layout.intent_count}")
+  puts("  dca_edges     : #{layout.header.dca_count}")
+  puts("  handlers      : #{layout.header.handler_count}")
+  puts("  instructions  : #{layout.header.insn_count}")
+  puts("  ro_str_size   : #{layout.header.ro_str_size} bytes")
+  puts("  blake3_prefix : #{layout.header.blake3_prefix}")
+
+  ii: Usize = 0
+  while ii < layout.intent_count.to_usize
+    base = layout.intent_off + ii * 32
+    iid = binary.get_u32_le(bc.as_slice, base)
+    cmask = binary.get_u32_le(bc.as_slice, base + 4)
+    mops = binary.get_u32_le(bc.as_slice, base + 8)
+    egress = binary.get_u32_le(bc.as_slice, base + 12)
+    ent_q8 = binary.get_u16_le(bc.as_slice, base + 16).to_i16
+    mode = bc[base + 18]
+    auth = bc[base + 19]
+    loff = binary.get_u32_le(bc.as_slice, base + 20)
+    poff = binary.get_u32_le(bc.as_slice, base + 24)
+    noff = binary.get_u32_le(bc.as_slice, base + 28)
+    lbl = read_ro_str(bc.as_slice, layout.str_off, layout.header.ro_str_size.to_usize, loff)
+    pfx = read_ro_str(bc.as_slice, layout.str_off, layout.header.ro_str_size.to_usize, poff)
+    nall = read_ro_str(bc.as_slice, layout.str_off, layout.header.ro_str_size.to_usize, noff)
+    puts("  intent[#{iid}] label=\"#{lbl}\" prefix=\"#{pfx}\" net_allow=\"#{nall}\" caps=0x#{cmask} max_ops=#{mops} egress_max=#{egress} max_ent_q8=#{ent_q8} mode=#{mode} auth=#{auth}")
+    ii += 1
+  end
+
+  ei: Usize = 0
+  while ei < layout.header.dca_count.to_usize
+    base = layout.dca_off + ei * 16
+    iid = binary.get_u32_le(bc.as_slice, base)
+    st = binary.get_u16_le(bc.as_slice, base + 4)
+    cs = binary.get_u16_le(bc.as_slice, base + 6)
+    ck = binary.get_u16_le(bc.as_slice, base + 8)
+    nx = binary.get_u16_le(bc.as_slice, base + 10)
+    puts("  dca: (intent=#{iid}, state=#{st}, site=#{cs}, #{cap_kind_name(ck)}) -> state #{nx}")
+    ei += 1
+  end
+
+  hi: Usize = 0
+  while hi < layout.header.handler_count.to_usize
+    base = layout.handler_off + hi * 16
+    ek = binary.get_u16_le(bc.as_slice, base)
+    ps = binary.get_u32_le(bc.as_slice, base + 4)
+    pe = binary.get_u32_le(bc.as_slice, base + 8)
+    puts("  handler #{event_kind_name(ek)} [pc #{ps}..#{pe}):")
+    pc = ps.to_usize
+    while pc < pe.to_usize
+      insn = binary.get_u32_le(bc.as_slice, layout.insn_off + pc * 4)
+      puts("    #{pc}: #{disasm_insn(bc.as_slice, &layout, insn)}")
+      pc += 1
+    end
+    hi += 1
+  end
+
+  note_opt = extract_elf64_section(raw.as_slice, ".note.hv")
+  if note_opt != nil
+    note = note_opt
+    if note.len >= 128 and note[0] == 72 and note[1] == 86 and note[2] == 78 and note[3] == 84
+      pflags = binary.get_u16_le(note.as_slice, 6)
+      ffi_p = binary.get_u16_le(note.as_slice, 8)
+      att = binary.get_u16_le(note.as_slice, 10)
+      src_hex = hex.encode(note.as_slice.slice(16, 48))
+      bc_hex = hex.encode(note.as_slice.slice(48, 80))
+      actual_bc_h = b3.hash(bc.as_slice)
+      actual_bc_hex = hex.encode(actual_bc_h.as_slice)
+      puts("=== .note.hv ===")
+      puts("  policy_flags  : #{pflags} (1=strict, 0=audit)")
+      puts("  ffi_posture   : #{ffi_p} (0=verified_opaque, 1=unverified)")
+      puts("  attested      : #{att}")
+      puts("  source_merkle : #{src_hex}")
+      puts("  hvbc_blake3   : #{bc_hex}")
+      if bc_hex != actual_bc_hex
+        puts("  WARNING: .note.hv hvbc_blake3 mismatch!")
+        return 126
+      end
+      puts("  note_status   : VALID")
+    end
+  end
+  0
+end

@@ -1,0 +1,84 @@
+# Reference HV (.hlv) module from SPEC Section 10.
+import "std/hv" as hv
+
+enum AdminCmd
+  health_check
+  update_config
+  flush_metrics
+end
+
+enum HvAppErr
+  unknown_command
+  parse_failure
+  vigil_fault(HvErr)
+end
+
+@[opaque(bits: 4)]
+extern "C" def c_normalize_kv(ptr: Ptr[U8], len: Usize) -> String~ai_output
+
+@[sanitizer]
+def sanitize_env_tag(raw: String~net_untrusted) -> Result[String~trusted, HvErr]
+  if raw == "prod" or raw == "staging" or raw == "dev"
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+meta DaemonWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.jitter_ms < 0.5 and ev.rate_hz > 200
+      return Action.throttle(ms: 250)
+    end
+    Action.allow
+  end
+
+  on Event.residual_exceeded(cid, res_bits) do |ev|
+    return Action.step_up_auth(ev.cid, CausalAuth.live_human)
+  end
+
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Blocked high-entropy overwrite")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA call-sequence violation in Target worker")
+  end
+end
+
+@[max_branch_bits(2)]
+@[max_residual_bits(4)]
+def handle_agent_request(
+  cmd_raw: String~ai_output,
+  patch_raw: String~ai_output
+) -> Result[Unit, HvErr]
+  cmd = match cmd_raw
+  when "health"
+    AdminCmd.health_check
+  when "update"
+    AdminCmd.update_config
+  when "metrics"
+    AdminCmd.flush_metrics
+  else
+    return Result[Unit, HvErr].err(HvErr.invalid_argument)
+  end
+
+  if cmd == AdminCmd.update_config
+    cleaned_patch = c_normalize_kv(patch_raw.cstr, patch_raw.len)
+
+    with_intent(
+      label: "staged_daemon_conf",
+      caps: [Cap.fs_read, Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/etc/service/",
+      max_ops: 2,
+      max_entropy_delta: 1.4,
+      auth: CausalAuth.delegated
+    ) do |ctx|
+      current = Fs.read(ctx, "/etc/service/daemon.conf")?
+      Fs.write(ctx, "/etc/service/daemon.conf", current + cleaned_patch)?
+      commit_intent(ctx)?
+    end
+  end
+
+  Result[Unit, HvErr].ok(Unit.zero())
+end

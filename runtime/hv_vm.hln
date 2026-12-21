@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic @[nogc] HVBC register VM (Q8.8 fixed-point, zero FPU, zero heap).
+
+import "std/binary" as binary
+import "runtime/hv_types" as hvt
+import "runtime/hv_verifier" as ver
+
+struct VmEventRegs
+  regs: StaticArray[I64, 16]
+end
+
+@[nogc]
+def sign_extend_i16(v: U16) -> I64
+  if (v & 0x8000) != 0
+    return (v.to_i64 - 65536)
+  end
+  v.to_i64
+end
+
+@[nogc]
+def find_handler(img: Slice[U8], layout: Ptr[ver.HvbcLayout], kind: hvt.EventKind, out_start: Ptr[U32], out_end: Ptr[U32]) -> Bool
+  h: Usize = 0
+  while h < layout.header.handler_count.to_usize
+    base = layout.handler_off + h * 16
+    ek = binary.get_u16_le(img, base)
+    if ek == kind.to_u16
+      out_start.* = binary.get_u32_le(img, base + 4)
+      out_end.* = binary.get_u32_le(img, base + 8)
+      return true
+    end
+    h += 1
+  end
+  false
+end
+
+@[nogc]
+def b2i(b: Bool) -> I64
+  if b
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def exec_handler(
+  img: Slice[U8],
+  layout: Ptr[ver.HvbcLayout],
+  pc_start: U32,
+  pc_end: U32,
+  ev: Ptr[VmEventRegs]
+) -> hvt.ActionResult
+  rf = StaticArray[I64, 32].zero()
+  i: Usize = 0
+  while i < 16
+    rf[i] = ev.regs[i]
+    i += 1
+  end
+
+  pc = pc_start.to_usize
+  limit = pc_end.to_usize
+  steps: Usize = 0
+  max_steps = (limit - pc) + 1
+
+  while pc < limit and steps < max_steps
+    steps += 1
+    insn = binary.get_u32_le(img, layout.insn_off + pc * 4)
+    op_raw = ((insn >> 24) & 0xFF).to_u8
+    dst = ((insn >> 16) & 0xFF).to_usize
+    src_a = ((insn >> 8) & 0xFF).to_usize
+    src_b = (insn & 0xFF).to_usize
+    imm16 = (insn & 0xFFFF).to_u16
+
+    if op_raw == hvt.HvbcOp.nop.to_u8
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.mov.to_u8
+      rf[dst] = rf[src_a]
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.load_i16.to_u8
+      rf[dst] = sign_extend_i16(imm16)
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.load_u16.to_u8
+      rf[dst] = imm16.to_i64
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.shl_or_u16.to_u8
+      rf[dst] = (rf[dst] << 16) | imm16.to_i64
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.add.to_u8
+      rf[dst] = rf[src_a] + rf[src_b]
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.sub.to_u8
+      rf[dst] = rf[src_a] - rf[src_b]
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.mul_q8.to_u8
+      rf[dst] = (rf[src_a] * rf[src_b]) >> 8
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.cmp_lt.to_u8
+      rf[dst] = b2i(rf[src_a] < rf[src_b])
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.cmp_le.to_u8
+      rf[dst] = b2i(rf[src_a] <= rf[src_b])
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.cmp_gt.to_u8
+      rf[dst] = b2i(rf[src_a] > rf[src_b])
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.cmp_ge.to_u8
+      rf[dst] = b2i(rf[src_a] >= rf[src_b])
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.cmp_eq.to_u8
+      rf[dst] = b2i(rf[src_a] == rf[src_b])
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.cmp_ne.to_u8
+      rf[dst] = b2i(rf[src_a] != rf[src_b])
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.log_and.to_u8
+      rf[dst] = b2i(rf[src_a] != 0 and rf[src_b] != 0)
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.log_or.to_u8
+      rf[dst] = b2i(rf[src_a] != 0 or rf[src_b] != 0)
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.log_not.to_u8
+      rf[dst] = b2i(rf[src_a] == 0)
+      pc += 1
+    elsif op_raw == hvt.HvbcOp.jmp.to_u8
+      pc += imm16.to_usize
+    elsif op_raw == hvt.HvbcOp.jz.to_u8
+      if rf[dst] == 0
+        pc += imm16.to_usize
+      else
+        pc += 1
+      end
+    elsif op_raw == hvt.HvbcOp.jnz.to_u8
+      if rf[dst] != 0
+        pc += imm16.to_usize
+      else
+        pc += 1
+      end
+    elsif op_raw == hvt.HvbcOp.jeq.to_u8
+      if rf[dst] == rf[src_a]
+        pc += src_b
+      else
+        pc += 1
+      end
+    elsif op_raw == hvt.HvbcOp.jgt.to_u8
+      if rf[dst] > rf[src_a]
+        pc += src_b
+      else
+        pc += 1
+      end
+    elsif op_raw == hvt.HvbcOp.jge.to_u8
+      if rf[dst] >= rf[src_a]
+        pc += src_b
+      else
+        pc += 1
+      end
+    elsif op_raw == hvt.HvbcOp.ret_action.to_u8
+      ak = hvt.ActionKind.from_raw(dst.to_u8)
+      return hvt.ActionResult.new(ak, rf[src_a].to_u64, rf[src_b].to_u64, 0, 0)
+    elsif op_raw == hvt.HvbcOp.ret_action_str.to_u8
+      ak = hvt.ActionKind.from_raw(dst.to_u8)
+      return hvt.ActionResult.new(ak, rf[0].to_u64, 0, imm16.to_u32, 1)
+    else
+      return hvt.ActionResult.new(hvt.ActionKind.abort, 0, 0, 0, 0)
+    end
+  end
+
+  hvt.ActionResult.new(hvt.ActionKind.abort, 0, 0, 0, 0)
+end
+
+@[nogc]
+def dispatch_event(img: Slice[U8], layout: Ptr[ver.HvbcLayout], kind: hvt.EventKind, ev: Ptr[VmEventRegs]) -> hvt.ActionResult
+  pc_start: U32 = 0
+  pc_end: U32 = 0
+  if !find_handler(img, layout, kind, &pc_start, &pc_end)
+    # Default fail-closed rules when no explicit meta handler is registered.
+    if kind == hvt.EventKind.intent_violation
+      return hvt.ActionResult.new(hvt.ActionKind.abort, ev.regs[0].to_u64, 0, 0, 0)
+    end
+    if kind == hvt.EventKind.entropy_spike or kind == hvt.EventKind.residual_exceeded or kind == hvt.EventKind.branch_budget_exceeded
+      return hvt.ActionResult.new(hvt.ActionKind.revoke, ev.regs[0].to_u64, 0, 0, 0)
+    end
+    return hvt.ActionResult.new(hvt.ActionKind.allow, 0, 0, 0, 0)
+  end
+  exec_handler(img, layout, pc_start, pc_end, ev)
+end

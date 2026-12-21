@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Core @[nogc] ABI structures, enums, and HVBC constants for HV ("H Vigil").
+
+@[repr(U8)]
+enum Origin
+  trusted = 0
+  human_attested = 1
+  delegated = 2
+  ai_output = 3
+  net_untrusted = 4
+end
+
+@[repr(U16)]
+enum Cap
+  fs_read = 1
+  fs_write = 2
+  fs_delete = 3
+  net_dial = 4
+  net_listen = 5
+  process_spawn = 6
+  crypto_sign = 7
+  env_read = 8
+end
+
+@[repr(U8)]
+enum EffectMode
+  immediate = 0
+  staged = 1
+end
+
+@[repr(U8)]
+enum CausalAuth
+  ambient = 0
+  delegated = 1
+  live_human = 2
+end
+
+@[repr(U8)]
+enum CommitStatus
+  pending = 0
+  staged = 1
+  committed = 2
+  revoked = 3
+  aborted = 4
+  denied = 5
+end
+
+@[repr(U16)]
+enum EventKind
+  ipc_burst = 1
+  entropy_spike = 2
+  residual_exceeded = 3
+  branch_budget_exceeded = 4
+  intent_violation = 5
+  pre_commit = 6
+end
+
+@[repr(U8)]
+enum ActionKind
+  allow = 0
+  throttle = 1
+  degrade = 2
+  step_up_auth = 3
+  revoke = 4
+  abort = 5
+end
+
+@[repr(U16)]
+enum HvErr
+  ok = 0
+  invalid_argument = 1
+  port_out_of_range = 2
+  sanitize_rejected = 3
+  intent_violation = 4
+  cap_denied = 5
+  path_escape = 6
+  revoked = 7
+  aborted = 8
+  auth_unavailable = 9
+  auth_denied = 10
+  budget_exceeded = 11
+  io_error = 12
+  ipc_error = 13
+  verify_failed = 14
+  net_denied = 15
+  egress_exceeded = 16
+  exec_failed = 17
+end
+
+@[repr(U8)]
+enum HvbcOp
+  nop = 0x01
+  mov = 0x02
+  load_i16 = 0x03
+  load_u16 = 0x04
+  shl_or_u16 = 0x05
+  add = 0x10
+  sub = 0x11
+  mul_q8 = 0x12
+  cmp_lt = 0x13
+  cmp_le = 0x14
+  cmp_gt = 0x15
+  cmp_ge = 0x16
+  cmp_eq = 0x17
+  cmp_ne = 0x18
+  log_and = 0x19
+  log_or = 0x1A
+  log_not = 0x1B
+  jmp = 0x20
+  jz = 0x21
+  jnz = 0x22
+  jeq = 0x23
+  jgt = 0x24
+  jge = 0x25
+  ret_action = 0x30
+  ret_action_str = 0x31
+end
+
+@[repr(U16)]
+enum VerifyErr
+  ok = 0
+  too_small = 1
+  bad_magic = 2
+  bad_version = 3
+  bad_hash = 4
+  insn_limit = 5
+  table_oob = 6
+  bad_opcode = 7
+  non_positive_jump = 8
+  jump_oob = 9
+  bad_register = 10
+  ro_register_write = 11
+  bad_action = 12
+  bad_string_off = 13
+  missing_return = 14
+  bad_handler_range = 15
+end
+
+struct Unit
+  tag: U8
+end
+
+# 64-byte aligned, exact 64-byte Causal Ledger record.
+@[repr(C)]
+@[align(64)]
+struct LedgerEntry
+  causal_id: U64
+  parent_cid: U64
+  intent_id: U32
+  dca_state: U16
+  origin_and_status: U16
+  pc_bits_q8: U16
+  res_bits_q8: U16
+  entropy_delta_q8: I16
+  reserved: U16
+  payload_blake3: StaticArray[U8, 32]
+end
+
+static_assert(sizeof[LedgerEntry]() == 64, "LedgerEntry must be exactly 64 bytes")
+static_assert(alignof[LedgerEntry]() == 64, "LedgerEntry must be 64-byte aligned")
+
+# Exact 32-byte HVBC image header stored at start of .rodata.hv_bc.
+@[repr(C)]
+struct HvbcHeader
+  magic: StaticArray[U8, 4]
+  version: U16
+  flags: U16
+  dca_count: U32
+  handler_count: U32
+  insn_count: U32
+  ro_str_size: U32
+  blake3_prefix: U64
+end
+
+static_assert(sizeof[HvbcHeader]() == 32, "HvbcHeader must be exactly 32 bytes")
+
+# 32-byte intent policy descriptor stored in the intent table.
+@[repr(C)]
+struct IntentDesc
+  intent_id: U32
+  caps_mask: U32
+  max_ops: U32
+  egress_bytes_max: U32
+  max_entropy_delta_q8: I16
+  mode: U8
+  auth: U8
+  label_off: U32
+  prefix_off: U32
+  net_allow_off: U32
+end
+
+static_assert(sizeof[IntentDesc]() == 32, "IntentDesc must be 32 bytes")
+
+# 16-byte Deterministic Capability Automaton transition edge.
+@[repr(C)]
+struct DcaEdge
+  intent_id: U32
+  state_current: U16
+  call_site_id: U16
+  cap_kind: U16
+  state_next: U16
+  flags: U32
+end
+
+static_assert(sizeof[DcaEdge]() == 16, "DcaEdge must be 16 bytes")
+
+# 16-byte meta event handler dispatch record.
+@[repr(C)]
+struct HandlerEntry
+  event_kind: U16
+  reserved: U16
+  pc_start: U32
+  pc_end: U32
+  reserved2: U32
+end
+
+static_assert(sizeof[HandlerEntry]() == 16, "HandlerEntry must be 16 bytes")
+
+# Fixed-size .note.hv build lineage record (128 bytes).
+@[repr(C)]
+struct NoteHv
+  magic: StaticArray[U8, 4]
+  version: U16
+  policy_flags: U16
+  ffi_posture: U16
+  attested: U16
+  reserved: U32
+  source_merkle_blake3: StaticArray[U8, 32]
+  hvbc_blake3: StaticArray[U8, 32]
+  ed25519_sig_prefix: StaticArray[U8, 48]
+end
+
+static_assert(sizeof[NoteHv]() == 128, "NoteHv must be 128 bytes")
+
+struct ActionResult
+  kind: ActionKind
+  param_u64: U64
+  aux_u64: U64
+  reason_off: U32
+  has_reason: U8
+end
+
+@[nogc]
+def hvbc_version() -> U16
+  0x0004
+end
+
+@[nogc]
+def hvbc_max_insns() -> U32
+  65536
+end
+
+@[nogc]
+def cap_bit(cap: Cap) -> U32
+  1.to_u32 << (cap.to_u16 - 1).to_u32
+end
+
+@[nogc]
+def origin_join(a: Origin, b: Origin) -> Origin
+  if a.to_u8 >= b.to_u8
+    return a
+  end
+  b
+end
+
+@[nogc]
+def pack_origin_status(orig: Origin, st: CommitStatus) -> U16
+  (orig.to_u8.to_u16 & 0x00FF) | ((st.to_u8.to_u16 & 0x00FF) << 8)
+end
+
+@[nogc]
+def encode_rrr(op: HvbcOp, dst: U8, src_a: U8, src_b: U8) -> U32
+  (op.to_u8.to_u32 << 24) | (dst.to_u32 << 16) | (src_a.to_u32 << 8) | src_b.to_u32
+end
+
+@[nogc]
+def encode_ri16(op: HvbcOp, dst: U8, imm16: U16) -> U32
+  (op.to_u8.to_u32 << 24) | (dst.to_u32 << 16) | imm16.to_u32
+end

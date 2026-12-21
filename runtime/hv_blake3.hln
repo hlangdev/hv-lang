@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H @[nogc] BLAKE3-256 cryptographic hash for HVBC integrity,
+# Causal Ledger digests, and .note.hv source Merkle roots.
+
+import "std/binary" as binary
+
+const blake3_block_len: Usize = 64
+const blake3_chunk_len: Usize = 1024
+
+const flag_chunk_start: U32 = 1
+const flag_chunk_end: U32 = 2
+const flag_parent: U32 = 4
+const flag_root: U32 = 8
+
+const blake3_iv: StaticArray[U32, 8] = [
+  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+  0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+]
+
+const blake3_msg_perm: StaticArray[Usize, 16] = [
+  2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
+]
+
+@[nogc]
+def blake3_g(state: Ptr[U32], a: Usize, b: Usize, c: Usize, d: Usize, mx: U32, my: U32) -> Void
+  state[a] = state[a] + state[b] + mx
+  state[d] = (state[d] ^ state[a]).rotr(16)
+  state[c] = state[c] + state[d]
+  state[b] = (state[b] ^ state[c]).rotr(12)
+  state[a] = state[a] + state[b] + my
+  state[d] = (state[d] ^ state[a]).rotr(8)
+  state[c] = state[c] + state[d]
+  state[b] = (state[b] ^ state[c]).rotr(7)
+end
+
+@[nogc]
+def blake3_round(state: Ptr[U32], m: Ptr[U32]) -> Void
+  blake3_g(state, 0, 4, 8, 12, m[0], m[1])
+  blake3_g(state, 1, 5, 9, 13, m[2], m[3])
+  blake3_g(state, 2, 6, 10, 14, m[4], m[5])
+  blake3_g(state, 3, 7, 11, 15, m[6], m[7])
+  blake3_g(state, 0, 5, 10, 15, m[8], m[9])
+  blake3_g(state, 1, 6, 11, 12, m[10], m[11])
+  blake3_g(state, 2, 7, 8, 13, m[12], m[13])
+  blake3_g(state, 3, 4, 9, 14, m[14], m[15])
+end
+
+@[nogc]
+def blake3_permute(m: Ptr[U32]) -> Void
+  tmp = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 16
+    tmp[i] = m[blake3_msg_perm[i]]
+    i += 1
+  end
+  i = 0
+  while i < 16
+    m[i] = tmp[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def blake3_compress(
+  cv: StaticArray[U32, 8],
+  block_words: StaticArray[U32, 16],
+  counter: U64,
+  block_len: U32,
+  flags: U32
+) -> StaticArray[U32, 16]
+  state = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 8
+    state[i] = cv[i]
+    i += 1
+  end
+  state[8] = blake3_iv[0]
+  state[9] = blake3_iv[1]
+  state[10] = blake3_iv[2]
+  state[11] = blake3_iv[3]
+  state[12] = (counter & 0xFFFFFFFF).to_u32
+  state[13] = (counter >> 32).to_u32
+  state[14] = block_len
+  state[15] = flags
+
+  m = block_words
+  r: Usize = 0
+  while r < 7
+    blake3_round(&state[0], &m[0])
+    if r < 6
+      blake3_permute(&m[0])
+    end
+    r += 1
+  end
+
+  i = 0
+  while i < 8
+    state[i] = state[i] ^ state[i + 8]
+    state[i + 8] = state[i + 8] ^ cv[i]
+    i += 1
+  end
+  state
+end
+
+@[nogc]
+def words_from_le_bytes(src: Slice[U8]) -> StaticArray[U32, 16]
+  out = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 16
+    out[i] = binary.get_u32_le(src, i * 4)
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+def first8(words: StaticArray[U32, 16]) -> StaticArray[U32, 8]
+  out = StaticArray[U32, 8].zero()
+  i: Usize = 0
+  while i < 8
+    out[i] = words[i]
+    i += 1
+  end
+  out
+end
+
+struct Blake3Output
+  input_cv: StaticArray[U32, 8]
+  block_words: StaticArray[U32, 16]
+  counter: U64
+  block_len: U32
+  flags: U32
+
+  @[nogc]
+  def chaining_value() -> StaticArray[U32, 8]
+    first8(blake3_compress(@input_cv, @block_words, @counter, @block_len, @flags))
+  end
+
+  @[nogc]
+  def root_hash_bytes() -> StaticArray[U8, 32]
+    words = blake3_compress(@input_cv, @block_words, 0, @block_len, @flags | flag_root)
+    out = StaticArray[U8, 32].zero()
+    i: Usize = 0
+    while i < 8
+      binary.put_u32_le(out.as_slice, i * 4, words[i])
+      i += 1
+    end
+    out
+  end
+end
+
+@[nogc]
+def parent_output(
+  left_cv: StaticArray[U32, 8],
+  right_cv: StaticArray[U32, 8],
+  key_words: StaticArray[U32, 8],
+  flags: U32
+) -> Blake3Output
+  bw = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 8
+    bw[i] = left_cv[i]
+    bw[i + 8] = right_cv[i]
+    i += 1
+  end
+  Blake3Output.new(key_words, bw, 0, blake3_block_len.to_u32, flags | flag_parent)
+end
+
+@[nogc]
+def parent_cv(
+  left_cv: StaticArray[U32, 8],
+  right_cv: StaticArray[U32, 8],
+  key_words: StaticArray[U32, 8],
+  flags: U32
+) -> StaticArray[U32, 8]
+  parent_output(left_cv, right_cv, key_words, flags).chaining_value()
+end
+
+struct Blake3ChunkState
+  cv: StaticArray[U32, 8]
+  chunk_counter: U64
+  buf: StaticArray[U8, 64]
+  buf_len: U8
+  blocks_compressed: U8
+  flags: U32
+
+  @[nogc]
+  def len() -> Usize
+    @blocks_compressed.to_usize * blake3_block_len + @buf_len.to_usize
+  end
+
+  @[nogc]
+  def start_flag() -> U32
+    if @blocks_compressed == 0
+      return flag_chunk_start
+    end
+    0
+  end
+
+  @[nogc]
+  mut def update(input: Slice[U8]) -> Void
+    off: Usize = 0
+    while off < input.len
+      if @buf_len.to_usize == blake3_block_len
+        bw = words_from_le_bytes(@buf.as_slice)
+        @cv = first8(blake3_compress(@cv, bw, @chunk_counter, blake3_block_len.to_u32, @flags | self.start_flag()))
+        @blocks_compressed += 1
+        @buf = StaticArray[U8, 64].zero()
+        @buf_len = 0
+      end
+      want = blake3_block_len - @buf_len.to_usize
+      take = input.len - off
+      if take > want
+        take = want
+      end
+      i: Usize = 0
+      while i < take
+        @buf[@buf_len.to_usize + i] = input[off + i]
+        i += 1
+      end
+      @buf_len = (@buf_len.to_usize + take).to_u8
+      off += take
+    end
+  end
+
+  @[nogc]
+  def output() -> Blake3Output
+    padded = @buf
+    bw = words_from_le_bytes(padded.as_slice)
+    Blake3Output.new(@cv, bw, @chunk_counter, @buf_len.to_u32, @flags | self.start_flag() | flag_chunk_end)
+  end
+end
+
+@[nogc]
+def chunk_state_new(key_words: StaticArray[U32, 8], chunk_counter: U64, flags: U32) -> Blake3ChunkState
+  Blake3ChunkState.new(key_words, chunk_counter, StaticArray[U8, 64].zero(), 0, 0, flags)
+end
+
+struct Blake3Hasher
+  chunk_state: Blake3ChunkState
+  key_words: StaticArray[U32, 8]
+  cv_stack: StaticArray[U32, 432]
+  cv_stack_len: U8
+  flags: U32
+  inited: U8
+
+  @[nogc]
+  mut def init_internal(key_words: StaticArray[U32, 8], flags: U32) -> Void
+    @key_words = key_words
+    @flags = flags
+    @chunk_state = chunk_state_new(key_words, 0, flags)
+    @cv_stack = StaticArray[U32, 432].zero()
+    @cv_stack_len = 0
+    @inited = 1
+  end
+
+  @[nogc]
+  mut def ensure_init() -> Void
+    if @inited == 0
+      self.init_internal(blake3_iv, 0)
+    end
+  end
+
+  @[nogc]
+  mut def push_cv(cv: StaticArray[U32, 8]) -> Void
+    base = @cv_stack_len.to_usize * 8
+    i: Usize = 0
+    while i < 8
+      @cv_stack[base + i] = cv[i]
+      i += 1
+    end
+    @cv_stack_len += 1
+  end
+
+  @[nogc]
+  mut def pop_cv() -> StaticArray[U32, 8]
+    @cv_stack_len -= 1
+    base = @cv_stack_len.to_usize * 8
+    out = StaticArray[U32, 8].zero()
+    i: Usize = 0
+    while i < 8
+      out[i] = @cv_stack[base + i]
+      i += 1
+    end
+    out
+  end
+
+  @[nogc]
+  def cv_at(idx: Usize) -> StaticArray[U32, 8]
+    base = idx * 8
+    out = StaticArray[U32, 8].zero()
+    i: Usize = 0
+    while i < 8
+      out[i] = @cv_stack[base + i]
+      i += 1
+    end
+    out
+  end
+
+  @[nogc]
+  mut def add_chunk_cv(new_cv: StaticArray[U32, 8], total_chunks_in: U64) -> Void
+    cv = new_cv
+    total_chunks = total_chunks_in
+    while (total_chunks & 1) == 0
+      left_cv = self.pop_cv()
+      cv = parent_cv(left_cv, cv, @key_words, @flags)
+      total_chunks = total_chunks >> 1
+    end
+    self.push_cv(cv)
+  end
+
+  @[nogc]
+  mut def update(input: Slice[U8]) -> Void
+    self.ensure_init()
+    off: Usize = 0
+    while off < input.len
+      if @chunk_state.len() == blake3_chunk_len
+        chunk_cv = @chunk_state.output().chaining_value()
+        total_chunks = @chunk_state.chunk_counter + 1
+        self.add_chunk_cv(chunk_cv, total_chunks)
+        @chunk_state = chunk_state_new(@key_words, total_chunks, @flags)
+      end
+      want = blake3_chunk_len - @chunk_state.len()
+      take = input.len - off
+      if take > want
+        take = want
+      end
+      @chunk_state.update(input.slice(off, off + take))
+      off += take
+    end
+  end
+
+  @[nogc]
+  mut def finalize() -> StaticArray[U8, 32]
+    self.ensure_init()
+    out = @chunk_state.output()
+    rem = @cv_stack_len.to_usize
+    while rem > 0
+      rem -= 1
+      left_cv = self.cv_at(rem)
+      out = parent_output(left_cv, out.chaining_value(), @key_words, @flags)
+    end
+    out.root_hash_bytes()
+  end
+end
+
+@[nogc]
+def hash(data: Slice[U8]) -> StaticArray[U8, 32]
+  h = Blake3Hasher.zero()
+  h.init_internal(blake3_iv, 0)
+  h.update(data)
+  h.finalize()
+end
+
+@[nogc]
+def hash_prefix_u64(data: Slice[U8]) -> U64
+  d = hash(data)
+  binary.get_u64_le(d.as_slice, 0)
+end
+
+@[nogc]
+def keyed_hash32(key: StaticArray[U8, 32], data: Slice[U8]) -> StaticArray[U8, 32]
+  kbuf = key
+  kw = StaticArray[U32, 8].zero()
+  i: Usize = 0
+  while i < 8
+    kw[i] = binary.get_u32_le(kbuf.as_slice, i * 4)
+    i += 1
+  end
+  h = Blake3Hasher.zero()
+  h.init_internal(kw, 16)
+  h.update(data)
+  h.finalize()
+end
+

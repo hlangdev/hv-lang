@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Lexer for HV (.hlv) source files.
+
+enum TokKind
+  eof
+  newline
+  ident
+  type_ident
+  int_lit
+  float_lit
+  string_lit
+  attr_open
+  lparen
+  rparen
+  lbracket
+  rbracket
+  comma
+  colon
+  dot
+  tilde
+  question
+  arrow
+  pipe
+  eq
+  eq_eq
+  bang_eq
+  lt
+  lt_eq
+  gt
+  gt_eq
+  plus
+  minus
+  star
+  slash
+  and_and
+  or_or
+  bang
+  amp
+  other
+end
+
+class Tok
+  kind: TokKind
+  lexeme: String
+  line: I64
+  col: I64
+  start_pos: Usize
+  end_pos: Usize
+
+  def initialize(@kind: TokKind, @lexeme: String, @line: I64, @col: I64, @start_pos: Usize, @end_pos: Usize)
+  end
+end
+
+def is_alpha_lower(c: U8) -> Bool
+  (c >= 97 and c <= 122) or c == 95
+end
+
+def is_alpha_upper(c: U8) -> Bool
+  c >= 65 and c <= 90
+end
+
+def is_digit(c: U8) -> Bool
+  c >= 48 and c <= 57
+end
+
+def is_ident_cont(c: U8) -> Bool
+  is_alpha_lower(c) or is_alpha_upper(c) or is_digit(c)
+end
+
+def lex_source(src: String) -> Array[Tok]
+  toks = Array[Tok].new()
+  p = src.cstr
+  n = src.len
+  i: Usize = 0
+  line: I64 = 1
+  col: I64 = 1
+
+  while i < n
+    c = p[i]
+    if c == 32 or c == 9 or c == 13
+      i += 1
+      col += 1
+    elsif c == 10
+      toks.push(Tok.new(TokKind.newline, "\n", line, col, i, i + 1))
+      i += 1
+      line += 1
+      col = 1
+    elsif c == 35
+      # '#' line comment
+      while i < n and p[i] != 10
+        i += 1
+        col += 1
+      end
+    elsif c == 34
+      # String literal "..."
+      st = i
+      scol = col
+      i += 1
+      col += 1
+      buf = Array[U8].new()
+      while i < n and p[i] != 34
+        if p[i] == 92 and i + 1 < n
+          nx = p[i + 1]
+          if nx == 110
+            buf.push(10)
+          elsif nx == 116
+            buf.push(9)
+          elsif nx == 114
+            buf.push(13)
+          elsif nx == 34
+            buf.push(34)
+          elsif nx == 92
+            buf.push(92)
+          else
+            buf.push(nx)
+          end
+          i += 2
+          col += 2
+        else
+          buf.push(p[i])
+          if p[i] == 10
+            line += 1
+            col = 1
+          else
+            col += 1
+          end
+          i += 1
+        end
+      end
+      if i < n and p[i] == 34
+        i += 1
+        col += 1
+      end
+      val = buf.as_slice.to_string
+      toks.push(Tok.new(TokKind.string_lit, val, line, scol, st, i))
+    elsif is_digit(c)
+      st = i
+      scol = col
+      is_fl = false
+      while i < n and is_digit(p[i])
+        i += 1
+        col += 1
+      end
+      if i + 1 < n and p[i] == 46 and is_digit(p[i + 1])
+        is_fl = true
+        i += 1
+        col += 1
+        while i < n and is_digit(p[i])
+          i += 1
+          col += 1
+        end
+      end
+      lex = src.slice(st, i).to_string
+      if is_fl
+        toks.push(Tok.new(TokKind.float_lit, lex, line, scol, st, i))
+      else
+        toks.push(Tok.new(TokKind.int_lit, lex, line, scol, st, i))
+      end
+    elsif is_alpha_upper(c) or is_alpha_lower(c)
+      st = i
+      scol = col
+      upper = is_alpha_upper(c)
+      while i < n and is_ident_cont(p[i])
+        i += 1
+        col += 1
+      end
+      lex = src.slice(st, i).to_string
+      if upper
+        toks.push(Tok.new(TokKind.type_ident, lex, line, scol, st, i))
+      else
+        toks.push(Tok.new(TokKind.ident, lex, line, scol, st, i))
+      end
+    elsif c == 64 and i + 1 < n and p[i + 1] == 91
+      # '@['
+      toks.push(Tok.new(TokKind.attr_open, "@[", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 45 and i + 1 < n and p[i + 1] == 62
+      toks.push(Tok.new(TokKind.arrow, "->", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 61 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.eq_eq, "==", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 33 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.bang_eq, "!=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 60 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.lt_eq, "<=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 62 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.gt_eq, ">=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 38 and i + 1 < n and p[i + 1] == 38
+      toks.push(Tok.new(TokKind.and_and, "&&", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 124 and i + 1 < n and p[i + 1] == 124
+      toks.push(Tok.new(TokKind.or_or, "||", line, col, i, i + 2))
+      i += 2
+      col += 2
+    else
+      st = i
+      scol = col
+      lex = src.slice(i, i + 1).to_string
+      k = TokKind.other
+      if c == 40
+        k = TokKind.lparen
+      elsif c == 41
+        k = TokKind.rparen
+      elsif c == 91
+        k = TokKind.lbracket
+      elsif c == 93
+        k = TokKind.rbracket
+      elsif c == 44
+        k = TokKind.comma
+      elsif c == 58
+        k = TokKind.colon
+      elsif c == 46
+        k = TokKind.dot
+      elsif c == 126
+        k = TokKind.tilde
+      elsif c == 63
+        k = TokKind.question
+      elsif c == 124
+        k = TokKind.pipe
+      elsif c == 61
+        k = TokKind.eq
+      elsif c == 60
+        k = TokKind.lt
+      elsif c == 62
+        k = TokKind.gt
+      elsif c == 43
+        k = TokKind.plus
+      elsif c == 45
+        k = TokKind.minus
+      elsif c == 42
+        k = TokKind.star
+      elsif c == 47
+        k = TokKind.slash
+      elsif c == 33
+        k = TokKind.bang
+      elsif c == 38
+        k = TokKind.amp
+      end
+      toks.push(Tok.new(k, lex, line, scol, st, i + 1))
+      i += 1
+      col += 1
+    end
+  end
+
+  toks.push(Tok.new(TokKind.eof, "", line, col, n, n))
+  toks
+end

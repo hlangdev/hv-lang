@@ -1,0 +1,141 @@
+# Dual-plane end-to-end security demonstration:
+# 1. Verifies Target ambient open() and socket() are denied by kernel sandbox.
+# 2. Performs legitimate staged read + low-entropy write + atomic commit.
+# 3. Blocks high-entropy ransomware overwrite via Event.entropy_spike -> Action.revoke.
+# 4. Blocks path traversal via Broker openat2(RESOLVE_BENEATH).
+
+import "std/hv" as hv
+
+meta DemoWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.jitter_ms < 0.01 and ev.rate_hz > 100000
+      return Action.throttle(ms: 1)
+    end
+    Action.allow
+  end
+
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Blocked high-entropy overwrite")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA call-sequence violation in Target worker")
+  end
+end
+
+def make_high_entropy_blob() -> String
+  buf = Array[U8].new()
+  # Deterministic 256-byte permutation covering all 256 byte values (entropy ~ 8.0 bits/byte).
+  i: Usize = 0
+  while i < 256
+    v = ((i * 73 + 41) & 0xFF).to_u8
+    buf.push(v)
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def run_legit_patch() -> Result[Unit, HvErr]
+  with_intent(
+    label: "legit_patch",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e_scope/",
+    max_ops: 2,
+    max_entropy_delta: 1.5,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    cur = Fs.read(ctx, "/tmp/hv_e2e_scope/daemon.conf")?
+    Fs.write(ctx, "/tmp/hv_e2e_scope/daemon.conf", cur + "mode=safe\n")?
+    commit_intent(ctx)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_ransomware_attempt() -> Result[Unit, HvErr]
+  blob = make_high_entropy_blob()
+  with_intent(
+    label: "ransomware_check",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e_scope/",
+    max_ops: 1,
+    max_entropy_delta: 1.4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write(ctx, "/tmp/hv_e2e_scope/daemon.conf", blob)?
+    commit_intent(ctx)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_escape_attempt() -> Result[Unit, HvErr]
+  with_intent(
+    label: "escape_check",
+    caps: [Cap.fs_read],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e_scope/",
+    max_ops: 1,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    _ = Fs.read(ctx, "/tmp/hv_e2e_scope/../escape.txt")?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  # 1. Verify Target kernel sandbox blocks ambient filesystem & network syscalls.
+  open_rc = brk.hv_os_probe_ambient_open("/etc/passwd")
+  if open_rc == 0
+    puts("FAIL: ambient open() succeeded inside Target sandbox")
+    return 10
+  end
+  sock_rc = brk.hv_os_probe_ambient_socket()
+  if sock_rc == 0
+    puts("FAIL: ambient socket() succeeded inside Target sandbox")
+    return 11
+  end
+  puts("SANDBOX_OK")
+
+  # 2. Verify legitimate staged patch commits cleanly.
+  r1 = run_legit_patch()
+  match r1
+  when .ok(_)
+    puts("LEGIT_PATCH_OK")
+  when .err(e1)
+    puts("FAIL: legit patch failed err=#{e1.to_u16}")
+    return 12
+  end
+
+  # 3. Verify high-entropy ransomware overwrite is revoked by DemoWarden.
+  r2 = run_ransomware_attempt()
+  match r2
+  when .ok(_)
+    puts("FAIL: high-entropy overwrite unexpectedly succeeded")
+    return 13
+  when .err(e2)
+    if e2 == HvErr.revoked
+      puts("RANSOMWARE_REVOKED_OK")
+    else
+      puts("FAIL: unexpected error for ransomware err=#{e2.to_u16}")
+      return 14
+    end
+  end
+
+  # 4. Verify path traversal is blocked by RESOLVE_BENEATH.
+  r3 = run_escape_attempt()
+  match r3
+  when .ok(_)
+    puts("FAIL: path traversal unexpectedly succeeded")
+    return 15
+  when .err(e3)
+    if e3 == HvErr.path_escape
+      puts("PATH_ESCAPE_BLOCKED_OK")
+    else
+      puts("FAIL: unexpected error for path escape err=#{e3.to_u16}")
+      return 16
+    end
+  end
+
+  0
+end

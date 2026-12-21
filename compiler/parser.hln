@@ -1,0 +1,1483 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Recursive-descent parser for HV (.hlv) source files.
+
+import "runtime/hv_types" as hvt
+import "compiler/lexer" as lex
+
+class HvAttr
+  name: String
+  int_arg: I64
+  has_int_arg: Bool
+  str_args: Array[String]
+  line: I64
+
+  def initialize(@name: String, @line: I64)
+    @int_arg = 0
+    @has_int_arg = false
+    @str_args = Array[String].new()
+  end
+end
+
+class HvParam
+  name: String
+  base_type: String
+  origin: hvt.Origin
+  has_origin: Bool
+  line: I64
+
+  def initialize(@name: String, @base_type: String, @origin: hvt.Origin, @has_origin: Bool, @line: I64)
+  end
+end
+
+class HvExternDecl
+  name: String
+  c_sym: String
+  params: Array[HvParam]
+  ret_type: String
+  ret_origin: hvt.Origin
+  has_opaque: Bool
+  opaque_bits: U16
+  has_explicit_bits: Bool
+  raw_hln: String
+  line: I64
+
+  def initialize(@name: String, @c_sym: String, @ret_type: String, @ret_origin: hvt.Origin, @line: I64)
+    @params = Array[HvParam].new()
+    @has_opaque = false
+    @opaque_bits = 64
+    @has_explicit_bits = false
+    @raw_hln = ""
+  end
+end
+
+# Meta expression AST (compiles directly to Q8.8 integer HVBC).
+enum MetaExprKind
+  var_ref
+  int_val
+  float_q8
+  str_val
+  bin_op
+  action_call
+end
+
+class MetaExpr
+  kind: MetaExprKind
+  text: String
+  int_v: I64
+  left: MetaExpr?
+  right: MetaExpr?
+  action_kind: hvt.ActionKind
+  arg0: MetaExpr?
+  arg1: MetaExpr?
+  reason_str: String
+  line: I64
+
+  def initialize(@kind: MetaExprKind, @text: String, @line: I64)
+    @int_v = 0
+    @left = nil
+    @right = nil
+    @action_kind = hvt.ActionKind.allow
+    @arg0 = nil
+    @arg1 = nil
+    @reason_str = ""
+  end
+end
+
+enum MetaStmtKind
+  if_stmt
+  ret_stmt
+end
+
+class MetaStmt
+  kind: MetaStmtKind
+  cond: MetaExpr?
+  then_body: Array[MetaStmt]
+  else_body: Array[MetaStmt]
+  expr: MetaExpr?
+  line: I64
+
+  def initialize(@kind: MetaStmtKind, @line: I64)
+    @cond = nil
+    @then_body = Array[MetaStmt].new()
+    @else_body = Array[MetaStmt].new()
+    @expr = nil
+  end
+end
+
+class HvMetaHandler
+  event_kind: hvt.EventKind
+  event_name: String
+  params: Array[String]
+  ev_alias: String
+  stmts: Array[MetaStmt]
+  line: I64
+
+  def initialize(@event_kind: hvt.EventKind, @event_name: String, @line: I64)
+    @params = Array[String].new()
+    @ev_alias = ""
+    @stmts = Array[MetaStmt].new()
+  end
+end
+
+class HvMetaDecl
+  name: String
+  handlers: Array[HvMetaHandler]
+  line: I64
+
+  def initialize(@name: String, @line: I64)
+    @handlers = Array[HvMetaHandler].new()
+  end
+end
+
+# Statement / expression AST for .hlv functions (supports provenance, pc_bits, res_bits, with_intent, and H lowering).
+enum FlowStmtKind
+  assign_stmt
+  expr_stmt
+  return_stmt
+  if_stmt
+  match_stmt
+  while_stmt
+  for_stmt
+  intent_stmt
+end
+
+class FlowCallSite
+  site_id: U16
+  callee: String
+  is_cap: Bool
+  cap_kind: hvt.Cap
+  ctx_var: String
+  args_raw: Array[String]
+  arg_vars: Array[String]
+  has_qmark: Bool
+  line: I64
+  # Filled during flow analysis:
+  flow_origin: hvt.Origin
+  flow_pc_q8: U16
+  flow_res_q8: U16
+  flow_max_res_q8: U16
+
+  def initialize(@callee: String, @line: I64)
+    @site_id = 0
+    @is_cap = false
+    @cap_kind = hvt.Cap.fs_read
+    @ctx_var = ""
+    @args_raw = Array[String].new()
+    @arg_vars = Array[String].new()
+    @has_qmark = false
+    @flow_origin = hvt.Origin.trusted
+    @flow_pc_q8 = 0
+    @flow_res_q8 = 0
+    @flow_max_res_q8 = 0
+  end
+end
+
+class HvIntentSpec
+  intent_id: U32
+  label: String
+  caps_mask: U32
+  mode: hvt.EffectMode
+  path_prefix: String
+  has_path_prefix: Bool
+  net_allow_csv: String
+  has_net_allow: Bool
+  max_ops: U32
+  max_entropy_delta_q8: I16
+  egress_bytes_max: U32
+  auth: hvt.CausalAuth
+  ctx_var: String
+  line: I64
+
+  def initialize(@intent_id: U32, @line: I64)
+    @label = "intent"
+    @caps_mask = 0
+    @mode = hvt.EffectMode.staged
+    @path_prefix = ""
+    @has_path_prefix = false
+    @net_allow_csv = ""
+    @has_net_allow = false
+    @max_ops = 0
+    @max_entropy_delta_q8 = 0
+    @egress_bytes_max = 0
+    @auth = hvt.CausalAuth.delegated
+    @ctx_var = "ctx"
+  end
+end
+
+class MatchArm
+  pattern_raw: String
+  is_else: Bool
+  body: Array[FlowStmt]
+  line: I64
+
+  def initialize(@pattern_raw: String, @is_else: Bool, @line: I64)
+    @body = Array[FlowStmt].new()
+  end
+end
+
+class FlowStmt
+  kind: FlowStmtKind
+  line: I64
+  # For assign_stmt: target_var = rhs_raw (or rhs_match)
+  target_var: String
+  target_type: String
+  rhs_raw: String
+  rhs_refs: Array[String]
+  rhs_call: FlowCallSite?
+  has_declassify: Bool
+  is_commit: Bool
+  commit_ctx: String
+  commit_qmark: Bool
+  # For if_stmt / while_stmt / for_stmt
+  cond_raw: String
+  cond_refs: Array[String]
+  body: Array[FlowStmt]
+  else_body: Array[FlowStmt]
+  for_var: String
+  # For match_stmt (either standalone or assigned to target_var)
+  scrutinee_raw: String
+  scrutinee_refs: Array[String]
+  arms: Array[MatchArm]
+  # For intent_stmt
+  intent_spec: HvIntentSpec?
+
+  def initialize(@kind: FlowStmtKind, @line: I64)
+    @target_var = ""
+    @target_type = ""
+    @rhs_raw = ""
+    @rhs_refs = Array[String].new()
+    @rhs_call = nil
+    @has_declassify = false
+    @is_commit = false
+    @commit_ctx = ""
+    @commit_qmark = false
+    @cond_raw = ""
+    @cond_refs = Array[String].new()
+    @body = Array[FlowStmt].new()
+    @else_body = Array[FlowStmt].new()
+    @for_var = ""
+    @scrutinee_raw = ""
+    @scrutinee_refs = Array[String].new()
+    @arms = Array[MatchArm].new()
+    @intent_spec = nil
+  end
+end
+
+class HvFuncDecl
+  name: String
+  params: Array[HvParam]
+  ret_type: String
+  ret_origin: hvt.Origin
+  is_sanitizer: Bool
+  is_nogc: Bool
+  has_max_branch: Bool
+  max_branch_bits: U16
+  has_max_residual: Bool
+  max_residual_bits: U16
+  ambient_caps_mask: U32
+  auth: hvt.CausalAuth
+  body: Array[FlowStmt]
+  line: I64
+
+  def initialize(@name: String, @ret_type: String, @ret_origin: hvt.Origin, @line: I64)
+    @params = Array[HvParam].new()
+    @is_sanitizer = false
+    @is_nogc = false
+    @has_max_branch = false
+    @max_branch_bits = 0
+    @has_max_residual = false
+    @max_residual_bits = 0
+    @ambient_caps_mask = 0
+    @auth = hvt.CausalAuth.ambient
+    @body = Array[FlowStmt].new()
+  end
+end
+
+class HvProgram
+  imports: Array[String]
+  passthroughs: Array[String]
+  externs: Array[HvExternDecl]
+  metas: Array[HvMetaDecl]
+  funcs: Array[HvFuncDecl]
+  errors: Array[String]
+  next_intent_id: U32
+
+  def initialize()
+    @imports = Array[String].new()
+    @passthroughs = Array[String].new()
+    @externs = Array[HvExternDecl].new()
+    @metas = Array[HvMetaDecl].new()
+    @funcs = Array[HvFuncDecl].new()
+    @errors = Array[String].new()
+    @next_intent_id = 1
+  end
+end
+
+def parse_origin_ident(s: String) -> hvt.Origin?
+  if s == "trusted"
+    return hvt.Origin.trusted
+  elsif s == "human_attested"
+    return hvt.Origin.human_attested
+  elsif s == "delegated"
+    return hvt.Origin.delegated
+  elsif s == "ai_output"
+    return hvt.Origin.ai_output
+  elsif s == "net_untrusted"
+    return hvt.Origin.net_untrusted
+  end
+  nil
+end
+
+def parse_cap_variant(s: String) -> hvt.Cap?
+  if s == "fs_read"
+    return hvt.Cap.fs_read
+  elsif s == "fs_write"
+    return hvt.Cap.fs_write
+  elsif s == "fs_delete"
+    return hvt.Cap.fs_delete
+  elsif s == "net_dial"
+    return hvt.Cap.net_dial
+  elsif s == "net_listen"
+    return hvt.Cap.net_listen
+  elsif s == "process_spawn"
+    return hvt.Cap.process_spawn
+  elsif s == "crypto_sign"
+    return hvt.Cap.crypto_sign
+  elsif s == "env_read"
+    return hvt.Cap.env_read
+  end
+  nil
+end
+
+def parse_event_variant(s: String) -> hvt.EventKind?
+  if s == "ipc_burst"
+    return hvt.EventKind.ipc_burst
+  elsif s == "entropy_spike"
+    return hvt.EventKind.entropy_spike
+  elsif s == "residual_exceeded"
+    return hvt.EventKind.residual_exceeded
+  elsif s == "branch_budget_exceeded"
+    return hvt.EventKind.branch_budget_exceeded
+  elsif s == "intent_violation"
+    return hvt.EventKind.intent_violation
+  elsif s == "pre_commit"
+    return hvt.EventKind.pre_commit
+  end
+  nil
+end
+
+def parse_int_str(s: String) -> I64
+  p = s.cstr
+  n = s.len
+  i: Usize = 0
+  neg = false
+  if n > 0 and p[0] == 45
+    neg = true
+    i = 1
+  end
+  v: I64 = 0
+  while i < n
+    c = p[i]
+    if c >= 48 and c <= 57
+      v = v * 10 + (c - 48).to_i64
+    end
+    i += 1
+  end
+  if neg
+    return 0 - v
+  end
+  v
+end
+
+# Convert decimal string like "1.4" or "0.5" into deterministic Q8.8 integer (1.0 == 256).
+def parse_float_q8(s: String) -> I64
+  p = s.cstr
+  n = s.len
+  i: Usize = 0
+  neg = false
+  if n > 0 and p[0] == 45
+    neg = true
+    i = 1
+  end
+  int_p: I64 = 0
+  while i < n and p[i] != 46
+    if p[i] >= 48 and p[i] <= 57
+      int_p = int_p * 10 + (p[i] - 48).to_i64
+    end
+    i += 1
+  end
+  frac_num: I64 = 0
+  frac_den: I64 = 1
+  if i < n and p[i] == 46
+    i += 1
+    while i < n and frac_den < 1000000
+      if p[i] >= 48 and p[i] <= 57
+        frac_num = frac_num * 10 + (p[i] - 48).to_i64
+        frac_den = frac_den * 10
+      end
+      i += 1
+    end
+  end
+  q8 = int_p * 256 + ((frac_num * 256 + (frac_den / 2)) / frac_den)
+  if neg
+    return 0 - q8
+  end
+  q8
+end
+
+def is_block_opener(w: String) -> Bool
+  w == "def" or w == "struct" or w == "enum" or w == "class" or w == "union" or w == "interface" or w == "if" or w == "unless" or w == "while" or w == "for" or w == "match" or w == "do" or w == "meta"
+end
+
+class HvParser
+  src: String
+  toks: Array[lex.Tok]
+  pos: Usize
+  prog: HvProgram
+
+  def initialize(@src: String, @toks: Array[lex.Tok])
+    @pos = 0
+    @prog = HvProgram.new()
+  end
+
+  def cur() -> lex.Tok
+    if @pos < @toks.len
+      return @toks[@pos]
+    end
+    @toks[@toks.len - 1]
+  end
+
+  def peek(off: Usize) -> lex.Tok
+    idx = @pos + off
+    if idx < @toks.len
+      return @toks[idx]
+    end
+    @toks[@toks.len - 1]
+  end
+
+  def advance() -> lex.Tok
+    t = self.cur()
+    if @pos + 1 < @toks.len
+      @pos += 1
+    end
+    t
+  end
+
+  def skip_nl() -> Void
+    while self.cur().kind == lex.TokKind.newline
+      _ = self.advance()
+    end
+  end
+
+  def add_err(line: I64, msg: String) -> Void
+    @prog.errors.push("line #{line}: #{msg}")
+  end
+
+  def expect_kind(k: lex.TokKind, msg: String) -> lex.Tok
+    t = self.cur()
+    if t.kind != k
+      self.add_err(t.line, "#{msg} (got '#{t.lexeme}')")
+      return t
+    end
+    self.advance()
+  end
+
+  def parse_attrs() -> Array[HvAttr]
+    attrs = Array[HvAttr].new()
+    while self.cur().kind == lex.TokKind.attr_open
+      ln = self.cur().line
+      _ = self.advance()
+      nt = self.advance()
+      a = HvAttr.new(nt.lexeme, ln)
+      if self.cur().kind == lex.TokKind.lparen
+        _ = self.advance()
+        depth: I64 = 1
+        while depth > 0 and self.cur().kind != lex.TokKind.eof
+          t = self.cur()
+          if t.kind == lex.TokKind.lparen
+            depth += 1
+            _ = self.advance()
+          elsif t.kind == lex.TokKind.rparen
+            depth -= 1
+            _ = self.advance()
+          elsif t.kind == lex.TokKind.int_lit
+            a.int_arg = parse_int_str(t.lexeme)
+            a.has_int_arg = true
+            _ = self.advance()
+          elsif t.kind == lex.TokKind.ident and self.peek(1).kind == lex.TokKind.colon
+            _ = self.advance()
+            _ = self.advance()
+            vt = self.advance()
+            if vt.kind == lex.TokKind.int_lit
+              a.int_arg = parse_int_str(vt.lexeme)
+              a.has_int_arg = true
+            else
+              a.str_args.push(vt.lexeme)
+            end
+          elsif t.kind == lex.TokKind.type_ident and self.peek(1).kind == lex.TokKind.dot
+            _ = self.advance()
+            _ = self.advance()
+            vt2 = self.advance()
+            a.str_args.push(vt2.lexeme)
+          else
+            if t.kind == lex.TokKind.string_lit or t.kind == lex.TokKind.ident
+              a.str_args.push(t.lexeme)
+            end
+            _ = self.advance()
+          end
+        end
+      end
+      _ = self.expect_kind(lex.TokKind.rbracket, "expected ']' closing attribute")
+      attrs.push(a)
+      self.skip_nl()
+    end
+    attrs
+  end
+
+  # Parse a type expression with optional ~origin suffix, returning clean H base type.
+  def parse_type_with_origin(out_orig: Ptr[hvt.Origin], out_has_orig: Ptr[Bool]) -> String
+    out_orig.* = hvt.Origin.trusted
+    out_has_orig.* = false
+    buf = ""
+    if self.cur().kind == lex.TokKind.type_ident or self.cur().kind == lex.TokKind.ident
+      buf = self.advance().lexeme
+      while self.cur().kind == lex.TokKind.dot
+        _ = self.advance()
+        buf = "#{buf}.#{self.advance().lexeme}"
+      end
+      if self.cur().kind == lex.TokKind.lbracket
+        _ = self.advance()
+        buf = "#{buf}["
+        first = true
+        while self.cur().kind != lex.TokKind.rbracket and self.cur().kind != lex.TokKind.eof
+          if !first
+            buf = "#{buf}, "
+          end
+          first = false
+          sub_o = hvt.Origin.trusted
+          sub_ho = false
+          if self.cur().kind == lex.TokKind.int_lit
+            buf = "#{buf}#{self.advance().lexeme}"
+          else
+            sub_t = self.parse_type_with_origin(&sub_o, &sub_ho)
+            if sub_ho and !out_has_orig.*
+              out_orig.* = sub_o
+              out_has_orig.* = true
+            end
+            buf = "#{buf}#{sub_t}"
+          end
+          if self.cur().kind == lex.TokKind.comma
+            _ = self.advance()
+          end
+        end
+        _ = self.expect_kind(lex.TokKind.rbracket, "expected ']' in generic type")
+        buf = "#{buf}]"
+      end
+      if self.cur().kind == lex.TokKind.question
+        _ = self.advance()
+        buf = "#{buf}?"
+      end
+      if self.cur().kind == lex.TokKind.tilde
+        _ = self.advance()
+        ot = self.advance()
+        parsed_o = parse_origin_ident(ot.lexeme)
+        if parsed_o == nil
+          self.add_err(ot.line, "unknown provenance origin '~#{ot.lexeme}'")
+        else
+          out_orig.* = parsed_o
+          out_has_orig.* = true
+        end
+      end
+    end
+    buf
+  end
+
+  def parse_params() -> Array[HvParam]
+    params = Array[HvParam].new()
+    _ = self.expect_kind(lex.TokKind.lparen, "expected '(' for parameter list")
+    self.skip_nl()
+    while self.cur().kind != lex.TokKind.rparen and self.cur().kind != lex.TokKind.eof
+      self.skip_nl()
+      if self.cur().kind == lex.TokKind.rparen
+        break
+      end
+      pt = self.advance()
+      _ = self.expect_kind(lex.TokKind.colon, "expected ':' after parameter '#{pt.lexeme}'")
+      orig = hvt.Origin.trusted
+      has_o = false
+      ty = self.parse_type_with_origin(&orig, &has_o)
+      params.push(HvParam.new(pt.lexeme, ty, orig, has_o, pt.line))
+      self.skip_nl()
+      if self.cur().kind == lex.TokKind.comma
+        _ = self.advance()
+        self.skip_nl()
+      end
+    end
+    _ = self.expect_kind(lex.TokKind.rparen, "expected ')' closing parameter list")
+    params
+  end
+
+  def parse_extern(attrs: Array[HvAttr]) -> Void
+    ln = self.cur().line
+    _ = self.advance() # extern
+    abi = "C"
+    if self.cur().kind == lex.TokKind.string_lit
+      abi = self.advance().lexeme
+    end
+    if self.cur().lexeme == "def"
+      _ = self.advance()
+    end
+    nt = self.advance()
+    params = self.parse_params()
+    ret_ty = "Void"
+    ret_orig = hvt.Origin.trusted
+    ret_has_o = false
+    if self.cur().kind == lex.TokKind.arrow
+      _ = self.advance()
+      ret_ty = self.parse_type_with_origin(&ret_orig, &ret_has_o)
+    end
+    c_sym = nt.lexeme
+    if self.cur().kind == lex.TokKind.eq
+      _ = self.advance()
+      c_sym = self.advance().lexeme
+    end
+
+    ex = HvExternDecl.new(nt.lexeme, c_sym, ret_ty, ret_orig, ln)
+    ex.params = params
+    ai: Usize = 0
+    while ai < attrs.len
+      if attrs[ai].name == "opaque"
+        ex.has_opaque = true
+        if attrs[ai].has_int_arg
+          ex.opaque_bits = attrs[ai].int_arg.to_u16
+          ex.has_explicit_bits = true
+        end
+      end
+      ai += 1
+    end
+
+    # Build clean .hln extern line for lowering.
+    ps = ""
+    pi: Usize = 0
+    while pi < params.len
+      if pi > 0
+        ps = "#{ps}, "
+      end
+      ps = "#{ps}#{params[pi].name}: #{params[pi].base_type}"
+      pi += 1
+    end
+    ex.raw_hln = "extern \"#{abi}\" def #{ex.name}(#{ps}) -> #{ex.ret_type} = \"#{ex.c_sym}\""
+    @prog.externs.push(ex)
+  end
+
+  def parse_meta_primary() -> MetaExpr
+    t = self.cur()
+    if t.kind == lex.TokKind.type_ident and t.lexeme == "Action"
+      _ = self.advance()
+      _ = self.expect_kind(lex.TokKind.dot, "expected '.' after Action")
+      vt = self.advance()
+      e = MetaExpr.new(MetaExprKind.action_call, vt.lexeme, t.line)
+      if vt.lexeme == "allow"
+        e.action_kind = hvt.ActionKind.allow
+      elsif vt.lexeme == "throttle"
+        e.action_kind = hvt.ActionKind.throttle
+      elsif vt.lexeme == "degrade"
+        e.action_kind = hvt.ActionKind.degrade
+      elsif vt.lexeme == "step_up_auth"
+        e.action_kind = hvt.ActionKind.step_up_auth
+      elsif vt.lexeme == "revoke"
+        e.action_kind = hvt.ActionKind.revoke
+      elsif vt.lexeme == "abort"
+        e.action_kind = hvt.ActionKind.abort
+      else
+        self.add_err(vt.line, "unknown Action variant 'Action.#{vt.lexeme}'")
+      end
+      if self.cur().kind == lex.TokKind.lparen
+        _ = self.advance()
+        arg_idx: I64 = 0
+        while self.cur().kind != lex.TokKind.rparen and self.cur().kind != lex.TokKind.eof
+          # Support optional named argument `ms: 250` or `reason: "..."`
+          arg_name = ""
+          if self.cur().kind == lex.TokKind.ident and self.peek(1).kind == lex.TokKind.colon
+            arg_name = self.advance().lexeme
+            _ = self.advance()
+          end
+          ae = self.parse_meta_expr()
+          if arg_name == "reason" or ae.kind == MetaExprKind.str_val
+            e.reason_str = ae.text
+          elsif arg_idx == 0
+            e.arg0 = ae
+          else
+            e.arg1 = ae
+          end
+          arg_idx += 1
+          if self.cur().kind == lex.TokKind.comma
+            _ = self.advance()
+          end
+        end
+        _ = self.expect_kind(lex.TokKind.rparen, "expected ')' after Action arguments")
+      end
+      return e
+    end
+
+    if t.kind == lex.TokKind.type_ident and (t.lexeme == "CausalAuth" or t.lexeme == "Cap")
+      _ = self.advance()
+      _ = self.expect_kind(lex.TokKind.dot, "expected '.' after #{t.lexeme}")
+      vt2 = self.advance()
+      ev = MetaExpr.new(MetaExprKind.int_val, vt2.lexeme, t.line)
+      if t.lexeme == "CausalAuth"
+        if vt2.lexeme == "ambient"
+          ev.int_v = hvt.CausalAuth.ambient.to_i64
+        elsif vt2.lexeme == "delegated"
+          ev.int_v = hvt.CausalAuth.delegated.to_i64
+        elsif vt2.lexeme == "live_human"
+          ev.int_v = hvt.CausalAuth.live_human.to_i64
+        end
+      else
+        cp = parse_cap_variant(vt2.lexeme)
+        if cp != nil
+          ev.int_v = cp.to_i64
+        end
+      end
+      return ev
+    end
+
+    if t.kind == lex.TokKind.int_lit
+      _ = self.advance()
+      e = MetaExpr.new(MetaExprKind.int_val, t.lexeme, t.line)
+      e.int_v = parse_int_str(t.lexeme)
+      return e
+    end
+
+    if t.kind == lex.TokKind.float_lit
+      _ = self.advance()
+      e = MetaExpr.new(MetaExprKind.float_q8, t.lexeme, t.line)
+      e.int_v = parse_float_q8(t.lexeme)
+      return e
+    end
+
+    if t.kind == lex.TokKind.string_lit
+      _ = self.advance()
+      return MetaExpr.new(MetaExprKind.str_val, t.lexeme, t.line)
+    end
+
+    if t.kind == lex.TokKind.ident
+      name = self.advance().lexeme
+      if self.cur().kind == lex.TokKind.dot
+        _ = self.advance()
+        fld = self.advance().lexeme
+        return MetaExpr.new(MetaExprKind.var_ref, fld, t.line)
+      end
+      return MetaExpr.new(MetaExprKind.var_ref, name, t.line)
+    end
+
+    _ = self.advance()
+    MetaExpr.new(MetaExprKind.int_val, "0", t.line)
+  end
+
+  def parse_meta_cmp() -> MetaExpr
+    lhs = self.parse_meta_primary()
+    t = self.cur()
+    if t.kind == lex.TokKind.lt or t.kind == lex.TokKind.lt_eq or t.kind == lex.TokKind.gt or t.kind == lex.TokKind.gt_eq or t.kind == lex.TokKind.eq_eq or t.kind == lex.TokKind.bang_eq
+      op = self.advance().lexeme
+      rhs = self.parse_meta_primary()
+      b = MetaExpr.new(MetaExprKind.bin_op, op, t.line)
+      b.left = lhs
+      b.right = rhs
+      return b
+    end
+    lhs
+  end
+
+  def parse_meta_expr() -> MetaExpr
+    lhs = self.parse_meta_cmp()
+    while self.cur().kind == lex.TokKind.and_and or self.cur().kind == lex.TokKind.or_or or self.cur().lexeme == "and" or self.cur().lexeme == "or"
+      op = self.advance().lexeme
+      rhs = self.parse_meta_cmp()
+      b = MetaExpr.new(MetaExprKind.bin_op, op, lhs.line)
+      b.left = lhs
+      b.right = rhs
+      lhs = b
+    end
+    lhs
+  end
+
+  def parse_meta_block() -> Array[MetaStmt]
+    stmts = Array[MetaStmt].new()
+    self.skip_nl()
+    while self.cur().kind != lex.TokKind.eof and self.cur().lexeme != "end" and self.cur().lexeme != "else"
+      t = self.cur()
+      if t.lexeme == "if"
+        _ = self.advance()
+        cond = self.parse_meta_expr()
+        self.skip_nl()
+        st = MetaStmt.new(MetaStmtKind.if_stmt, t.line)
+        st.cond = cond
+        st.then_body = self.parse_meta_block()
+        if self.cur().lexeme == "else"
+          _ = self.advance()
+          self.skip_nl()
+          st.else_body = self.parse_meta_block()
+        end
+        if self.cur().lexeme == "end"
+          _ = self.advance()
+        end
+        stmts.push(st)
+      elsif t.lexeme == "return"
+        _ = self.advance()
+        ex = self.parse_meta_expr()
+        st = MetaStmt.new(MetaStmtKind.ret_stmt, t.line)
+        st.expr = ex
+        stmts.push(st)
+      else
+        ex = self.parse_meta_expr()
+        st = MetaStmt.new(MetaStmtKind.ret_stmt, t.line)
+        st.expr = ex
+        stmts.push(st)
+      end
+      self.skip_nl()
+    end
+    stmts
+  end
+
+  def parse_meta_decl() -> Void
+    ln = self.cur().line
+    _ = self.advance() # meta
+    nt = self.advance()
+    md = HvMetaDecl.new(nt.lexeme, ln)
+    self.skip_nl()
+    while self.cur().kind != lex.TokKind.eof and self.cur().lexeme != "end"
+      if self.cur().lexeme == "on"
+        hln = self.cur().line
+        _ = self.advance()
+        if self.cur().lexeme == "Event"
+          _ = self.advance()
+          _ = self.expect_kind(lex.TokKind.dot, "expected '.' after Event")
+        end
+        ev_tok = self.advance()
+        ek_opt = parse_event_variant(ev_tok.lexeme)
+        ek = hvt.EventKind.intent_violation
+        if ek_opt == nil
+          self.add_err(ev_tok.line, "unknown Event variant 'Event.#{ev_tok.lexeme}'")
+        else
+          ek = ek_opt
+        end
+        h = HvMetaHandler.new(ek, ev_tok.lexeme, hln)
+        if self.cur().kind == lex.TokKind.lparen
+          _ = self.advance()
+          while self.cur().kind != lex.TokKind.rparen and self.cur().kind != lex.TokKind.eof
+            p_tok = self.advance()
+            h.params.push(p_tok.lexeme)
+            if self.cur().kind == lex.TokKind.colon
+              _ = self.advance()
+              _ = self.advance()
+            end
+            if self.cur().kind == lex.TokKind.comma
+              _ = self.advance()
+            end
+          end
+          _ = self.expect_kind(lex.TokKind.rparen, "expected ')' after Event parameters")
+        end
+        if self.cur().lexeme == "do"
+          _ = self.advance()
+          if self.cur().kind == lex.TokKind.pipe
+            _ = self.advance()
+            h.ev_alias = self.advance().lexeme
+            _ = self.expect_kind(lex.TokKind.pipe, "expected '|' after event alias")
+          end
+        end
+        self.skip_nl()
+        h.stmts = self.parse_meta_block()
+        if self.cur().lexeme == "end"
+          _ = self.advance()
+        end
+        md.handlers.push(h)
+      else
+        _ = self.advance()
+      end
+      self.skip_nl()
+    end
+    if self.cur().lexeme == "end"
+      _ = self.advance()
+    end
+    @prog.metas.push(md)
+  end
+
+  def parse_intent_stmt() -> FlowStmt
+    ln = self.cur().line
+    _ = self.advance() # with_intent
+    _ = self.expect_kind(lex.TokKind.lparen, "expected '(' after with_intent")
+    spec = HvIntentSpec.new(@prog.next_intent_id, ln)
+    @prog.next_intent_id += 1
+    self.skip_nl()
+
+    while self.cur().kind != lex.TokKind.rparen and self.cur().kind != lex.TokKind.eof
+      self.skip_nl()
+      if self.cur().kind == lex.TokKind.rparen
+        break
+      end
+      kt = self.advance()
+      _ = self.expect_kind(lex.TokKind.colon, "expected ':' after with_intent field '#{kt.lexeme}'")
+      self.skip_nl()
+      if kt.lexeme == "label"
+        spec.label = self.advance().lexeme
+      elsif kt.lexeme == "path_prefix"
+        spec.path_prefix = self.advance().lexeme
+        spec.has_path_prefix = true
+      elsif kt.lexeme == "max_ops"
+        spec.max_ops = parse_int_str(self.advance().lexeme).to_u32
+      elsif kt.lexeme == "egress_bytes_max"
+        spec.egress_bytes_max = parse_int_str(self.advance().lexeme).to_u32
+      elsif kt.lexeme == "max_entropy_delta"
+        vt = self.advance()
+        if vt.kind == lex.TokKind.float_lit
+          spec.max_entropy_delta_q8 = parse_float_q8(vt.lexeme).to_i16
+        else
+          spec.max_entropy_delta_q8 = (parse_int_str(vt.lexeme) * 256).to_i16
+        end
+      elsif kt.lexeme == "mode"
+        if self.cur().lexeme == "EffectMode"
+          _ = self.advance()
+          _ = self.expect_kind(lex.TokKind.dot, "expected '.' after EffectMode")
+        end
+        mt = self.advance()
+        if mt.lexeme == "immediate"
+          spec.mode = hvt.EffectMode.immediate
+        else
+          spec.mode = hvt.EffectMode.staged
+        end
+      elsif kt.lexeme == "auth"
+        if self.cur().lexeme == "CausalAuth"
+          _ = self.advance()
+          _ = self.expect_kind(lex.TokKind.dot, "expected '.' after CausalAuth")
+        end
+        at = self.advance()
+        if at.lexeme == "ambient"
+          spec.auth = hvt.CausalAuth.ambient
+        elsif at.lexeme == "live_human"
+          spec.auth = hvt.CausalAuth.live_human
+        else
+          spec.auth = hvt.CausalAuth.delegated
+        end
+      elsif kt.lexeme == "caps"
+        _ = self.expect_kind(lex.TokKind.lbracket, "expected '[' for caps list")
+        while self.cur().kind != lex.TokKind.rbracket and self.cur().kind != lex.TokKind.eof
+          if self.cur().lexeme == "Cap"
+            _ = self.advance()
+            _ = self.expect_kind(lex.TokKind.dot, "expected '.' after Cap")
+          end
+          ct = self.advance()
+          cp = parse_cap_variant(ct.lexeme)
+          if cp != nil
+            spec.caps_mask = spec.caps_mask | hvt.cap_bit(cp)
+          else
+            self.add_err(ct.line, "unknown capability 'Cap.#{ct.lexeme}'")
+          end
+          if self.cur().kind == lex.TokKind.comma
+            _ = self.advance()
+          end
+        end
+        _ = self.expect_kind(lex.TokKind.rbracket, "expected ']' closing caps list")
+      elsif kt.lexeme == "net_allow"
+        _ = self.expect_kind(lex.TokKind.lbracket, "expected '[' for net_allow list")
+        csv = ""
+        first_na = true
+        while self.cur().kind != lex.TokKind.rbracket and self.cur().kind != lex.TokKind.eof
+          nt = self.advance()
+          if nt.kind == lex.TokKind.string_lit
+            if !first_na
+              csv = "#{csv},"
+            end
+            first_na = false
+            csv = "#{csv}#{nt.lexeme}"
+          end
+          if self.cur().kind == lex.TokKind.comma
+            _ = self.advance()
+          end
+        end
+        _ = self.expect_kind(lex.TokKind.rbracket, "expected ']' closing net_allow list")
+        spec.net_allow_csv = csv
+        spec.has_net_allow = true
+      else
+        if self.cur().kind == lex.TokKind.lbracket
+          _ = self.advance()
+          while self.cur().kind != lex.TokKind.rbracket and self.cur().kind != lex.TokKind.eof
+            _ = self.advance()
+          end
+          _ = self.expect_kind(lex.TokKind.rbracket, "expected ']'")
+        else
+          _ = self.advance()
+        end
+      end
+      self.skip_nl()
+      if self.cur().kind == lex.TokKind.comma
+        _ = self.advance()
+        self.skip_nl()
+      end
+    end
+    _ = self.expect_kind(lex.TokKind.rparen, "expected ')' closing with_intent")
+    self.skip_nl()
+    if self.cur().lexeme == "do"
+      _ = self.advance()
+      if self.cur().kind == lex.TokKind.pipe
+        _ = self.advance()
+        spec.ctx_var = self.advance().lexeme
+        _ = self.expect_kind(lex.TokKind.pipe, "expected '|' after ctx variable")
+      end
+    end
+    self.skip_nl()
+    st = FlowStmt.new(FlowStmtKind.intent_stmt, ln)
+    st.intent_spec = spec
+    st.body = self.parse_flow_block()
+    if self.cur().lexeme == "end"
+      _ = self.advance()
+    end
+    st
+  end
+
+  def detect_cap_call(name: String, out_cap: Ptr[hvt.Cap]) -> Bool
+    if name == "Fs.read"
+      out_cap.* = hvt.Cap.fs_read
+      return true
+    elsif name == "Fs.write"
+      out_cap.* = hvt.Cap.fs_write
+      return true
+    elsif name == "Fs.delete"
+      out_cap.* = hvt.Cap.fs_delete
+      return true
+    elsif name == "Net.dial" or name == "Net.send"
+      out_cap.* = hvt.Cap.net_dial
+      return true
+    elsif name == "Net.listen"
+      out_cap.* = hvt.Cap.net_listen
+      return true
+    elsif name == "Process.spawn"
+      out_cap.* = hvt.Cap.process_spawn
+      return true
+    elsif name == "Crypto.sign"
+      out_cap.* = hvt.Cap.crypto_sign
+      return true
+    elsif name == "Env.get"
+      out_cap.* = hvt.Cap.env_read
+      return true
+    end
+    false
+  end
+
+  # Consume rest of expression on current line (balanced parens/brackets), capturing clean text,
+  # referenced identifiers, .declassify_trusted, and top-level capability/extern calls.
+  def parse_line_expr(out_refs: Array[String], out_has_declass: Ptr[Bool]) -> String
+    start_byte = self.cur().start_pos
+    end_byte = start_byte
+    paren_d: I64 = 0
+    brack_d: I64 = 0
+    cleaned = ""
+    prev_end = start_byte
+
+    while self.cur().kind != lex.TokKind.eof
+      t = self.cur()
+      if t.kind == lex.TokKind.newline and paren_d == 0 and brack_d == 0
+        break
+      end
+      if paren_d == 0 and brack_d == 0 and (t.lexeme == "end" or t.lexeme == "else" or t.lexeme == "elsif" or t.lexeme == "when")
+        break
+      end
+
+      # Copy intervening whitespace from source.
+      if t.start_pos > prev_end
+        cleaned = "#{cleaned}#{@src.slice(prev_end, t.start_pos).to_string}"
+      end
+
+      if t.kind == lex.TokKind.tilde and self.peek(1).kind == lex.TokKind.ident and parse_origin_ident(self.peek(1).lexeme) != nil
+        # Strip ~origin inside type arguments like Result[String~trusted, HvErr]
+        _ = self.advance()
+        ot = self.advance()
+        prev_end = ot.end_pos
+        end_byte = ot.end_pos
+      elsif t.kind == lex.TokKind.dot and self.peek(1).lexeme == "declassify_trusted"
+        out_has_declass.* = true
+        _ = self.advance()
+        dt = self.advance()
+        prev_end = dt.end_pos
+        end_byte = dt.end_pos
+      else
+        if t.kind == lex.TokKind.lparen
+          paren_d += 1
+        elsif t.kind == lex.TokKind.rparen
+          paren_d -= 1
+        elsif t.kind == lex.TokKind.lbracket
+          brack_d += 1
+        elsif t.kind == lex.TokKind.rbracket
+          brack_d -= 1
+        elsif t.kind == lex.TokKind.ident
+          if t.lexeme != "and" and t.lexeme != "or" and t.lexeme != "not" and t.lexeme != "true" and t.lexeme != "false" and t.lexeme != "nil"
+            out_refs.push(t.lexeme)
+          end
+        end
+        cleaned = "#{cleaned}#{@src.slice(t.start_pos, t.end_pos).to_string}"
+        prev_end = t.end_pos
+        end_byte = t.end_pos
+        _ = self.advance()
+      end
+    end
+    cleaned
+  end
+
+  def try_parse_call_from_tokens(start_idx: Usize, end_idx: Usize) -> FlowCallSite?
+    if start_idx >= end_idx
+      return nil
+    end
+    i = start_idx
+    callee = @toks[i].lexeme
+    ln = @toks[i].line
+    i += 1
+    if i + 1 < end_idx and @toks[i].kind == lex.TokKind.dot
+      callee = "#{callee}.#{@toks[i + 1].lexeme}"
+      i += 2
+    end
+    if i >= end_idx or @toks[i].kind != lex.TokKind.lparen
+      return nil
+    end
+    cs = FlowCallSite.new(callee, ln)
+    cap_k = hvt.Cap.fs_read
+    if self.detect_cap_call(callee, &cap_k)
+      cs.is_cap = true
+      cs.cap_kind = cap_k
+    end
+    i += 1 # skip '('
+    depth: I64 = 1
+    arg_start = i
+    arg_idx: I64 = 0
+    while i < end_idx and depth > 0
+      tk = @toks[i]
+      if tk.kind == lex.TokKind.lparen or tk.kind == lex.TokKind.lbracket
+        depth += 1
+      elsif tk.kind == lex.TokKind.rparen or tk.kind == lex.TokKind.rbracket
+        depth -= 1
+        if depth == 0
+          if i > arg_start
+            raw_a = @src.slice(@toks[arg_start].start_pos, @toks[i - 1].end_pos).to_string
+            cs.args_raw.push(raw_a)
+            if arg_idx == 0 and cs.is_cap
+              cs.ctx_var = @toks[arg_start].lexeme
+            end
+          end
+          break
+        end
+      elsif tk.kind == lex.TokKind.comma and depth == 1
+        if i > arg_start
+          raw_a = @src.slice(@toks[arg_start].start_pos, @toks[i - 1].end_pos).to_string
+          cs.args_raw.push(raw_a)
+          if arg_idx == 0 and cs.is_cap
+            cs.ctx_var = @toks[arg_start].lexeme
+          end
+        end
+        arg_idx += 1
+        arg_start = i + 1
+      elsif tk.kind == lex.TokKind.ident
+        cs.arg_vars.push(tk.lexeme)
+      end
+      i += 1
+    end
+    if i + 1 < end_idx and @toks[i + 1].kind == lex.TokKind.question
+      cs.has_qmark = true
+    end
+    cs
+  end
+
+  def parse_match_stmt(target_var: String) -> FlowStmt
+    ln = self.cur().line
+    _ = self.advance() # match
+    st = FlowStmt.new(FlowStmtKind.match_stmt, ln)
+    st.target_var = target_var
+    hd = false
+    st.scrutinee_raw = self.parse_line_expr(st.scrutinee_refs, &hd)
+    self.skip_nl()
+    while self.cur().kind != lex.TokKind.eof and self.cur().lexeme != "end"
+      if self.cur().lexeme == "when"
+        wln = self.cur().line
+        _ = self.advance()
+        dummy_refs = Array[String].new()
+        hd2 = false
+        pat = self.parse_line_expr(dummy_refs, &hd2)
+        self.skip_nl()
+        arm = MatchArm.new(pat, false, wln)
+        arm.body = self.parse_flow_block()
+        st.arms.push(arm)
+      elsif self.cur().lexeme == "else"
+        eln = self.cur().line
+        _ = self.advance()
+        self.skip_nl()
+        arm = MatchArm.new("_", true, eln)
+        arm.body = self.parse_flow_block()
+        st.arms.push(arm)
+      else
+        _ = self.advance()
+      end
+      self.skip_nl()
+    end
+    if self.cur().lexeme == "end"
+      _ = self.advance()
+    end
+    st
+  end
+
+  def parse_flow_block() -> Array[FlowStmt]
+    stmts = Array[FlowStmt].new()
+    self.skip_nl()
+    while self.cur().kind != lex.TokKind.eof
+      w = self.cur().lexeme
+      if w == "end" or w == "else" or w == "elsif" or w == "when"
+        break
+      end
+      ln = self.cur().line
+      if w == "with_intent"
+        stmts.push(self.parse_intent_stmt())
+      elsif w == "if"
+        _ = self.advance()
+        st = FlowStmt.new(FlowStmtKind.if_stmt, ln)
+        hd = false
+        st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+        self.skip_nl()
+        st.body = self.parse_flow_block()
+        if self.cur().lexeme == "else"
+          _ = self.advance()
+          self.skip_nl()
+          st.else_body = self.parse_flow_block()
+        elsif self.cur().lexeme == "elsif"
+          # Desugar elsif into nested else { if ... }
+          nested = self.parse_elsif_chain()
+          st.else_body.push(nested)
+        end
+        if self.cur().lexeme == "end"
+          _ = self.advance()
+        end
+        stmts.push(st)
+      elsif w == "while"
+        _ = self.advance()
+        st = FlowStmt.new(FlowStmtKind.while_stmt, ln)
+        hd = false
+        st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+        self.skip_nl()
+        st.body = self.parse_flow_block()
+        if self.cur().lexeme == "end"
+          _ = self.advance()
+        end
+        stmts.push(st)
+      elsif w == "for"
+        _ = self.advance()
+        st = FlowStmt.new(FlowStmtKind.for_stmt, ln)
+        st.for_var = self.advance().lexeme
+        if self.cur().lexeme == "in"
+          _ = self.advance()
+        end
+        hd = false
+        st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+        self.skip_nl()
+        st.body = self.parse_flow_block()
+        if self.cur().lexeme == "end"
+          _ = self.advance()
+        end
+        stmts.push(st)
+      elsif w == "match"
+        stmts.push(self.parse_match_stmt(""))
+      elsif w == "return"
+        _ = self.advance()
+        st = FlowStmt.new(FlowStmtKind.return_stmt, ln)
+        hd = false
+        expr_start = @pos
+        st.rhs_raw = self.parse_line_expr(st.rhs_refs, &hd)
+        st.has_declassify = hd
+        st.rhs_call = self.try_parse_call_from_tokens(expr_start, @pos)
+        stmts.push(st)
+      elsif w == "commit_intent"
+        _ = self.advance()
+        _ = self.expect_kind(lex.TokKind.lparen, "expected '(' after commit_intent")
+        cv = self.advance().lexeme
+        _ = self.expect_kind(lex.TokKind.rparen, "expected ')' after commit_intent")
+        qm = false
+        if self.cur().kind == lex.TokKind.question
+          _ = self.advance()
+          qm = true
+        end
+        st = FlowStmt.new(FlowStmtKind.expr_stmt, ln)
+        st.is_commit = true
+        st.commit_ctx = cv
+        st.commit_qmark = qm
+        stmts.push(st)
+      elsif self.cur().kind == lex.TokKind.ident and (self.peek(1).kind == lex.TokKind.eq or self.peek(1).kind == lex.TokKind.colon)
+        tvar = self.advance().lexeme
+        tty = ""
+        if self.cur().kind == lex.TokKind.colon
+          _ = self.advance()
+          so = hvt.Origin.trusted
+          sho = false
+          tty = self.parse_type_with_origin(&so, &sho)
+        end
+        _ = self.expect_kind(lex.TokKind.eq, "expected '=' in assignment")
+        if self.cur().lexeme == "match"
+          stmts.push(self.parse_match_stmt(tvar))
+        else
+          st = FlowStmt.new(FlowStmtKind.assign_stmt, ln)
+          st.target_var = tvar
+          st.target_type = tty
+          hd = false
+          expr_start = @pos
+          st.rhs_raw = self.parse_line_expr(st.rhs_refs, &hd)
+          st.has_declassify = hd
+          st.rhs_call = self.try_parse_call_from_tokens(expr_start, @pos)
+          stmts.push(st)
+        end
+      else
+        st = FlowStmt.new(FlowStmtKind.expr_stmt, ln)
+        hd = false
+        expr_start = @pos
+        st.rhs_raw = self.parse_line_expr(st.rhs_refs, &hd)
+        st.has_declassify = hd
+        st.rhs_call = self.try_parse_call_from_tokens(expr_start, @pos)
+        stmts.push(st)
+      end
+      self.skip_nl()
+    end
+    stmts
+  end
+
+  def parse_elsif_chain() -> FlowStmt
+    ln = self.cur().line
+    _ = self.advance() # elsif
+    st = FlowStmt.new(FlowStmtKind.if_stmt, ln)
+    hd = false
+    st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+    self.skip_nl()
+    st.body = self.parse_flow_block()
+    if self.cur().lexeme == "else"
+      _ = self.advance()
+      self.skip_nl()
+      st.else_body = self.parse_flow_block()
+    elsif self.cur().lexeme == "elsif"
+      st.else_body.push(self.parse_elsif_chain())
+    end
+    st
+  end
+
+  def parse_func_decl(attrs: Array[HvAttr]) -> Void
+    ln = self.cur().line
+    _ = self.advance() # def
+    nt = self.advance()
+    params = self.parse_params()
+    ret_ty = "Void"
+    ret_orig = hvt.Origin.trusted
+    ret_has_o = false
+    if self.cur().kind == lex.TokKind.arrow
+      _ = self.advance()
+      ret_ty = self.parse_type_with_origin(&ret_orig, &ret_has_o)
+    end
+    self.skip_nl()
+
+    fn_decl = HvFuncDecl.new(nt.lexeme, ret_ty, ret_orig, ln)
+    fn_decl.params = params
+    ai: Usize = 0
+    while ai < attrs.len
+      a = attrs[ai]
+      if a.name == "sanitizer"
+        fn_decl.is_sanitizer = true
+      elsif a.name == "nogc"
+        fn_decl.is_nogc = true
+      elsif a.name == "max_branch_bits"
+        fn_decl.has_max_branch = true
+        fn_decl.max_branch_bits = a.int_arg.to_u16
+      elsif a.name == "max_residual_bits"
+        fn_decl.has_max_residual = true
+        fn_decl.max_residual_bits = a.int_arg.to_u16
+      elsif a.name == "ambient_caps"
+        si: Usize = 0
+        while si < a.str_args.len
+          cp = parse_cap_variant(a.str_args[si])
+          if cp != nil
+            fn_decl.ambient_caps_mask = fn_decl.ambient_caps_mask | hvt.cap_bit(cp)
+          end
+          si += 1
+        end
+      elsif a.name == "auth"
+        if a.str_args.len > 0
+          if a.str_args[0] == "live_human"
+            fn_decl.auth = hvt.CausalAuth.live_human
+          elsif a.str_args[0] == "delegated"
+            fn_decl.auth = hvt.CausalAuth.delegated
+          end
+        end
+      end
+      ai += 1
+    end
+
+    fn_decl.body = self.parse_flow_block()
+    if self.cur().lexeme == "end"
+      _ = self.advance()
+    end
+    @prog.funcs.push(fn_decl)
+  end
+
+  def capture_passthrough_block(start_byte: Usize) -> Void
+    depth: I64 = 1
+    _ = self.advance() # opener keyword
+    end_byte = start_byte
+    while depth > 0 and self.cur().kind != lex.TokKind.eof
+      t = self.advance()
+      end_byte = t.end_pos
+      if is_block_opener(t.lexeme)
+        depth += 1
+      elsif t.lexeme == "end"
+        depth -= 1
+      end
+    end
+    @prog.passthroughs.push(@src.slice(start_byte, end_byte).to_string)
+  end
+
+  def parse_program() -> HvProgram
+    self.skip_nl()
+    while self.cur().kind != lex.TokKind.eof
+      start_byte = self.cur().start_pos
+      attrs = self.parse_attrs()
+      self.skip_nl()
+      t = self.cur()
+      if t.kind == lex.TokKind.eof
+        break
+      end
+      if t.lexeme == "import"
+        imp_start = t.start_pos
+        imp_end = t.end_pos
+        while self.cur().kind != lex.TokKind.newline and self.cur().kind != lex.TokKind.eof
+          imp_end = self.advance().end_pos
+        end
+        @prog.imports.push(@src.slice(imp_start, imp_end).to_string)
+      elsif t.lexeme == "extern"
+        self.parse_extern(attrs)
+      elsif t.lexeme == "meta"
+        self.parse_meta_decl()
+      elsif t.lexeme == "def"
+        self.parse_func_decl(attrs)
+      elsif t.lexeme == "enum" or t.lexeme == "struct" or t.lexeme == "class" or t.lexeme == "union" or t.lexeme == "interface"
+        self.capture_passthrough_block(start_byte)
+      elsif t.lexeme == "const" or t.lexeme == "type"
+        c_end = t.end_pos
+        while self.cur().kind != lex.TokKind.newline and self.cur().kind != lex.TokKind.eof
+          c_end = self.advance().end_pos
+        end
+        @prog.passthroughs.push(@src.slice(start_byte, c_end).to_string)
+      else
+        self.add_err(t.line, "unexpected top-level token '#{t.lexeme}'")
+        _ = self.advance()
+      end
+      self.skip_nl()
+    end
+    @prog
+  end
+end
+
+def parse_source(src: String) -> HvProgram
+  toks = lex.lex_source(src)
+  p = HvParser.new(src, toks)
+  p.parse_program()
+end

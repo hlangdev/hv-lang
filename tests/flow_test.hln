@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for HV Quantitative Causal Provenance (Origin join-semilattice,
+# Q8.8 pc_bits, opaque res_bits, @[sanitizer], and ambient capability rules).
+
+import "std/test" as t
+import "compiler/parser" as par
+import "compiler/flow" as flw
+
+def check_src(src: String, strict: Bool, allow_ffi: Bool) -> flw.FlowResult
+  prog = par.parse_source(src)
+  t.assert_eq(prog.errors.len, 0, "parse succeeds")
+  flw.analyze_program(prog, strict, allow_ffi)
+end
+
+def test_unannotated_extern_rejected() -> Void
+  src = "extern \"C\" def raw_c(x: I32) -> I32\n"
+  r_strict = check_src(src, true, false)
+  t.assert(r_strict.errors.len > 0, "unannotated extern rejected")
+
+  r_allow = check_src(src, true, true)
+  t.assert_eq(r_allow.errors.len, 0, "allowed with --allow-trusted-ffi")
+  t.assert(r_allow.ffi_unverified, "marks ffi_unverified")
+end
+
+def test_declassify_restricted_to_sanitizer() -> Void
+  bad_src = "def not_san(raw: String~net_untrusted) -> String~trusted\n  return raw.declassify_trusted\nend\n"
+  r_bad = check_src(bad_src, true, false)
+  t.assert(r_bad.errors.len > 0, "declassify rejected outside sanitizer")
+
+  ok_src = "@[sanitizer]\ndef ok_san(raw: String~net_untrusted) -> Result[String~trusted, HvErr]\n  return Result[String~trusted, HvErr].ok(raw.declassify_trusted)\nend\n"
+  r_ok = check_src(ok_src, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "declassify allowed inside sanitizer")
+end
+
+def test_implicit_narrowing_rejected() -> Void
+  bad_src = "def leak(raw: String~ai_output) -> String~trusted\n  return raw\nend\n"
+  r = check_src(bad_src, true, false)
+  t.assert(r.errors.len > 0, "implicit narrowing rejected")
+end
+
+def test_ambient_cap_rejected_outside_intent() -> Void
+  bad_src = "def sneaky(ctx: IntentCtx) -> Result[String, HvErr]\n  return Fs.read(ctx, \"/etc/passwd\")\nend\n"
+  r = check_src(bad_src, true, false)
+  t.assert(r.errors.len > 0, "ambient cap rejected outside with_intent")
+end
+
+def test_undeclared_cap_in_intent_rejected() -> Void
+  bad_src = "def bad_cap() -> Result[Unit, HvErr]\n  with_intent(label: \"ro\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/x\", \"y\")?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r = check_src(bad_src, true, false)
+  t.assert(r.errors.len > 0, "undeclared cap rejected inside with_intent")
+end
+
+def test_branch_budget_match_ok_and_loop_unbounded_rejected() -> Void
+  ok_src = "@[max_branch_bits(2)]\ndef dispatch(cmd: String~ai_output) -> Result[Unit, HvErr]\n  x = match cmd\n  when \"a\"\n    1\n  when \"b\"\n    2\n  when \"c\"\n    3\n  else\n    0\n  end\n  with_intent(label: \"ok\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.read(ctx, \"/tmp/a\")?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_ok = check_src(ok_src, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "4-arm match fits within 2 branch bits")
+
+  bad_src = "@[max_branch_bits(2)]\ndef loop_launder(flag: Bool~ai_output) -> Result[Unit, HvErr]\n  while flag\n    with_intent(label: \"bad\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/a\")?\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_bad = check_src(bad_src, true, false)
+  t.assert(r_bad.errors.len > 0, "untrusted while loop rejected as unbounded pc_bits")
+end
+
+def test_opaque_residual_budget() -> Void
+  ok_src = "@[opaque(bits: 4)]\nextern \"C\" def norm(p: Ptr[U8], n: Usize) -> String~ai_output\n@[max_residual_bits(4)]\ndef ok_fn(raw: String~ai_output) -> Result[Unit, HvErr]\n  c = norm(raw.cstr, raw.len)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/a\", c)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_ok = check_src(ok_src, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "opaque(4) fits within max_residual_bits(4)")
+
+  bad_src = "@[opaque(bits: 4)]\nextern \"C\" def norm(p: Ptr[U8], n: Usize) -> String~ai_output\n@[max_residual_bits(2)]\ndef bad_fn(raw: String~ai_output) -> Result[Unit, HvErr]\n  c = norm(raw.cstr, raw.len)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/a\", c)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_bad = check_src(bad_src, true, false)
+  t.assert(r_bad.errors.len > 0, "opaque(4) exceeds max_residual_bits(2)")
+end

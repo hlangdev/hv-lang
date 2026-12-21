@@ -1,0 +1,14 @@
+HV ("H Vigil") Programming Language
+Copyright 2026 buntatoes
+
+Source code (compiler, runtime, standard library, developer tools, examples,
+tests, and build scripts) is licensed under the Apache License, Version 2.0
+(see LICENSE).
+
+Trademark & Logo Notice:
+The HV logo (logo.png) and HV / H Vigil name and wordmarks are trademarks of
+buntatoes. All rights reserved. In accordance with Section 6 of the Apache
+License, Version 2.0, this license does not grant permission to use the trade
+names, trademarks, service marks, or product names of the Licensor, except as
+required for reasonable and customary use in describing the origin of the Work
+and reproducing the content of this NOTICE file.

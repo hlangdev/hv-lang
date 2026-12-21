@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for HV ABI layouts, @[nogc] HVBC verifier invariants,
+# deterministic Q8.8 VM evaluation, and Shannon byte entropy.
+
+import "std/test" as t
+import "runtime/hv_types" as hvt
+import "runtime/hv_verifier" as ver
+import "runtime/hv_vm" as vm
+import "runtime/hv_broker" as brk
+import "compiler/hvbc_gen" as bcg
+
+def test_abi_struct_sizes() -> Void
+  t.assert_eq(sizeof[hvt.LedgerEntry](), 64, "LedgerEntry size")
+  t.assert_eq(alignof[hvt.LedgerEntry](), 64, "LedgerEntry align")
+  t.assert_eq(sizeof[hvt.HvbcHeader](), 32, "HvbcHeader size")
+  t.assert_eq(sizeof[hvt.IntentDesc](), 32, "IntentDesc size")
+  t.assert_eq(sizeof[hvt.DcaEdge](), 16, "DcaEdge size")
+  t.assert_eq(sizeof[hvt.HandlerEntry](), 16, "HandlerEntry size")
+  t.assert_eq(sizeof[hvt.NoteHv](), 128, "NoteHv size")
+  t.assert_eq(sizeof[brk.IpcReq](), 48, "IpcReq size")
+  t.assert_eq(sizeof[brk.IpcResp](), 32, "IpcResp size")
+end
+
+def test_hvbc_valid_dag_and_vm_execution() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.load_u16, 17, 128))
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.cmp_lt, 16, 1, 17))
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.jz, 16, 3))
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.load_u16, 16, 250))
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.throttle.to_u8, 16, 0))
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.ipc_burst, pc0, pc1)
+
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  err = ver.verify_image(img.as_slice, &layout)
+  t.assert_eq(err.to_u16, hvt.VerifyErr.ok.to_u16, "valid DAG verifies")
+
+  ev_low = vm.VmEventRegs.zero()
+  ev_low.regs[1] = 64
+  act1 = vm.dispatch_event(img.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_low)
+  t.assert_eq(act1.kind.to_u8, hvt.ActionKind.throttle.to_u8, "low jitter throttles")
+  t.assert_eq(act1.param_u64, 250, "throttle ms == 250")
+
+  ev_hi = vm.VmEventRegs.zero()
+  ev_hi.regs[1] = 512
+  act2 = vm.dispatch_event(img.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_hi)
+  t.assert_eq(act2.kind.to_u8, hvt.ActionKind.allow.to_u8, "high jitter allows")
+end
+
+def test_verifier_rejects_zero_jump() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.jmp, 0, 0))
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.pre_commit, pc0, pc1)
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  err = ver.verify_image(img.as_slice, &layout)
+  t.assert_eq(err.to_u16, hvt.VerifyErr.non_positive_jump.to_u16, "rejects zero jump")
+end
+
+def test_verifier_rejects_ro_register_write() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.load_u16, 1, 42))
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.pre_commit, pc0, pc1)
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  err = ver.verify_image(img.as_slice, &layout)
+  t.assert_eq(err.to_u16, hvt.VerifyErr.ro_register_write.to_u16, "rejects RO reg write")
+end
+
+def test_verifier_rejects_missing_return() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.load_u16, 16, 1))
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.nop, 0, 0, 0))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.pre_commit, pc0, pc1)
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  err = ver.verify_image(img.as_slice, &layout)
+  t.assert_eq(err.to_u16, hvt.VerifyErr.missing_return.to_u16, "rejects missing return")
+end
+
+def test_verifier_rejects_tampered_hash() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.pre_commit, pc0, pc1)
+  img = b.finalize()
+  img[img.len - 1] = img[img.len - 1] ^ 0x01
+  layout = ver.HvbcLayout.zero()
+  err = ver.verify_image(img.as_slice, &layout)
+  t.assert_eq(err.to_u16, hvt.VerifyErr.bad_hash.to_u16, "rejects tampered hash")
+end
+
+def test_verifier_rejects_bad_string_offset() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_ri16(hvt.HvbcOp.ret_action_str, hvt.ActionKind.abort.to_u8, 999))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.intent_violation, pc0, pc1)
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  err = ver.verify_image(img.as_slice, &layout)
+  t.assert_eq(err.to_u16, hvt.VerifyErr.bad_string_off.to_u16, "rejects bad string offset")
+end
+
+def test_shannon_entropy_q8() -> Void
+  zeros = StaticArray[U8, 256].zero()
+  e_zero = brk.shannon_entropy_q8(&zeros[0], 256)
+  t.assert_eq(e_zero, 0, "constant buffer entropy == 0")
+
+  uni = StaticArray[U8, 256].zero()
+  i: Usize = 0
+  while i < 256
+    uni[i] = i.to_u8
+    i += 1
+  end
+  e_uni = brk.shannon_entropy_q8(&uni[0], 256)
+  t.assert(e_uni >= 2000 and e_uni <= 2048, "uniform 256-byte entropy ~ 8.0 bits/byte")
+end

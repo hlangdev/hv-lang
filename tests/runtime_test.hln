@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Integration test compiling SPEC Section 10 ServiceGuard and verifying its
+# emitted HVBC policy handlers and DCA transitions.
+
+import "std/test" as t
+import "std/fs" as fs
+import "runtime/hv_types" as hvt
+import "runtime/hv_verifier" as ver
+import "runtime/hv_vm" as vm
+import "runtime/hv_broker" as brk
+import "compiler/parser" as par
+import "compiler/flow" as flw
+
+def test_service_guard_hvbc_and_dca() -> Void
+  src_opt = fs.read_file("examples/service_guard.hlv")
+  t.assert(src_opt != nil, "read examples/service_guard.hlv")
+  if src_opt == nil
+    return
+  end
+  prog = par.parse_source(src_opt)
+  t.assert_eq(prog.errors.len, 0, "service_guard parse errors == 0")
+  fres = flw.analyze_program(prog, true, false)
+  t.assert_eq(fres.errors.len, 0, "service_guard flow errors == 0")
+
+  layout = ver.HvbcLayout.zero()
+  verr = ver.verify_image(fres.hvbc_bytes.as_slice, &layout)
+  t.assert_eq(verr.to_u16, hvt.VerifyErr.ok.to_u16, "HVBC verifies OK")
+  t.assert_eq(layout.intent_count, 1, "1 intent")
+  t.assert_eq(layout.header.dca_count, 2, "2 DCA edges")
+  t.assert_eq(layout.header.handler_count, 4, "4 meta handlers")
+
+  nx: U16 = 0
+  t.assert(brk.step_dca(fres.hvbc_bytes.as_slice, &layout, 1, 0, 1, hvt.Cap.fs_read.to_u16, &nx), "state 0 fs_read valid")
+  t.assert_eq(nx, 1, "transitions to state 1")
+  t.assert(!brk.step_dca(fres.hvbc_bytes.as_slice, &layout, 1, 0, 2, hvt.Cap.fs_write.to_u16, &nx), "out-of-order fs_write rejected")
+  t.assert(brk.step_dca(fres.hvbc_bytes.as_slice, &layout, 1, 1, 2, hvt.Cap.fs_write.to_u16, &nx), "state 1 fs_write valid")
+  t.assert_eq(nx, 2, "transitions to state 2")
+
+  ev1 = vm.VmEventRegs.zero()
+  ev1.regs[1] = 64
+  ev1.regs[2] = 500
+  a1 = vm.dispatch_event(fres.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev1)
+  t.assert_eq(a1.kind.to_u8, hvt.ActionKind.throttle.to_u8, "burst throttles")
+  t.assert_eq(a1.param_u64, 250, "burst throttle == 250ms")
+
+  ev2 = vm.VmEventRegs.zero()
+  ev2.regs[1] = 512
+  ev2.regs[2] = 10
+  a2 = vm.dispatch_event(fres.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev2)
+  t.assert_eq(a2.kind.to_u8, hvt.ActionKind.allow.to_u8, "normal cadence allows")
+
+  ev3 = vm.VmEventRegs.zero()
+  ev3.regs[0] = 7
+  ev3.regs[1] = 800
+  a3 = vm.dispatch_event(fres.hvbc_bytes.as_slice, &layout, hvt.EventKind.entropy_spike, &ev3)
+  t.assert_eq(a3.kind.to_u8, hvt.ActionKind.revoke.to_u8, "entropy spike revokes")
+
+  ev4 = vm.VmEventRegs.zero()
+  ev4.regs[0] = 9
+  ev4.regs[1] = 2048
+  a4 = vm.dispatch_event(fres.hvbc_bytes.as_slice, &layout, hvt.EventKind.residual_exceeded, &ev4)
+  t.assert_eq(a4.kind.to_u8, hvt.ActionKind.step_up_auth.to_u8, "residual exceeded steps up auth")
+
+  ev5 = vm.VmEventRegs.zero()
+  ev5.regs[0] = 11
+  a5 = vm.dispatch_event(fres.hvbc_bytes.as_slice, &layout, hvt.EventKind.intent_violation, &ev5)
+  t.assert_eq(a5.kind.to_u8, hvt.ActionKind.abort.to_u8, "intent violation aborts")
+end

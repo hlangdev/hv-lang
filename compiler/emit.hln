@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Lowers verified HV (.hlv) AST into Target-plane .hln source + embedded
+# .rodata.hv_bc / .note.hv C sections, then compiles via `hlc` (LLVM or C11).
+
+import "std/fs" as fs
+import "std/process" as proc
+import "std/env" as env
+import "runtime/hv_types" as hvt
+import "compiler/parser" as par
+import "compiler/flow" as flw
+import "compiler/hvbc_gen" as bcg
+
+def indent_str(depth: I64) -> String
+  out = ""
+  i: I64 = 0
+  while i < depth
+    out = "#{out}  "
+    i += 1
+  end
+  out
+end
+
+def origin_hln_expr(o: hvt.Origin) -> String
+  if o == hvt.Origin.trusted
+    return "hvt.Origin.trusted"
+  elsif o == hvt.Origin.human_attested
+    return "hvt.Origin.human_attested"
+  elsif o == hvt.Origin.delegated
+    return "hvt.Origin.delegated"
+  elsif o == hvt.Origin.ai_output
+    return "hvt.Origin.ai_output"
+  end
+  "hvt.Origin.net_untrusted"
+end
+
+def rewrite_hv_type_refs(s: String) -> String
+  # Qualify std/hv builtin types inside lowered .hln signatures/expressions.
+  out = s
+  out
+end
+
+def emit_cap_call_expr(cs: par.FlowCallSite) -> String
+  orig_e = origin_hln_expr(cs.flow_origin)
+  q = ""
+  if cs.has_qmark
+    q = "?"
+  end
+  if cs.callee == "Fs.read" and cs.args_raw.len >= 2
+    return "hv.fs_read_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  elsif cs.callee == "Fs.write" and cs.args_raw.len >= 3
+    return "hv.fs_write_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  elsif cs.callee == "Fs.delete" and cs.args_raw.len >= 2
+    return "hv.fs_delete_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  elsif (cs.callee == "Net.send" or cs.callee == "Net.dial") and cs.args_raw.len >= 3
+    return "hv.net_send_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  elsif cs.callee == "Env.get" and cs.args_raw.len >= 2
+    return "hv.env_get_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  elsif cs.callee == "Crypto.sign" and cs.args_raw.len >= 2
+    return "hv.crypto_sign_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  elsif cs.callee == "Process.spawn" and cs.args_raw.len >= 3
+    return "hv.process_spawn_call(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8})#{q}"
+  end
+  ""
+end
+
+def emit_stmts(out: Array[String], stmts: Array[par.FlowStmt], depth: I64, in_sanitizer: Bool, ret_type: String) -> Void
+  ind = indent_str(depth)
+  i: Usize = 0
+  while i < stmts.len
+    st = stmts[i]
+    if st.kind == par.FlowStmtKind.assign_stmt
+      rhs = st.rhs_raw
+      cs = st.rhs_call
+      if cs != nil and cs.is_cap
+        rewritten = emit_cap_call_expr(cs)
+        if rewritten.len > 0
+          rhs = rewritten
+        end
+      end
+      if st.target_type.len > 0
+        out.push("#{ind}#{st.target_var}: #{st.target_type} = #{rhs}\n")
+      else
+        out.push("#{ind}#{st.target_var} = #{rhs}\n")
+      end
+    elsif st.kind == par.FlowStmtKind.expr_stmt
+      if st.is_commit
+        qm = ""
+        if st.commit_qmark
+          qm = "?"
+        end
+        out.push("#{ind}hv.hv_commit_intent(#{st.commit_ctx})#{qm}\n")
+      else
+        rhs = st.rhs_raw
+        cs2 = st.rhs_call
+        if cs2 != nil and cs2.is_cap
+          rewritten2 = emit_cap_call_expr(cs2)
+          if rewritten2.len > 0
+            rhs = rewritten2
+          end
+        end
+        out.push("#{ind}#{rhs}\n")
+      end
+    elsif st.kind == par.FlowStmtKind.return_stmt
+      rhs = st.rhs_raw
+      cs3 = st.rhs_call
+      if cs3 != nil and cs3.is_cap
+        rewritten3 = emit_cap_call_expr(cs3)
+        if rewritten3.len > 0
+          rhs = rewritten3
+        end
+      end
+      out.push("#{ind}return #{rhs}\n")
+    elsif st.kind == par.FlowStmtKind.if_stmt
+      out.push("#{ind}if #{st.cond_raw}\n")
+      emit_stmts(out, st.body, depth + 1, in_sanitizer, ret_type)
+      if st.else_body.len > 0
+        out.push("#{ind}else\n")
+        emit_stmts(out, st.else_body, depth + 1, in_sanitizer, ret_type)
+      end
+      out.push("#{ind}end\n")
+    elsif st.kind == par.FlowStmtKind.while_stmt
+      out.push("#{ind}while #{st.cond_raw}\n")
+      emit_stmts(out, st.body, depth + 1, in_sanitizer, ret_type)
+      out.push("#{ind}end\n")
+    elsif st.kind == par.FlowStmtKind.for_stmt
+      out.push("#{ind}for #{st.for_var} in #{st.cond_raw}\n")
+      emit_stmts(out, st.body, depth + 1, in_sanitizer, ret_type)
+      out.push("#{ind}end\n")
+    elsif st.kind == par.FlowStmtKind.match_stmt
+      if st.target_var.len > 0
+        out.push("#{ind}#{st.target_var} = match #{st.scrutinee_raw}\n")
+      else
+        out.push("#{ind}match #{st.scrutinee_raw}\n")
+      end
+      ai: Usize = 0
+      while ai < st.arms.len
+        arm = st.arms[ai]
+        if arm.is_else
+          out.push("#{ind}else\n")
+        else
+          out.push("#{ind}when #{arm.pattern_raw}\n")
+        end
+        emit_stmts(out, arm.body, depth + 1, in_sanitizer, ret_type)
+        ai += 1
+      end
+      out.push("#{ind}end\n")
+    elsif st.kind == par.FlowStmtKind.intent_stmt
+      ispec = st.intent_spec
+      if ispec != nil
+        cv = ispec.ctx_var
+        out.push("#{ind}__hv_ctx_r_#{ispec.intent_id} = hv.hv_enter_intent(#{ispec.intent_id})\n")
+        out.push("#{ind}match __hv_ctx_r_#{ispec.intent_id}\n")
+        out.push("#{ind}when .err(__hv_e_#{ispec.intent_id})\n")
+        if ret_type == "I32"
+          out.push("#{ind}  return __hv_e_#{ispec.intent_id}.to_u16.to_i32\n")
+        elsif ret_type == "Void"
+          out.push("#{ind}  return\n")
+        else
+          out.push("#{ind}  return #{ret_type}.err(__hv_e_#{ispec.intent_id})\n")
+        end
+        out.push("#{ind}when .ok(#{cv})\n")
+        out.push("#{ind}  defer hv.hv_exit_intent(#{cv}, false)\n")
+        emit_stmts(out, st.body, depth + 1, in_sanitizer, ret_type)
+        out.push("#{ind}end\n")
+      end
+    end
+    i += 1
+  end
+end
+
+def emit_target_hln(prog: par.HvProgram) -> String
+  out = Array[String].new()
+  out.push("# Generated by hvc (HV -> Target .hln)\n")
+  out.push("import \"std/result\" as result\n")
+  out.push("import \"runtime/hv_types\" as hvt\n")
+  out.push("import \"runtime/hv_broker\" as brk\n")
+  out.push("import \"std/hv\" as hv\n")
+  out.push("type Result[T, E] = result.Result[T, E]\n")
+  out.push("type HvErr = hvt.HvErr\n")
+  out.push("type Unit = hvt.Unit\n")
+  out.push("type Origin = hvt.Origin\n")
+  out.push("type Cap = hvt.Cap\n")
+  out.push("type EffectMode = hvt.EffectMode\n")
+  out.push("type CausalAuth = hvt.CausalAuth\n")
+  out.push("type IntentCtx = hv.IntentCtx\n")
+  out.push("extern \"C\" def hv_embedded_bc_ptr() -> Ptr[U8] = \"hv_embedded_bc_ptr\"\n")
+  out.push("extern \"C\" def hv_embedded_bc_len() -> Usize = \"hv_embedded_bc_len\"\n")
+
+  ii: Usize = 0
+  while ii < prog.imports.len
+    imp = prog.imports[ii]
+    if imp != "import \"std/hv\" as hv" and imp != "import \"std/result\" as result"
+      out.push("#{imp}\n")
+    end
+    ii += 1
+  end
+
+  pi: Usize = 0
+  while pi < prog.passthroughs.len
+    out.push("\n#{prog.passthroughs[pi]}\n")
+    pi += 1
+  end
+
+  ei: Usize = 0
+  while ei < prog.externs.len
+    out.push("\n#{prog.externs[ei].raw_hln}\n")
+    ei += 1
+  end
+
+  has_main = false
+  fi: Usize = 0
+  while fi < prog.funcs.len
+    fn_decl = prog.funcs[fi]
+    fname = fn_decl.name
+    if fname == "main"
+      has_main = true
+      out.push("\n@[export(\"__hv_target_main_c\")]\n")
+      fname = "__hv_target_main"
+    else
+      out.push("\n")
+    end
+    if fn_decl.is_nogc
+      out.push("@[nogc]\n")
+    end
+    ps = ""
+    kpi: Usize = 0
+    while kpi < fn_decl.params.len
+      if kpi > 0
+        ps = "#{ps}, "
+      end
+      ps = "#{ps}#{fn_decl.params[kpi].name}: #{fn_decl.params[kpi].base_type}"
+      kpi += 1
+    end
+    out.push("def #{fname}(#{ps}) -> #{fn_decl.ret_type}\n")
+    emit_stmts(out, fn_decl.body, 1, fn_decl.is_sanitizer, fn_decl.ret_type)
+    out.push("end\n")
+    fi += 1
+  end
+
+  if has_main
+    out.push("\nextern \"C\" def __hv_target_main_c() -> I32 = \"__hv_target_main_c\"\n")
+    out.push("\n@[nogc]\n")
+    out.push("def main() -> I32\n")
+    out.push("  brk.hv_boot_and_run(hv_embedded_bc_ptr(), hv_embedded_bc_len(), &__hv_target_main_c)\n")
+    out.push("end\n")
+  end
+
+  # Join output lines.
+  total: Usize = 0
+  oi: Usize = 0
+  while oi < out.len
+    total += out[oi].len
+    oi += 1
+  end
+  buf = Array[U8].new()
+  oi = 0
+  while oi < out.len
+    sp = out[oi].cstr
+    j: Usize = 0
+    while j < out[oi].len
+      buf.push(sp[j])
+      j += 1
+    end
+    oi += 1
+  end
+  buf.as_slice.to_string
+end
+
+def format_c_byte_array(arr: Slice[U8]) -> String
+  out = Array[String].new()
+  i: Usize = 0
+  while i < arr.len
+    if i > 0
+      if (i % 16) == 0
+        out.push(",\n  ")
+      else
+        out.push(", ")
+      end
+    end
+    out.push("#{arr[i]}")
+    i += 1
+  end
+  buf = Array[U8].new()
+  oi: Usize = 0
+  while oi < out.len
+    sp = out[oi].cstr
+    j: Usize = 0
+    while j < out[oi].len
+      buf.push(sp[j])
+      j += 1
+    end
+    oi += 1
+  end
+  buf.as_slice.to_string
+end
+
+def emit_sections_c(hvbc: Slice[U8], note: Slice[U8]) -> String
+  bc_list = format_c_byte_array(hvbc)
+  nt_list = format_c_byte_array(note)
+  s = "/* Generated by hvc: embedded .rodata.hv_bc and .note.hv sections */\n"
+  s = "#{s}#include <stddef.h>\n#include <stdint.h>\n\n"
+  s = "#{s}#if defined(__APPLE__)\n"
+  s = "#{s}#define HV_SEC_BC __attribute__((section(\"__RODATA,__hv_bc\"), used))\n"
+  s = "#{s}#define HV_SEC_NOTE __attribute__((section(\"__RODATA,__hv_note\"), used))\n"
+  s = "#{s}#else\n"
+  s = "#{s}#define HV_SEC_BC __attribute__((section(\".rodata.hv_bc\"), used))\n"
+  s = "#{s}#define HV_SEC_NOTE __attribute__((section(\".note.hv\"), used))\n"
+  s = "#{s}#endif\n\n"
+  s = "#{s}static const uint8_t hv_bc_data[#{hvbc.len}] HV_SEC_BC = {\n  #{bc_list}\n};\n\n"
+  s = "#{s}static const uint8_t hv_note_data[#{note.len}] HV_SEC_NOTE = {\n  #{nt_list}\n};\n\n"
+  s = "#{s}const uint8_t *hv_embedded_bc_ptr(void) { return hv_bc_data; }\n"
+  s = "#{s}size_t hv_embedded_bc_len(void) { return sizeof(hv_bc_data); }\n"
+  s = "#{s}const uint8_t *hv_embedded_note_ptr(void) { return hv_note_data; }\n"
+  s = "#{s}size_t hv_embedded_note_len(void) { return sizeof(hv_note_data); }\n"
+  s
+end
+
+def resolve_hv_root() -> String
+  r_opt = env.get("HV_HOME")
+  if r_opt != nil and r_opt.len > 0
+    return r_opt
+  end
+  if fs.exists("runtime/hv_os.c") and fs.exists("std/hv.hln")
+    return "."
+  end
+  "."
+end
+
+def resolve_hlc_bin() -> String
+  h_opt = env.get("HLC")
+  if h_opt != nil and h_opt.len > 0
+    return h_opt
+  end
+  home_opt = env.get("HOME")
+  if home_opt != nil
+    cand = "#{home_opt}/.local/bin/hlc"
+    if fs.exists(cand)
+      return cand
+    end
+  end
+  "hlc"
+end
+
+def build_executable(
+  entry_path: String,
+  src: String,
+  prog: par.HvProgram,
+  fres: flw.FlowResult,
+  out_bin: String,
+  backend: String,
+  attested: Bool
+) -> I32
+  pflags: U16 = 0
+  if fres.policy_strict
+    pflags = 1
+  end
+  ffi_p: U16 = 0
+  if fres.ffi_unverified
+    ffi_p = 1
+  end
+  note = bcg.build_note_hv(src.slice(0, src.len), fres.hvbc_bytes.as_slice, pflags, ffi_p, attested)
+
+  gen_hln = emit_target_hln(prog)
+  sec_c = emit_sections_c(fres.hvbc_bytes.as_slice, note.as_slice)
+
+  pid = proc.pid()
+  tmp_hln = "/tmp/hvc_gen_#{pid}.hln"
+  tmp_sec_c = "/tmp/hvc_sec_#{pid}.c"
+  tmp_sec_o = "/tmp/hvc_sec_#{pid}.o"
+  tmp_os_o = "/tmp/hvc_os_#{pid}.o"
+
+  if !fs.write_file(tmp_hln, gen_hln)
+    proc.eputs("hvc build: failed to write lowered H source '#{tmp_hln}'")
+    return 1
+  end
+  if !fs.write_file(tmp_sec_c, sec_c)
+    proc.eputs("hvc build: failed to write section C source '#{tmp_sec_c}'")
+    return 1
+  end
+
+  hv_root = resolve_hv_root()
+  hlc = resolve_hlc_bin()
+
+  # Compile section object and runtime OS shim object.
+  rc1 = proc.run("cc -std=c11 -O2 -fPIC -c #{tmp_sec_c} -o #{tmp_sec_o}")
+  if rc1 != 0
+    proc.eputs("hvc build: failed to compile .rodata.hv_bc / .note.hv sections")
+    return rc1
+  end
+
+  os_obj = "#{hv_root}/build/lib/hv_os.o"
+  if !fs.exists(os_obj)
+    rc_os = proc.run("cc -std=c11 -O2 -fPIC -c #{hv_root}/runtime/hv_os.c -o #{tmp_os_o}")
+    if rc_os != 0
+      proc.eputs("hvc build: failed to compile runtime/hv_os.c")
+      return rc_os
+    end
+    os_obj = tmp_os_o
+  end
+
+  be_flag = "--backend llvm"
+  if backend == "c11" or backend == "c"
+    be_flag = "--backend c"
+  end
+
+  cmd = "#{hlc} #{be_flag} -O2 -I #{hv_root} #{tmp_hln} #{os_obj} #{tmp_sec_o} -o #{out_bin}"
+  rc2 = proc.run(cmd)
+  _ = fs.remove(tmp_hln)
+  _ = fs.remove(tmp_sec_c)
+  _ = fs.remove(tmp_sec_o)
+  if fs.exists(tmp_os_o)
+    _ = fs.remove(tmp_os_o)
+  end
+  if rc2 != 0
+    proc.eputs("hvc build: hlc compilation failed (entry='#{entry_path}')")
+    return rc2
+  end
+  0
+end

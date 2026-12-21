@@ -1,0 +1,296 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Single-pass linear-time @[nogc] HVBC bytecode verifier.
+# Layout of .rodata.hv_bc image:
+#   [0..32)   HvbcHeader (flags high byte encodes intent_count_lo, extended by 4-byte intent_count prefix in payload)
+#   Payload (covered by blake3_prefix):
+#     [32..36)  intent_count: U32
+#     intent_table[intent_count]  (32 bytes each)
+#     dca_table[dca_count]        (16 bytes each)
+#     handler_table[handler_count](16 bytes each)
+#     insns[insn_count]           (4 bytes each)
+#     ro_strings[ro_str_size]     (NUL-terminated UTF-8)
+
+import "std/binary" as binary
+import "runtime/hv_types" as hvt
+import "runtime/hv_blake3" as b3
+
+struct HvbcLayout
+  header: hvt.HvbcHeader
+  intent_count: U32
+  intent_off: Usize
+  dca_off: Usize
+  handler_off: Usize
+  insn_off: Usize
+  str_off: Usize
+  total_len: Usize
+end
+
+@[nogc]
+def parse_header(img: Slice[U8]) -> hvt.HvbcHeader
+  hdr = hvt.HvbcHeader.zero()
+  if img.len < 32
+    return hdr
+  end
+  hdr.magic[0] = img[0]
+  hdr.magic[1] = img[1]
+  hdr.magic[2] = img[2]
+  hdr.magic[3] = img[3]
+  hdr.version = binary.get_u16_le(img, 4)
+  hdr.flags = binary.get_u16_le(img, 6)
+  hdr.dca_count = binary.get_u32_le(img, 8)
+  hdr.handler_count = binary.get_u32_le(img, 12)
+  hdr.insn_count = binary.get_u32_le(img, 16)
+  hdr.ro_str_size = binary.get_u32_le(img, 20)
+  hdr.blake3_prefix = binary.get_u64_le(img, 24)
+  hdr
+end
+
+@[nogc]
+def compute_layout(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
+  if img.len < 36
+    return hvt.VerifyErr.too_small
+  end
+  hdr = parse_header(img)
+  if hdr.magic[0] != 72 or hdr.magic[1] != 86 or hdr.magic[2] != 66 or hdr.magic[3] != 67
+    return hvt.VerifyErr.bad_magic
+  end
+  if hdr.version != hvt.hvbc_version()
+    return hvt.VerifyErr.bad_version
+  end
+  if hdr.insn_count > hvt.hvbc_max_insns()
+    return hvt.VerifyErr.insn_limit
+  end
+
+  intent_count = binary.get_u32_le(img, 32)
+  if intent_count > 4096 or hdr.dca_count > 65536 or hdr.handler_count > 256
+    return hvt.VerifyErr.table_oob
+  end
+
+  intent_off: Usize = 36
+  intent_bytes = intent_count.to_usize * 32
+  dca_off = intent_off + intent_bytes
+  dca_bytes = hdr.dca_count.to_usize * 16
+  handler_off = dca_off + dca_bytes
+  handler_bytes = hdr.handler_count.to_usize * 16
+  insn_off = handler_off + handler_bytes
+  insn_bytes = hdr.insn_count.to_usize * 4
+  str_off = insn_off + insn_bytes
+  total_len = str_off + hdr.ro_str_size.to_usize
+
+  if total_len > img.len
+    return hvt.VerifyErr.table_oob
+  end
+
+  out_layout.header = hdr
+  out_layout.intent_count = intent_count
+  out_layout.intent_off = intent_off
+  out_layout.dca_off = dca_off
+  out_layout.handler_off = handler_off
+  out_layout.insn_off = insn_off
+  out_layout.str_off = str_off
+  out_layout.total_len = total_len
+  hvt.VerifyErr.ok
+end
+
+@[nogc]
+def valid_cstr_offset(img: Slice[U8], str_base: Usize, str_size: Usize, off: Usize) -> Bool
+  if off >= str_size
+    return false
+  end
+  i = off
+  while i < str_size
+    if img[str_base + i] == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def verify_handler_dag(img: Slice[U8], layout: Ptr[HvbcLayout], pc_start: U32, pc_end: U32) -> hvt.VerifyErr
+  if pc_start >= pc_end or pc_end > layout.header.insn_count
+    return hvt.VerifyErr.bad_handler_range
+  end
+  count = (pc_end - pc_start).to_usize
+  if count == 0 or count > 65536
+    return hvt.VerifyErr.bad_handler_range
+  end
+
+  # Use a scoped arena for linear-time backward definite-return verification.
+  with_arena(count + 64) do |a|
+    can_ret = a.alloc_slice[U8](count)
+    # Single reverse pass validates every instruction, jump target, register, string offset,
+    # and computes exact definite-return reachability in O(count).
+    idx = count
+    while idx > 0
+      idx -= 1
+      abs_pc = pc_start.to_usize + idx
+      insn = binary.get_u32_le(img, layout.insn_off + abs_pc * 4)
+      op_raw = ((insn >> 24) & 0xFF).to_u8
+      dst = ((insn >> 16) & 0xFF).to_u8
+      src_a = ((insn >> 8) & 0xFF).to_u8
+      src_b = (insn & 0xFF).to_u8
+      imm16 = (insn & 0xFFFF).to_u16
+
+      if op_raw == hvt.HvbcOp.nop.to_u8
+        if idx + 1 >= count
+          return hvt.VerifyErr.missing_return
+        end
+        can_ret[idx] = can_ret[idx + 1]
+      elsif op_raw == hvt.HvbcOp.mov.to_u8 or op_raw == hvt.HvbcOp.log_not.to_u8
+        if dst < 16 or dst >= 32
+          return hvt.VerifyErr.ro_register_write
+        end
+        if src_a >= 32
+          return hvt.VerifyErr.bad_register
+        end
+        if idx + 1 >= count
+          return hvt.VerifyErr.missing_return
+        end
+        can_ret[idx] = can_ret[idx + 1]
+      elsif op_raw == hvt.HvbcOp.load_i16.to_u8 or op_raw == hvt.HvbcOp.load_u16.to_u8 or op_raw == hvt.HvbcOp.shl_or_u16.to_u8
+        if dst < 16 or dst >= 32
+          return hvt.VerifyErr.ro_register_write
+        end
+        if idx + 1 >= count
+          return hvt.VerifyErr.missing_return
+        end
+        can_ret[idx] = can_ret[idx + 1]
+      elsif op_raw >= hvt.HvbcOp.add.to_u8 and op_raw <= hvt.HvbcOp.log_or.to_u8
+        if dst < 16 or dst >= 32
+          return hvt.VerifyErr.ro_register_write
+        end
+        if src_a >= 32 or src_b >= 32
+          return hvt.VerifyErr.bad_register
+        end
+        if idx + 1 >= count
+          return hvt.VerifyErr.missing_return
+        end
+        can_ret[idx] = can_ret[idx + 1]
+      elsif op_raw == hvt.HvbcOp.jmp.to_u8
+        if imm16 == 0
+          return hvt.VerifyErr.non_positive_jump
+        end
+        target = idx + imm16.to_usize
+        if target >= count
+          return hvt.VerifyErr.jump_oob
+        end
+        can_ret[idx] = can_ret[target]
+      elsif op_raw == hvt.HvbcOp.jz.to_u8 or op_raw == hvt.HvbcOp.jnz.to_u8
+        if dst >= 32
+          return hvt.VerifyErr.bad_register
+        end
+        if imm16 == 0
+          return hvt.VerifyErr.non_positive_jump
+        end
+        target = idx + imm16.to_usize
+        if target >= count
+          return hvt.VerifyErr.jump_oob
+        end
+        if idx + 1 >= count
+          return hvt.VerifyErr.missing_return
+        end
+        if can_ret[idx + 1] == 1 and can_ret[target] == 1
+          can_ret[idx] = 1
+        else
+          can_ret[idx] = 0
+        end
+      elsif op_raw == hvt.HvbcOp.jeq.to_u8 or op_raw == hvt.HvbcOp.jgt.to_u8 or op_raw == hvt.HvbcOp.jge.to_u8
+        if dst >= 32 or src_a >= 32
+          return hvt.VerifyErr.bad_register
+        end
+        if src_b == 0
+          return hvt.VerifyErr.non_positive_jump
+        end
+        target = idx + src_b.to_usize
+        if target >= count
+          return hvt.VerifyErr.jump_oob
+        end
+        if idx + 1 >= count
+          return hvt.VerifyErr.missing_return
+        end
+        if can_ret[idx + 1] == 1 and can_ret[target] == 1
+          can_ret[idx] = 1
+        else
+          can_ret[idx] = 0
+        end
+      elsif op_raw == hvt.HvbcOp.ret_action.to_u8
+        if dst > hvt.ActionKind.abort.to_u8
+          return hvt.VerifyErr.bad_action
+        end
+        if src_a >= 32 or src_b >= 32
+          return hvt.VerifyErr.bad_register
+        end
+        can_ret[idx] = 1
+      elsif op_raw == hvt.HvbcOp.ret_action_str.to_u8
+        if dst != hvt.ActionKind.revoke.to_u8 and dst != hvt.ActionKind.abort.to_u8
+          return hvt.VerifyErr.bad_action
+        end
+        if !valid_cstr_offset(img, layout.str_off, layout.header.ro_str_size.to_usize, imm16.to_usize)
+          return hvt.VerifyErr.bad_string_off
+        end
+        can_ret[idx] = 1
+      else
+        return hvt.VerifyErr.bad_opcode
+      end
+    end
+
+    if can_ret[0] != 1
+      return hvt.VerifyErr.missing_return
+    end
+  end
+
+  hvt.VerifyErr.ok
+end
+
+@[nogc]
+def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
+  err = compute_layout(img, out_layout)
+  if err != hvt.VerifyErr.ok
+    return err
+  end
+
+  # Verify BLAKE3 integrity prefix over payload bytes [32..total_len).
+  payload = img.slice(32, out_layout.total_len)
+  actual_prefix = b3.hash_prefix_u64(payload)
+  if actual_prefix != out_layout.header.blake3_prefix
+    return hvt.VerifyErr.bad_hash
+  end
+
+  # Validate intent table string offsets.
+  i: Usize = 0
+  while i < out_layout.intent_count.to_usize
+    base = out_layout.intent_off + i * 32
+    label_off = binary.get_u32_le(img, base + 20).to_usize
+    prefix_off = binary.get_u32_le(img, base + 24).to_usize
+    net_off = binary.get_u32_le(img, base + 28).to_usize
+    if !valid_cstr_offset(img, out_layout.str_off, out_layout.header.ro_str_size.to_usize, label_off)
+      return hvt.VerifyErr.bad_string_off
+    end
+    if prefix_off != 0xFFFFFFFF and !valid_cstr_offset(img, out_layout.str_off, out_layout.header.ro_str_size.to_usize, prefix_off)
+      return hvt.VerifyErr.bad_string_off
+    end
+    if net_off != 0xFFFFFFFF and !valid_cstr_offset(img, out_layout.str_off, out_layout.header.ro_str_size.to_usize, net_off)
+      return hvt.VerifyErr.bad_string_off
+    end
+    i += 1
+  end
+
+  # Validate every meta handler DAG.
+  h: Usize = 0
+  while h < out_layout.header.handler_count.to_usize
+    hbase = out_layout.handler_off + h * 16
+    pc_start = binary.get_u32_le(img, hbase + 4)
+    pc_end = binary.get_u32_le(img, hbase + 8)
+    herr = verify_handler_dag(img, out_layout, pc_start, pc_end)
+    if herr != hvt.VerifyErr.ok
+      return herr
+    end
+    h += 1
+  end
+
+  hvt.VerifyErr.ok
+end
