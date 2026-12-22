@@ -1,8 +1,8 @@
 # HV ("H Vigil") Wiki
 
-HV (`.hlv`) is a security-hardened userspace dialect of the **H** programming language. It keeps H's syntax, compile-time `nil` safety, LLVM and C11 backends, and `@[nogc]` memory model, then wraps application code in a kernel-partitioned Broker and Target runtime.
+HV (`.hlv`) is a security-hardened userspace dialect of the **H** programming language. It keeps H's syntax, compile-time `nil` safety, native LLVM codegen (C11 backend pending `StaticArray`/payload-enum support in `hlc`), and `@[nogc]` memory model, then wraps application code in a kernel-partitioned Broker and Target runtime.
 
-The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the H toolchain (`hlc`). The current specification and compiler version is `0.0.1`.
+The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the H toolchain (`hlc`). The current specification is Draft `v0.0.1` and the compiler version is `0.0.2`.
 
 ## Documentation Map
 

@@ -5,7 +5,9 @@
 # deterministic Q8.8 VM evaluation, and Shannon byte entropy.
 
 import "std/test" as t
+import "std/hex" as hex
 import "runtime/hv_types" as hvt
+import "runtime/hv_crypto" as cry
 import "runtime/hv_verifier" as ver
 import "runtime/hv_vm" as vm
 import "runtime/hv_broker" as brk
@@ -18,7 +20,7 @@ def test_abi_struct_sizes() -> Void
   t.assert_eq(sizeof[hvt.IntentDesc](), 32, "IntentDesc size")
   t.assert_eq(sizeof[hvt.DcaEdge](), 16, "DcaEdge size")
   t.assert_eq(sizeof[hvt.HandlerEntry](), 16, "HandlerEntry size")
-  t.assert_eq(sizeof[hvt.NoteHv](), 128, "NoteHv size")
+  t.assert_eq(sizeof[hvt.NoteHv](), 192, "NoteHv size")
   t.assert_eq(sizeof[brk.IpcReq](), 48, "IpcReq size")
   t.assert_eq(sizeof[brk.IpcResp](), 32, "IpcResp size")
 end
@@ -211,4 +213,81 @@ def test_verifier_rejects_bad_opcode_and_jump_oob() -> Void
   img4 = b4.finalize()
   l4 = ver.HvbcLayout.zero()
   t.assert_eq(ver.verify_image(img4.as_slice, &l4).to_u16, hvt.VerifyErr.bad_action.to_u16, "rejects bad action")
+end
+
+def test_verify_note_hv() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  p0 = b.current_pc()
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  p1 = b.current_pc()
+  b.add_handler(hvt.EventKind.pre_commit, p0, p1)
+  img = b.finalize()
+  src = "def main() -> I32\n  0\nend\n"
+  note = bcg.build_note_hv(src.slice(0, src.len), img.as_slice, 1, 0, true)
+  t.assert_eq(ver.verify_note_hv(note.as_slice, img.as_slice).to_u16, hvt.VerifyErr.ok.to_u16, "valid .note.hv verifies")
+
+  # Tamper hvbc_blake3
+  bad_bc = bcg.build_note_hv(src.slice(0, src.len), img.as_slice, 1, 0, true)
+  bad_bc[48] = bad_bc[48] ^ 0x01
+  t.assert_eq(ver.verify_note_hv(bad_bc.as_slice, img.as_slice).to_u16, hvt.VerifyErr.bad_hash.to_u16, "tampered hvbc_blake3 fails")
+
+  # Tamper source_merkle_blake3 (breaks attested commitment)
+  bad_src = bcg.build_note_hv(src.slice(0, src.len), img.as_slice, 1, 0, true)
+  bad_src[16] = bad_src[16] ^ 0x01
+  t.assert_eq(ver.verify_note_hv(bad_src.as_slice, img.as_slice).to_u16, hvt.VerifyErr.bad_hash.to_u16, "tampered source_merkle fails commitment")
+
+  # Tamper header policy_flags (breaks Ed25519 signature over [0..80))
+  bad_hdr = bcg.build_note_hv(src.slice(0, src.len), img.as_slice, 1, 0, true)
+  bad_hdr[6] = bad_hdr[6] ^ 0x01
+  t.assert_eq(ver.verify_note_hv(bad_hdr.as_slice, img.as_slice).to_u16, hvt.VerifyErr.bad_hash.to_u16, "tampered policy_flags fails Ed25519")
+
+  # Tamper Ed25519 pubkey slot
+  bad_pk = bcg.build_note_hv(src.slice(0, src.len), img.as_slice, 1, 0, true)
+  bad_pk[80] = bad_pk[80] ^ 0x01
+  t.assert_eq(ver.verify_note_hv(bad_pk.as_slice, img.as_slice).to_u16, hvt.VerifyErr.bad_hash.to_u16, "tampered pubkey fails Ed25519")
+
+  # Tamper Ed25519 signature slot
+  bad_sig = bcg.build_note_hv(src.slice(0, src.len), img.as_slice, 1, 0, true)
+  bad_sig[112] = bad_sig[112] ^ 0x01
+  t.assert_eq(ver.verify_note_hv(bad_sig.as_slice, img.as_slice).to_u16, hvt.VerifyErr.bad_hash.to_u16, "tampered Ed25519 sig fails")
+end
+
+def test_ed25519_rfc8032_and_aead_roundtrip() -> Void
+  # RFC 8032 Section 7.1 Test Vector 1 (empty message)
+  seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  exp_pk = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  exp_sig = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  seed_dec = hex.decode(seed_hex)
+  seed = StaticArray[U8, 32].zero()
+  match seed_dec
+  when .ok(sb)
+    i: Usize = 0
+    while i < 32
+      seed[i] = sb[i]
+      i += 1
+    end
+  when .err(_)
+    t.assert(false, "decode RFC 8032 seed")
+  end
+  pk = cry.ed25519_public_key(seed)
+  t.assert(hex.encode(pk.as_slice) == exp_pk, "RFC 8032 Ed25519 pubkey matches")
+  empty = StaticArray[U8, 1].zero()
+  sig = cry.ed25519_sign(seed, empty.as_slice.slice(0, 0))
+  t.assert(hex.encode(sig.as_slice) == exp_sig, "RFC 8032 Ed25519 signature matches")
+  t.assert(cry.ed25519_verify(pk.as_slice, empty.as_slice.slice(0, 0), sig.as_slice), "Ed25519 verifies")
+  sig[0] = sig[0] ^ 0x01
+  t.assert(!cry.ed25519_verify(pk.as_slice, empty.as_slice.slice(0, 0), sig.as_slice), "tampered Ed25519 rejected")
+
+  # ChaCha20-Poly1305 AEAD seal/open round-trip and tamper rejection
+  nonce = StaticArray[U8, 12].zero()
+  nonce[0] = 7
+  pt = "broker-secret-payload"
+  ct = StaticArray[U8, 21].zero()
+  out_pt = StaticArray[U8, 21].zero()
+  aad = empty.as_slice.slice(0, 0)
+  tag = cry.aead_seal_raw(seed.as_slice, nonce.as_slice, aad, pt.slice(0, pt.len), ct.as_slice)
+  t.assert(cry.aead_open_raw(seed.as_slice, nonce.as_slice, aad, ct.as_slice, tag.as_slice, out_pt.as_slice), "AEAD opens cleanly")
+  t.assert(out_pt.as_slice.to_string == pt, "AEAD plaintext matches")
+  tag[15] = tag[15] ^ 0x80
+  t.assert(!cry.aead_open_raw(seed.as_slice, nonce.as_slice, aad, ct.as_slice, tag.as_slice, out_pt.as_slice), "tampered AEAD tag rejected")
 end

@@ -34,7 +34,7 @@ Calling an `@[opaque]` function preserves the joined `Origin` of its inputs and 
 - Bare `@[opaque]` adds `64.0` bits (`16384` in Q8.8).
 - When all inputs are `trusted`, the residual charge is `0`.
 
-Capability sinks check `@[max_residual_bits(N)]` (default `0` for `EffectMode.immediate` sinks, `64` for `Cap.fs_read`, `16` for `Cap.env_read`). Under `--policy=strict`, exceeding `res_bits` fails at compile time. Under `--policy=audit` with an `Event.residual_exceeded` handler in `meta`, the check defers to the Broker for step-up auth, revocation, or abort.
+Capability sinks check `@[max_residual_bits(N)]` (default `0` for `EffectMode.immediate` sinks, `64` for `Cap.fs_read`, `16` for `Cap.env_read`) and `@[max_branch_bits(M)]`. Under `--policy=strict`, exceeding `pc_bits` or `res_bits` fails at compile time. Under `--policy=audit` with an `Event.residual_exceeded` or `Event.branch_budget_exceeded` handler in `meta`, the check defers to the Broker for step-up auth, capability degradation, throttling, revocation, or abort. Functions may also declare `@[sensitive(Cap, ...)]` to require matching `with_intent` capabilities and `@[auth(CausalAuth)]` to enforce a minimum intent authorization tier.
 
 ## Sanitizers (`@[sanitizer]`)
 
@@ -51,7 +51,7 @@ def parse_port(raw: String~net_untrusted) -> Result[U16~trusted, HvErr]
 end
 ```
 
-`.declassify_trusted` resets the value's `Origin` to `trusted` and clears its `pc_bits` and `res_bits`. Inside an active `with_intent` block, the runtime can record which sanitizer cleared the value via `sanitizer_note` in the Causal Ledger.
+`.declassify_trusted` resets the value's `Origin` to `trusted` and clears its `pc_bits` and `res_bits`. Inside an active `with_intent` block, `hvc` emits an `hv_sanitizer_note` IPC call so the Broker records which sanitizer cleared the value in the Causal Ledger.
 
 ## Recursive `.hln` Import FFI Guard
 
@@ -61,7 +61,7 @@ If any reachable `.hln` module declares an `extern "C"` function without `@[opaq
 
 ## Intent Envelopes (`with_intent`)
 
-Capability calls (`Fs.read`, `Fs.read_bytes`, `Fs.write`, `Fs.write_bytes`, `Fs.delete`, `Net.send`, `Net.send_bytes`, `Net.dial`, `Env.get`, `Crypto.sign`, `Process.spawn`) must run inside a `with_intent` block. Ambient calls outside `with_intent` are rejected unless the enclosing function carries `@[ambient_caps(...)]` in non-strict mode.
+Capability calls (`Fs.read`, `Fs.read_bytes`, `Fs.write`, `Fs.write_bytes`, `Fs.delete`, `Net.send`, `Net.send_bytes`, `Net.dial`, `Net.listen`, `Net.listen_bytes`, `Env.get`, `Crypto.sign`, `Crypto.public_key`, `Crypto.seal`, `Crypto.unseal`, `Process.spawn`) must run inside a `with_intent` block. Nested calls inside arguments, binary expressions, conditions, and returns are analyzed recursively so nested `@[opaque]` calls and nested ambient capabilities cannot bypass checks. Ambient calls outside `with_intent` are rejected unless the enclosing function carries `@[ambient_caps(...)]` in non-strict mode.
 
 ```ruby
 with_intent(
@@ -87,7 +87,7 @@ Envelope parameters:
 | `caps` | Static capability allowlist (`Cap.fs_read`, `fs_write`, `fs_delete`, `net_dial`, `net_listen`, `process_spawn`, `crypto_sign`, `env_read`). |
 | `mode` | `EffectMode.staged` (shadow write until commit) or `EffectMode.immediate` (direct effect). |
 | `path_prefix` | Directory scope for filesystem capabilities. |
-| `net_allow` | Exact `host:port` allowlist for `Cap.net_dial`. |
+| `net_allow` | Exact allowlist for `Cap.net_dial` and `Cap.net_listen` (supports `host:port`, `tcp://host:port`, `udp://host:port`, `tls://host:port`, and opt-in `tls+insecure://host:port`). |
 | `max_ops` | Maximum Broker capability transitions allowed inside the block. |
 | `max_entropy_delta` | Max Shannon entropy increase in bits/byte before `Event.entropy_spike` fires. |
 | `egress_bytes_max` | Cumulative outbound byte cap across the intent lifetime. |
@@ -101,10 +101,10 @@ At runtime, the Broker tracks `dca_state` and `op_count` for each active intent.
 
 ## Staged CoW Commits and Entropy Checks
 
-Under `EffectMode.staged`, `Fs.write` and `Fs.write_bytes` write into isolated shadow files inside the scoped directory (using `FICLONE` on Linux or `clonefileat` on macOS when supported, falling back to sibling shadow files). Before accepting the staged write, the Broker calculates the pure-integer Q8.8 Shannon byte entropy of the new payload minus the baseline file (or `0.0` for new files).
+Under `EffectMode.staged`, `Fs.write` and `Fs.write_bytes` write into isolated shadow files inside the scoped directory using extent-preserving 4 KiB CoW delta writes (`FICLONE` on Linux, `copy_file_range()` ZFS Block Cloning on FreeBSD, or `clonefileat` on macOS when supported, falling back to sibling shadow files) and truncate only at the end if the file shrank. Before accepting the staged write, the Broker calculates the pure-integer Q8.8 Shannon byte entropy of the new payload minus the baseline file (or `0.0` for new files).
 
 - If `entropy_delta` exceeds `max_entropy_delta`, the Broker fires `Event.entropy_spike`. A `meta` handler returning `Action.revoke` discards all staged files and returns `HvErr.revoked` to the Target.
-- Calling `commit_intent(ctx)` fires `Event.pre_commit`, then promotes each staged file atomically with `renameat` + directory `fsync` (or `MoveFileExA` on Windows).
+- Calling `commit_intent(ctx)` (or reaching the end of the `with_intent` block cleanly without an early return or error) fires `Event.pre_commit`, then promotes each staged file atomically with `renameat` + directory `fsync` (or `MoveFileExA` on Windows).
 - If the Target crashes or disconnects before commit, the Broker unlinks all staged files and leaves the originals untouched.
 
 On POSIX filesystems without transactional multi-file rename, staged promotion is atomic per file rather than across multiple files as a single database-style transaction.

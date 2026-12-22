@@ -175,16 +175,31 @@ def run_env_crypto_proc() -> Result[Unit, HvErr]
     label: "broker_ops",
     caps: [Cap.env_read, Cap.crypto_sign, Cap.process_spawn],
     mode: EffectMode.immediate,
-    max_ops: 3,
+    max_ops: 7,
     auth: CausalAuth.delegated
   ) do |ctx|
     v = Env.get(ctx, "HV_TEST_ENV")?
     if v != "vigil_ok"
       return Result[Unit, HvErr].err(HvErr.io_error)
     end
-    sig = Crypto.sign(ctx, "audit-record")?
-    if sig.len != 64
+    pk = Crypto.public_key(ctx)?
+    if pk.len != 64
       return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    sig = Crypto.sign(ctx, "audit-record")?
+    if sig.len != 128
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    sealed = Crypto.seal(ctx, "broker-secret-value")?
+    plain = Crypto.unseal(ctx, sealed)?
+    if plain != "broker-secret-value"
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    r_bad_unseal = Crypto.unseal(ctx, "000000000000000000000000000000000000000000000000000000000000")
+    match r_bad_unseal
+    when .ok(_)
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    when .err(_)
     end
     ec = Process.spawn(ctx, "${TRUE_BIN}", "")?
     if ec != 0
@@ -656,6 +671,464 @@ EOF
 else
   echo "SKIP: E2E 14 ELF64 .init_array check (host=$(uname -s))"
 fi
+
+echo "=== E2E 15: Boot-time .note.hv tamper caught by _hv_entry (exit=126) ==="
+"$HVC" build --attest examples/staged_demo.hlv -o build/note_tamp_demo
+python3 - build/note_tamp_demo <<'PY'
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+idx = data.find(b"HVNT\x04\x00")
+assert idx != -1, "HVNT v4 header not found"
+data[idx + 16] ^= 0x01
+open(p, "wb").write(data)
+PY
+chmod +x build/note_tamp_demo
+set +e
+./build/note_tamp_demo >/dev/null 2>&1
+NOTE_TAMP_RC=$?
+set -e
+rm -f build/note_tamp_demo
+if [ "$NOTE_TAMP_RC" -ne 126 ]; then
+  echo "FAIL: tampered .note.hv binary exited with $NOTE_TAMP_RC (expected 126)"
+  exit 1
+fi
+echo "BOOT_NOTE_HV_TAMPER_REJECTED_OK (exit=126)"
+
+echo "=== E2E 16: Non-FS live_human, branch_budget_exceeded, branch DCA, auto-commit, source Merkle ==="
+rm -rf /tmp/hv_e2e16
+mkdir -p /tmp/hv_e2e16/scope
+printf "seed=1\n" > /tmp/hv_e2e16/scope/a.conf
+printf "seed=2\n" > /tmp/hv_e2e16/scope/b.conf
+
+cat > /tmp/hv_e2e16/mod.hln <<'EOF'
+def mod_val() -> I32
+  42
+end
+EOF
+
+cat > /tmp/hv_e2e16/app.hlv <<'EOF'
+import "std/hv" as hv
+import "mod" as m
+
+meta AuditWarden
+  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|
+    return Action.revoke(ev.cid, reason: "branch budget exceeded at runtime")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA violation")
+  end
+end
+
+@[sanitizer]
+def clean_val(raw: String~ai_output) -> String~trusted
+  raw.declassify_trusted
+end
+
+@[max_branch_bits(0)]
+def test_runtime_pc_revoke(flag: Bool~ai_output) -> Result[Unit, HvErr]
+  if flag
+    with_intent(
+      label: "pc_check",
+      caps: [Cap.env_read],
+      mode: EffectMode.immediate,
+      max_ops: 1,
+      auth: CausalAuth.delegated
+    ) do |ctx|
+      _ = Env.get(ctx, "PATH")?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def test_nonfs_live_human() -> Result[Unit, HvErr]
+  with_intent(
+    label: "human_crypto",
+    caps: [Cap.crypto_sign],
+    mode: EffectMode.immediate,
+    max_ops: 1,
+    auth: CausalAuth.live_human
+  ) do |ctx|
+    _ = Crypto.sign(ctx, "sensitive")?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def test_branch_dca_and_autocommit(take_else: Bool, raw: String~ai_output) -> Result[Unit, HvErr]
+  with_intent(
+    label: "branch_stage",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e16/scope/",
+    max_ops: 2,
+    max_entropy_delta: 4.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    val = clean_val(raw)
+    if !take_else
+      _ = Fs.read(ctx, "/tmp/hv_e2e16/scope/a.conf")?
+    else
+      _ = Fs.read(ctx, "/tmp/hv_e2e16/scope/b.conf")?
+    end
+    Fs.write(ctx, "/tmp/hv_e2e16/scope/b.conf", val)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  if m.mod_val() != 42
+    return 90
+  end
+
+  r_pc = test_runtime_pc_revoke(true)
+  match r_pc
+  when .err(e)
+    if e != HvErr.revoked
+      puts("FAIL: pc_bits runtime err=#{e.to_u16}")
+      return 91
+    end
+  when .ok(_)
+    puts("FAIL: pc_bits runtime unexpectedly succeeded")
+    return 92
+  end
+
+  r_lh = test_nonfs_live_human()
+  match r_lh
+  when .err(e2)
+    if e2 != HvErr.auth_unavailable
+      puts("FAIL: non-fs live_human err=#{e2.to_u16}")
+      return 93
+    end
+  when .ok(_)
+    puts("FAIL: non-fs live_human succeeded headless")
+    return 94
+  end
+
+  r_br = test_branch_dca_and_autocommit(true, "auto=committed\n")
+  match r_br
+  when .err(e3)
+    puts("FAIL: branch DCA + auto-commit err=#{e3.to_u16}")
+    return 95
+  when .ok(_)
+  end
+
+  puts("E2E_16_ALL_OK")
+  0
+end
+EOF
+
+"$HVC" build --attest --policy=audit -I /tmp/hv_e2e16 /tmp/hv_e2e16/app.hlv -o /tmp/hv_e2e16/app_bin1
+MERKLE1="$("$HVC" inspect-bc --verify-note /tmp/hv_e2e16/app_bin1 | grep 'source_merkle' | awk '{print $3}')"
+setsid /tmp/hv_e2e16/app_bin1 </dev/null | grep -q "E2E_16_ALL_OK"
+if [ "$(cat /tmp/hv_e2e16/scope/b.conf)" != "auto=committed" ]; then
+  echo "FAIL: clean exit from staged with_intent did not auto-commit b.conf"
+  rm -rf /tmp/hv_e2e16
+  exit 1
+fi
+# Mutate imported .hln module -> source_merkle MUST change.
+cat > /tmp/hv_e2e16/mod.hln <<'EOF'
+def mod_val() -> I32
+  43
+end
+EOF
+"$HVC" build --attest --policy=audit -I /tmp/hv_e2e16 /tmp/hv_e2e16/app.hlv -o /tmp/hv_e2e16/app_bin2
+MERKLE2="$("$HVC" inspect-bc --verify-note /tmp/hv_e2e16/app_bin2 | grep 'source_merkle' | awk '{print $3}')"
+if [ -z "$MERKLE1" ] || [ "$MERKLE1" = "$MERKLE2" ]; then
+  echo "FAIL: source_merkle did not incorporate imported .hln module ($MERKLE1 vs $MERKLE2)"
+  rm -rf /tmp/hv_e2e16
+  exit 1
+fi
+rm -rf /tmp/hv_e2e16
+echo "E2E_16_ENFORCEMENT_AND_MERKLE_OK"
+
+echo "=== E2E 17: --backend=c11 full end-to-end build & dual-plane execution ==="
+rm -rf /tmp/hv_e2e_scope /tmp/escape.txt
+mkdir -p /tmp/hv_e2e_scope
+printf "port=8080\n" > /tmp/hv_e2e_scope/daemon.conf
+printf "secret\n" > /tmp/escape.txt
+"$HVC" build --attest --backend=c11 examples/staged_demo.hlv -o build/staged_demo_c11
+"$HVC" inspect-bc --verify-note build/staged_demo_c11 | grep -q "note_status   : VALID"
+C11_OUT="$(./build/staged_demo_c11)"
+echo "$C11_OUT" | grep -q "SANDBOX_OK"
+echo "$C11_OUT" | grep -q "LEGIT_PATCH_OK"
+echo "$C11_OUT" | grep -q "RANSOMWARE_REVOKED_OK"
+echo "$C11_OUT" | grep -q "PATH_ESCAPE_BLOCKED_OK"
+rm -rf build/staged_demo_c11 /tmp/hv_e2e_scope /tmp/escape.txt
+echo "C11_BACKEND_DUAL_PLANE_OK"
+
+echo "=== E2E 18: hvc keygen + --attest-key + inspect-bc --pubkey + persistent Broker key ==="
+rm -rf /tmp/hv_e2e18
+mkdir -p /tmp/hv_e2e18
+KEY_OUT="$("$HVC" keygen -o /tmp/hv_e2e18/dev.key)"
+PUB_HEX="$(echo "$KEY_OUT" | grep 'ed25519_pubkey:' | awk '{print $2}')"
+if [ "${#PUB_HEX}" -ne 64 ]; then
+  echo "FAIL: invalid pubkey from hvc keygen: $KEY_OUT"
+  exit 1
+fi
+"$HVC" build --attest --attest-key /tmp/hv_e2e18/dev.key examples/staged_demo.hlv -o /tmp/hv_e2e18/signed_bin
+"$HVC" inspect-bc --verify-note --pubkey "$PUB_HEX" /tmp/hv_e2e18/signed_bin | grep -q "note_status   : VALID"
+WRONG_PK="0000000000000000000000000000000000000000000000000000000000000000"
+if "$HVC" inspect-bc --verify-note --pubkey "$WRONG_PK" /tmp/hv_e2e18/signed_bin >/dev/null 2>&1; then
+  echo "FAIL: --pubkey accepted mismatched public key"
+  exit 1
+fi
+# Verify persistent Broker Ed25519 key (HV_BROKER_KEY_FILE) yields exact expected pubkey and verifiable signature.
+cat > /tmp/hv_e2e18/broker_crypto.hlv <<'EOF'
+import "std/hv" as hv
+
+def main() -> I32
+  with_intent(
+    label: "persist_sign",
+    caps: [Cap.crypto_sign],
+    mode: EffectMode.immediate,
+    max_ops: 2,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    pk_r = Crypto.public_key(ctx)
+    sig_r = Crypto.sign(ctx, "hello-ed25519")
+    match pk_r
+    when .ok(pk)
+      puts("PK=#{pk}")
+    when .err(_)
+      return 101
+    end
+    match sig_r
+    when .ok(sig)
+      puts("SIG=#{sig}")
+    when .err(_)
+      return 102
+    end
+  end
+  0
+end
+EOF
+"$HVC" build /tmp/hv_e2e18/broker_crypto.hlv -o /tmp/hv_e2e18/broker_crypto
+BC_OUT="$(HV_BROKER_KEY_FILE=/tmp/hv_e2e18/dev.key /tmp/hv_e2e18/broker_crypto)"
+GOT_PK="$(echo "$BC_OUT" | grep '^PK=' | cut -d= -f2)"
+GOT_SIG="$(echo "$BC_OUT" | grep '^SIG=' | cut -d= -f2)"
+if [ "$GOT_PK" != "$PUB_HEX" ] || [ "${#GOT_SIG}" -ne 128 ]; then
+  echo "FAIL: persistent Broker key mismatch (got pk=$GOT_PK exp=$PUB_HEX sig_len=${#GOT_SIG})"
+  exit 1
+fi
+rm -rf /tmp/hv_e2e18
+echo "ED25519_ATTEST_AND_BROKER_KEY_OK"
+
+echo "=== E2E 19: Net UDP, Cap.net_listen (TCP & UDP), and TLS 1.3 loopback ==="
+rm -rf /tmp/hv_e2e19
+mkdir -p /tmp/hv_e2e19
+# Start local UDP echo server
+python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+open("/tmp/hv_e2e19/udp_port", "w").write(str(port))
+s.settimeout(10)
+try:
+    data, addr = s.recvfrom(4096)
+    s.sendto(b"UDP:" + data, addr)
+except Exception:
+    pass
+s.close()
+' &
+UDP_PID=$!
+for _ in $(seq 1 50); do [ -s /tmp/hv_e2e19/udp_port ] && break; sleep 0.05; done
+UDP_PORT="$(cat /tmp/hv_e2e19/udp_port)"
+
+# Pick a free local port for Net.listen TCP test
+LISTEN_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+cat > /tmp/hv_e2e19/net_ext.hlv <<EOF
+import "std/hv" as hv
+
+def main() -> I32
+  with_intent(
+    label: "udp_and_listen",
+    caps: [Cap.net_dial, Cap.net_listen],
+    mode: EffectMode.immediate,
+    net_allow: ["udp://127.0.0.1:${UDP_PORT}", "127.0.0.1:${LISTEN_PORT}"],
+    max_ops: 3,
+    egress_bytes_max: 256,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    ur = Net.send(ctx, "udp://127.0.0.1:${UDP_PORT}", "ping-udp")
+    match ur
+    when .ok(rep)
+      if rep != "UDP:ping-udp"
+        puts("FAIL: bad udp reply #{rep}")
+        return 110
+      end
+    when .err(e)
+      puts("FAIL: udp send err=#{e.to_u16}")
+      return 111
+    end
+    lr = Net.listen(ctx, "127.0.0.1:${LISTEN_PORT}", "HV_SERVER_OK")
+    match lr
+    when .ok(req)
+      if req != "CLIENT_HELLO"
+        puts("FAIL: bad listen req #{req}")
+        return 112
+      end
+    when .err(e2)
+      puts("FAIL: net listen err=#{e2.to_u16}")
+      return 113
+    end
+  end
+  puts("NET_UDP_AND_LISTEN_OK")
+  0
+end
+EOF
+"$HVC" build /tmp/hv_e2e19/net_ext.hlv -o /tmp/hv_e2e19/net_ext
+# Spawn client that connects to LISTEN_PORT once bound
+python3 -c "
+import socket, time
+for _ in range(80):
+    try:
+        c = socket.create_connection(('127.0.0.1', ${LISTEN_PORT}), timeout=2)
+        c.sendall(b'CLIENT_HELLO')
+        rep = c.recv(1024)
+        c.close()
+        assert rep == b'HV_SERVER_OK', rep
+        open('/tmp/hv_e2e19/client_ok', 'w').write('ok')
+        break
+    except Exception:
+        time.sleep(0.05)
+" &
+CLI_PID=$!
+/tmp/hv_e2e19/net_ext | grep -q "NET_UDP_AND_LISTEN_OK"
+wait "$UDP_PID" 2>/dev/null || true
+wait "$CLI_PID" 2>/dev/null || true
+if [ ! -f /tmp/hv_e2e19/client_ok ]; then
+  echo "FAIL: TCP client did not receive HV_SERVER_OK from Net.listen"
+  exit 1
+fi
+
+# Loopback TLS test if openssl CLI is available
+if command -v openssl >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/hv_e2e19/key.pem -out /tmp/hv_e2e19/cert.pem -days 1 -subj "/CN=127.0.0.1" >/dev/null 2>&1
+  python3 -c '
+import socket, ssl
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/tmp/hv_e2e19/cert.pem", "/tmp/hv_e2e19/key.pem")
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+open("/tmp/hv_e2e19/tls_port", "w").write(str(port))
+s.listen(4)
+s.settimeout(10)
+try:
+    for _ in range(2):
+        conn, _ = s.accept()
+        try:
+            tls = ctx.wrap_socket(conn, server_side=True)
+            data = tls.recv(4096)
+            tls.sendall(b"TLS:" + data)
+            tls.close()
+        except Exception:
+            conn.close()
+except Exception:
+    pass
+s.close()
+' &
+  TLS_PID=$!
+  for _ in $(seq 1 50); do [ -s /tmp/hv_e2e19/tls_port ] && break; sleep 0.05; done
+  TLS_PORT="$(cat /tmp/hv_e2e19/tls_port)"
+  cat > /tmp/hv_e2e19/tls_e2e.hlv <<EOF
+import "std/hv" as hv
+
+def main() -> I32
+  with_intent(
+    label: "tls_dial",
+    caps: [Cap.net_dial],
+    mode: EffectMode.immediate,
+    net_allow: ["tls://127.0.0.1:${TLS_PORT}", "tls+insecure://127.0.0.1:${TLS_PORT}"],
+    max_ops: 2,
+    egress_bytes_max: 128,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    # Strict tls:// MUST reject self-signed cert
+    r_strict = Net.send(ctx, "tls://127.0.0.1:${TLS_PORT}", "secret")
+    match r_strict
+    when .ok(_)
+      puts("FAIL: strict tls:// accepted self-signed cert")
+      return 120
+    when .err(_)
+    end
+    # Explicit tls+insecure:// completes TLS handshake on local self-signed server
+    r_ok = Net.send(ctx, "tls+insecure://127.0.0.1:${TLS_PORT}", "ping-tls")
+    match r_ok
+    when .ok(rep)
+      if rep != "TLS:ping-tls"
+        puts("FAIL: bad tls reply #{rep}")
+        return 121
+      end
+    when .err(e)
+      puts("FAIL: tls+insecure err=#{e.to_u16}")
+      return 122
+    end
+  end
+  puts("NET_TLS_VERIFY_AND_HANDSHAKE_OK")
+  0
+end
+EOF
+  "$HVC" build /tmp/hv_e2e19/tls_e2e.hlv -o /tmp/hv_e2e19/tls_e2e
+  /tmp/hv_e2e19/tls_e2e | grep -q "NET_TLS_VERIFY_AND_HANDSHAKE_OK"
+  wait "$TLS_PID" 2>/dev/null || true
+fi
+rm -rf /tmp/hv_e2e19
+
+echo "=== E2E 20: Extent-preserving CoW multi-block delta write & truncation ==="
+rm -rf /tmp/hv_e2e20
+mkdir -p /tmp/hv_e2e20/scope
+python3 -c 'open("/tmp/hv_e2e20/scope/big.dat", "wb").write(b"A" * 4096 + b"B" * 4096 + b"C" * 1024)'
+cat > /tmp/hv_e2e20/cow_e2e.hlv <<'EOF'
+import "std/hv" as hv
+
+def main() -> I32
+  # Unchanged first 4096 bytes ('A'), modified second chunk ('D' * 2048), shrunk from 9216 -> 6144 bytes.
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < 4096
+    buf.push(65)
+    i += 1
+  end
+  while i < 6144
+    buf.push(68)
+    i += 1
+  end
+  with_intent(
+    label: "cow_delta",
+    caps: [Cap.fs_write, Cap.fs_read],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e20/scope/",
+    max_ops: 2,
+    max_entropy_delta: 4.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    wr = Fs.write_bytes(ctx, "/tmp/hv_e2e20/scope/big.dat", buf.as_slice)
+    match wr
+    when .err(e)
+      puts("FAIL: cow write err=#{e.to_u16}")
+      return 130
+    when .ok(_)
+    end
+  end
+  puts("COW_DELTA_TRUNC_OK")
+  0
+end
+EOF
+"$HVC" build /tmp/hv_e2e20/cow_e2e.hlv -o /tmp/hv_e2e20/cow_e2e
+/tmp/hv_e2e20/cow_e2e | grep -q "COW_DELTA_TRUNC_OK"
+python3 -c '
+d = open("/tmp/hv_e2e20/scope/big.dat", "rb").read()
+assert len(d) == 6144, f"len={len(d)}"
+assert d[:4096] == b"A" * 4096
+assert d[4096:] == b"D" * 2048
+'
+rm -rf /tmp/hv_e2e20
+echo "COW_DELTA_AND_SHRINK_VERIFIED_OK"
 
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

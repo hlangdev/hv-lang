@@ -14,9 +14,10 @@ import "compiler/emit" as em
 def print_usage() -> Void
   puts("hvc 0.0.2 — HV (\"H Vigil\") Compiler & Policy Inspector")
   puts("Usage:")
-  puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--worker-entry <prefix>]")
+  puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]")
   puts("  hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]")
-  puts("  hvc inspect-bc <binary> [--verify-note]")
+  puts("  hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]")
+  puts("  hvc keygen [-o <keyfile>]")
 end
 
 def str_starts_with(s: String, prefix: String) -> Bool
@@ -76,31 +77,57 @@ def main() -> I32
     return 0
   end
 
+  if cmd == "keygen"
+    out_key = ""
+    ki: Usize = 2
+    while ki < argv.len
+      ka = argv[ki]
+      if ka == "-o" and ki + 1 < argv.len
+        out_key = argv[ki + 1]
+        ki += 2
+      else
+        proc.eputs("hvc keygen: unrecognized argument '#{ka}'")
+        return 1
+      end
+    end
+    return em.generate_attest_key_file(out_key)
+  end
+
   if cmd == "inspect-bc"
     if argv.len < 3
       proc.eputs("hvc inspect-bc: missing <binary> path")
       return 1
     end
     require_note = false
+    expected_pk = ""
     bc_path = ""
     bi: Usize = 2
     while bi < argv.len
       ba = argv[bi]
       if ba == "--verify-note"
         require_note = true
+        bi += 1
+      elsif ba == "--pubkey" and bi + 1 < argv.len
+        expected_pk = argv[bi + 1]
+        require_note = true
+        bi += 2
+      elsif str_starts_with(ba, "--pubkey=")
+        expected_pk = str_tail(ba, 9)
+        require_note = true
+        bi += 1
       elsif !str_starts_with(ba, "-") and bc_path.len == 0
         bc_path = ba
+        bi += 1
       else
         proc.eputs("hvc inspect-bc: unrecognized argument '#{ba}'")
         return 1
       end
-      bi += 1
     end
     if bc_path.len == 0
       proc.eputs("hvc inspect-bc: missing <binary> path")
       return 1
     end
-    return bcg.inspect_binary_file_opts(bc_path, require_note)
+    return bcg.inspect_binary_file_full(bc_path, require_note, expected_pk)
   end
 
   if cmd != "check" and cmd != "build"
@@ -117,6 +144,7 @@ def main() -> I32
   allow_trusted_ffi = false
   explain_flow = false
   attested = false
+  attest_key_path = ""
   worker_prefix = ""
   include_dirs = Array[String].new()
   lib_dirs = Array[String].new()
@@ -164,6 +192,14 @@ def main() -> I32
       i += 1
     elsif a == "--attest"
       attested = true
+      i += 1
+    elsif a == "--attest-key" and i + 1 < argv.len
+      attested = true
+      attest_key_path = argv[i + 1]
+      i += 2
+    elsif str_starts_with(a, "--attest-key=")
+      attested = true
+      attest_key_path = str_tail(a, 13)
       i += 1
     elsif str_starts_with(a, "--backend=")
       backend = str_tail(a, 10)
@@ -237,5 +273,5 @@ def main() -> I32
     return 0
   end
 
-  em.build_executable_opts(entry, src, prog, fres, out_bin, backend, attested, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix)
+  em.build_executable_full(entry, src, prog, fres, out_bin, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix)
 end

@@ -106,3 +106,46 @@ def test_immediate_default_zero_residual_and_widening() -> Void
   r_widen = check_src(ok_widen, true, false)
   t.assert_eq(r_widen.errors.len, 0, "implicit widening from trusted to ai_output succeeds")
 end
+
+def test_sensitive_and_auth_attrs() -> Void
+  bad_sens = "@[sensitive(Cap.crypto_sign)]\ndef helper_sign() -> I32\n  1\nend\ndef caller() -> I32\n  helper_sign()\nend\n"
+  r_bs = check_src(bad_sens, true, false)
+  t.assert(r_bs.errors.len > 0, "sensitive helper rejected outside with_intent")
+
+  ok_sens = "@[sensitive(Cap.crypto_sign)]\ndef helper_sign() -> I32\n  1\nend\ndef caller() -> Result[Unit, HvErr]\n  with_intent(label: \"s\", caps: [Cap.crypto_sign], auth: CausalAuth.delegated) do |ctx|\n    _ = helper_sign()\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_os = check_src(ok_sens, true, false)
+  t.assert_eq(r_os.errors.len, 0, "sensitive helper accepted inside matching with_intent")
+
+  bad_auth = "@[auth(CausalAuth.live_human)]\ndef strict_op() -> Result[Unit, HvErr]\n  with_intent(label: \"weak\", caps: [Cap.fs_read], path_prefix: \"/tmp/\", auth: CausalAuth.delegated) do |ctx|\n    _ = Fs.read(ctx, \"/tmp/a\")?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_ba = check_src(bad_auth, true, false)
+  t.assert(r_ba.errors.len > 0, "with_intent weaker than @[auth(live_human)] rejected")
+
+  ok_auth = "@[auth(CausalAuth.live_human)]\ndef strict_op() -> Result[Unit, HvErr]\n  with_intent(label: \"strong\", caps: [Cap.fs_read], path_prefix: \"/tmp/\", auth: CausalAuth.live_human) do |ctx|\n    _ = Fs.read(ctx, \"/tmp/a\")?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_oa = check_src(ok_auth, true, false)
+  t.assert_eq(r_oa.errors.len, 0, "with_intent matching @[auth(live_human)] accepted")
+end
+
+def test_branch_budget_audit_defers_to_runtime() -> Void
+  src = "meta PcWarden\n  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|\n    return Action.revoke(ev.cid, reason: \"branch budget\")\n  end\nend\n@[max_branch_bits(0)]\ndef guarded(flag: Bool~ai_output) -> Result[Unit, HvErr]\n  if flag\n    with_intent(label: \"r\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/a\")?\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_strict = check_src(src, true, false)
+  t.assert(r_strict.errors.len > 0, "strict mode rejects static pc_bits overflow")
+  r_audit = check_src(src, false, false)
+  t.assert_eq(r_audit.errors.len, 0, "audit mode with handler defers pc_bits check to Broker")
+end
+
+def test_nested_call_provenance_and_ambient_caps() -> Void
+  # Nested opaque call inside Fs.write argument must charge res_bits onto Fs.write.
+  bad_nested_opaque = "@[opaque(bits: 4)]\nextern \"C\" def norm(p: Ptr[U8], n: Usize) -> String~ai_output\n@[max_residual_bits(2)]\ndef bad_nest(raw: String~ai_output) -> Result[Unit, HvErr]\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/a\", norm(raw.cstr, raw.len))?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_no = check_src(bad_nested_opaque, true, false)
+  t.assert(r_no.errors.len > 0, "nested opaque call inside Fs.write argument exceeds max_residual_bits(2)")
+
+  # Nested ambient capability inside puts(...) outside with_intent must be caught.
+  bad_nested_cap = "def bad_amb(ctx: IntentCtx) -> Void\n  puts(Fs.read(ctx, \"/etc/passwd\"))\nend\n"
+  r_nc = check_src(bad_nested_cap, true, false)
+  t.assert(r_nc.errors.len > 0, "nested ambient Fs.read inside puts() rejected outside with_intent")
+
+  # Nested sanitizer call inside Fs.write clears taint cleanly without false positive from raw inner arg.
+  ok_nested_san = "@[sanitizer]\ndef clean(raw: String~ai_output) -> String~trusted\n  raw.declassify_trusted\nend\ndef ok_nest(raw: String~ai_output) -> Result[Unit, HvErr]\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.immediate, path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/a\", clean(raw))?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_ok = check_src(ok_nested_san, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "nested sanitizer call inside Fs.write succeeds")
+end

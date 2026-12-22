@@ -1,6 +1,6 @@
 # Getting Started
 
-This page covers installing `hvc` `0.0.1`, building from source, and running the CLI.
+This page covers installing `hvc`, building from source, and running the CLI.
 
 ## Install
 
@@ -52,8 +52,9 @@ make install
 
 ```sh
 hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]
-hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a|extra.obj|extra.lib] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--worker-entry <prefix>]
-hvc inspect-bc <binary> [--verify-note]
+hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a|extra.obj|extra.lib] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]
+hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]
+hvc keygen [-o <keyfile>]
 hvc --version
 hvc --help
 ```
@@ -74,12 +75,14 @@ hvc --help
 | `-L <dir>` | `build` | Repeatable library search directory forwarded to `hlc`. |
 | `-l <lib>` | `build` | Repeatable link library forwarded to `hlc`. |
 | `extra.o` / `.a` / `.obj` / `.lib` | `build` | Extra object or archive inputs linked directly into the output. |
-| `--backend=llvm\|c11` | `build` | Codegen backend forwarded to `hlc` (`llvm` default; `c11` or `c` emits C11). |
-| `--policy=strict\|audit` | `check`, `build` | Policy strictness (`strict` default). `strict` rejects `@[ambient_caps(...)]` and enforces compile-time `res_bits` limits even when a `meta` handler exists. |
+| `--backend=llvm\|c11` | `build` | Codegen backend forwarded to `hlc` (`llvm` default; `c11` compiles through `hlc --backend c` with full `StaticArray`, payload `Result[T, E]`, and `?` support). |
+| `--policy=strict\|audit` | `check`, `build` | Policy strictness (`strict` default). `strict` rejects `@[ambient_caps(...)]` and enforces compile-time `pc_bits`/`res_bits` limits even when a `meta` handler exists. |
 | `--allow-trusted-ffi` | `check`, `build` | Permits unannotated `extern "C"` declarations in `.hlv` and imported `.hln` files and marks `.note.hv` with `FfiPosture.unverified`. |
-| `--attest` | `build` | Sets the `attested` flag in `.note.hv` and writes a BLAKE3 commitment over the source and HVBC hashes. |
+| `--attest` | `build` | Embeds a 192-byte `.note.hv` lineage note signed with RFC 8032 Ed25519 (using `--attest-key <file>`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed). |
+| `--attest-key <file>` | `build` | 32-byte raw or 64-char hex Ed25519 seed file used to sign `.note.hv` (implies `--attest`). |
 | `--worker-entry <prefix>` | `build` | Builds a shared library (or static library when `-o` ends in `.a` or `.lib`) without `main()`, exporting `<prefix>_run` and namespaced section accessors. See [Host-Worker Mode](Host-Worker-Mode.md). |
-| `--verify-note` | `inspect-bc` | Fails with exit code `126` if `.note.hv` is missing, malformed, or its `hvbc_blake3` hash does not match the embedded HVBC. |
+| `--verify-note` | `inspect-bc` | Fails with exit code `126` if `.note.hv` is missing, malformed, or fails BLAKE3 / Ed25519 verification. |
+| `--pubkey <hex>` | `inspect-bc` | Requires `.note.hv` to be attested by the specified 64-char hex Ed25519 public key (implies `--verify-note`). |
 
 ## First Run
 

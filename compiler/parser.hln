@@ -151,6 +151,7 @@ class FlowCallSite
   ctx_var: String
   args_raw: Array[String]
   arg_vars: Array[String]
+  nested_calls: Array[FlowCallSite]
   has_qmark: Bool
   line: I64
   # Filled during flow analysis:
@@ -158,6 +159,8 @@ class FlowCallSite
   flow_pc_q8: U16
   flow_res_q8: U16
   flow_max_res_q8: U16
+  flow_max_pc_q8: U16
+  is_sanitizer_call: Bool
 
   def initialize(@callee: String, @line: I64)
     @site_id = 0
@@ -166,11 +169,14 @@ class FlowCallSite
     @ctx_var = ""
     @args_raw = Array[String].new()
     @arg_vars = Array[String].new()
+    @nested_calls = Array[FlowCallSite].new()
     @has_qmark = false
     @flow_origin = hvt.Origin.trusted
     @flow_pc_q8 = 0
     @flow_res_q8 = 0
     @flow_max_res_q8 = 0
+    @flow_max_pc_q8 = 0xFFFF
+    @is_sanitizer_call = false
   end
 end
 
@@ -226,6 +232,7 @@ class FlowStmt
   rhs_raw: String
   rhs_refs: Array[String]
   rhs_call: FlowCallSite?
+  nested_calls: Array[FlowCallSite]
   has_declassify: Bool
   is_commit: Bool
   commit_ctx: String
@@ -249,6 +256,7 @@ class FlowStmt
     @rhs_raw = ""
     @rhs_refs = Array[String].new()
     @rhs_call = nil
+    @nested_calls = Array[FlowCallSite].new()
     @has_declassify = false
     @is_commit = false
     @commit_ctx = ""
@@ -277,6 +285,8 @@ class HvFuncDecl
   has_max_residual: Bool
   max_residual_bits: U16
   ambient_caps_mask: U32
+  sensitive_caps_mask: U32
+  has_auth: Bool
   auth: hvt.CausalAuth
   body: Array[FlowStmt]
   line: I64
@@ -290,6 +300,8 @@ class HvFuncDecl
     @has_max_residual = false
     @max_residual_bits = 0
     @ambient_caps_mask = 0
+    @sensitive_caps_mask = 0
+    @has_auth = false
     @auth = hvt.CausalAuth.ambient
     @body = Array[FlowStmt].new()
   end
@@ -1050,13 +1062,13 @@ class HvParser
     elsif name == "Net.dial" or name == "Net.send" or name == "Net.send_bytes"
       out_cap.* = hvt.Cap.net_dial
       return true
-    elsif name == "Net.listen"
+    elsif name == "Net.listen" or name == "Net.listen_bytes"
       out_cap.* = hvt.Cap.net_listen
       return true
     elsif name == "Process.spawn"
       out_cap.* = hvt.Cap.process_spawn
       return true
-    elsif name == "Crypto.sign"
+    elsif name == "Crypto.sign" or name == "Crypto.public_key" or name == "Crypto.seal" or name == "Crypto.unseal"
       out_cap.* = hvt.Cap.crypto_sign
       return true
     elsif name == "Env.get"
@@ -1125,15 +1137,69 @@ class HvParser
     cleaned
   end
 
+  def extract_calls_in_tokens(start_idx: Usize, end_idx: Usize) -> Array[FlowCallSite]
+    found = Array[FlowCallSite].new()
+    i = start_idx
+    while i < end_idx
+      tk = @toks[i]
+      # Match `ident(` or `Ident.ident(` or `ident.ident(`
+      is_head = false
+      lp_idx: Usize = end_idx
+      if (tk.kind == lex.TokKind.ident or tk.kind == lex.TokKind.type_ident)
+        if i + 1 < end_idx and @toks[i + 1].kind == lex.TokKind.lparen
+          if tk.lexeme != "if" and tk.lexeme != "while" and tk.lexeme != "match" and tk.lexeme != "return"
+            is_head = true
+            lp_idx = i + 1
+          end
+        elsif i + 3 < end_idx and @toks[i + 1].kind == lex.TokKind.dot and (@toks[i + 2].kind == lex.TokKind.ident or @toks[i + 2].kind == lex.TokKind.type_ident) and @toks[i + 3].kind == lex.TokKind.lparen
+          is_head = true
+          lp_idx = i + 3
+        end
+      end
+      if is_head and lp_idx < end_idx
+        # Find matching ')'
+        d: I64 = 1
+        j = lp_idx + 1
+        while j < end_idx and d > 0
+          if @toks[j].kind == lex.TokKind.lparen or @toks[j].kind == lex.TokKind.lbracket
+            d += 1
+          elsif @toks[j].kind == lex.TokKind.rparen or @toks[j].kind == lex.TokKind.rbracket
+            d -= 1
+          end
+          j += 1
+        end
+        call_end = j
+        if call_end < end_idx and @toks[call_end].kind == lex.TokKind.question
+          call_end += 1
+        end
+        cs_opt = self.try_parse_call_from_tokens(i, call_end)
+        if cs_opt != nil
+          found.push(cs_opt)
+          i = call_end
+        else
+          i += 1
+        end
+      else
+        i += 1
+      end
+    end
+    found
+  end
+
   def try_parse_call_from_tokens(start_idx: Usize, end_idx: Usize) -> FlowCallSite?
     if start_idx >= end_idx
       return nil
     end
     i = start_idx
-    callee = @toks[i].lexeme
-    ln = @toks[i].line
+    first_tok = @toks[i]
+    callee = first_tok.lexeme
+    ln = first_tok.line
     i += 1
+    is_method_on_var = false
     if i + 1 < end_idx and @toks[i].kind == lex.TokKind.dot
+      if first_tok.kind == lex.TokKind.ident
+        is_method_on_var = true
+      end
       callee = "#{callee}.#{@toks[i + 1].lexeme}"
       i += 2
     end
@@ -1141,6 +1207,9 @@ class HvParser
       return nil
     end
     cs = FlowCallSite.new(callee, ln)
+    if is_method_on_var
+      cs.arg_vars.push(first_tok.lexeme)
+    end
     cap_k = hvt.Cap.fs_read
     if self.detect_cap_call(callee, &cap_k)
       cs.is_cap = true
@@ -1163,6 +1232,12 @@ class HvParser
             if arg_idx == 0 and cs.is_cap
               cs.ctx_var = @toks[arg_start].lexeme
             end
+            sub_calls = self.extract_calls_in_tokens(arg_start, i)
+            sci: Usize = 0
+            while sci < sub_calls.len
+              cs.nested_calls.push(sub_calls[sci])
+              sci += 1
+            end
           end
           break
         end
@@ -1173,16 +1248,34 @@ class HvParser
           if arg_idx == 0 and cs.is_cap
             cs.ctx_var = @toks[arg_start].lexeme
           end
+          sub_calls2 = self.extract_calls_in_tokens(arg_start, i)
+          sci2: Usize = 0
+          while sci2 < sub_calls2.len
+            cs.nested_calls.push(sub_calls2[sci2])
+            sci2 += 1
+          end
         end
         arg_idx += 1
         arg_start = i + 1
-      elsif tk.kind == lex.TokKind.ident
-        cs.arg_vars.push(tk.lexeme)
+      elsif tk.kind == lex.TokKind.ident and depth == 1
+        # Only collect direct identifier args at depth 1; identifiers inside nested calls
+        # are analyzed by the nested call itself (preserving sanitizer/opaque semantics).
+        is_callee_head = (i + 1 < end_idx and @toks[i + 1].kind == lex.TokKind.lparen)
+        if !is_callee_head
+          cs.arg_vars.push(tk.lexeme)
+        end
       end
       i += 1
     end
-    if i + 1 < end_idx and @toks[i + 1].kind == lex.TokKind.question
+    # Ensure this call spans the full expression (ignoring optional trailing '?').
+    close_pos = i
+    if close_pos + 1 < end_idx and @toks[close_pos + 1].kind == lex.TokKind.question
       cs.has_qmark = true
+      close_pos += 1
+    end
+    if close_pos + 1 < end_idx
+      # Trailing operators/expressions after call (e.g. `foo(x) + bar(y)`): not a single top-level call.
+      return nil
     end
     cs
   end
@@ -1193,7 +1286,9 @@ class HvParser
     st = FlowStmt.new(FlowStmtKind.match_stmt, ln)
     st.target_var = target_var
     hd = false
+    expr_s = @pos
     st.scrutinee_raw = self.parse_line_expr(st.scrutinee_refs, &hd)
+    st.nested_calls = self.extract_calls_in_tokens(expr_s, @pos)
     self.skip_nl()
     while self.cur().kind != lex.TokKind.eof and self.cur().lexeme != "end"
       if self.cur().lexeme == "when"
@@ -1239,7 +1334,9 @@ class HvParser
         _ = self.advance()
         st = FlowStmt.new(FlowStmtKind.if_stmt, ln)
         hd = false
+        c_start = @pos
         st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+        st.nested_calls = self.extract_calls_in_tokens(c_start, @pos)
         self.skip_nl()
         st.body = self.parse_flow_block()
         if self.cur().lexeme == "else"
@@ -1259,7 +1356,9 @@ class HvParser
         _ = self.advance()
         st = FlowStmt.new(FlowStmtKind.while_stmt, ln)
         hd = false
+        w_start = @pos
         st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+        st.nested_calls = self.extract_calls_in_tokens(w_start, @pos)
         self.skip_nl()
         st.body = self.parse_flow_block()
         if self.cur().lexeme == "end"
@@ -1274,7 +1373,9 @@ class HvParser
           _ = self.advance()
         end
         hd = false
+        f_start = @pos
         st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+        st.nested_calls = self.extract_calls_in_tokens(f_start, @pos)
         self.skip_nl()
         st.body = self.parse_flow_block()
         if self.cur().lexeme == "end"
@@ -1291,6 +1392,9 @@ class HvParser
         st.rhs_raw = self.parse_line_expr(st.rhs_refs, &hd)
         st.has_declassify = hd
         st.rhs_call = self.try_parse_call_from_tokens(expr_start, @pos)
+        if st.rhs_call == nil
+          st.nested_calls = self.extract_calls_in_tokens(expr_start, @pos)
+        end
         stmts.push(st)
       elsif w == "commit_intent"
         _ = self.advance()
@@ -1328,6 +1432,9 @@ class HvParser
           st.rhs_raw = self.parse_line_expr(st.rhs_refs, &hd)
           st.has_declassify = hd
           st.rhs_call = self.try_parse_call_from_tokens(expr_start, @pos)
+          if st.rhs_call == nil
+            st.nested_calls = self.extract_calls_in_tokens(expr_start, @pos)
+          end
           stmts.push(st)
         end
       else
@@ -1337,6 +1444,9 @@ class HvParser
         st.rhs_raw = self.parse_line_expr(st.rhs_refs, &hd)
         st.has_declassify = hd
         st.rhs_call = self.try_parse_call_from_tokens(expr_start, @pos)
+        if st.rhs_call == nil
+          st.nested_calls = self.extract_calls_in_tokens(expr_start, @pos)
+        end
         stmts.push(st)
       end
       self.skip_nl()
@@ -1349,7 +1459,9 @@ class HvParser
     _ = self.advance() # elsif
     st = FlowStmt.new(FlowStmtKind.if_stmt, ln)
     hd = false
+    e_start = @pos
     st.cond_raw = self.parse_line_expr(st.cond_refs, &hd)
+    st.nested_calls = self.extract_calls_in_tokens(e_start, @pos)
     self.skip_nl()
     st.body = self.parse_flow_block()
     if self.cur().lexeme == "else"
@@ -1400,12 +1512,28 @@ class HvParser
           end
           si += 1
         end
+      elsif a.name == "sensitive"
+        si2: Usize = 0
+        while si2 < a.str_args.len
+          cp2 = parse_cap_variant(a.str_args[si2])
+          if cp2 != nil
+            fn_decl.sensitive_caps_mask = fn_decl.sensitive_caps_mask | hvt.cap_bit(cp2)
+          else
+            self.add_err(a.line, "unknown capability 'Cap.#{a.str_args[si2]}' in @[sensitive]")
+          end
+          si2 += 1
+        end
       elsif a.name == "auth"
+        fn_decl.has_auth = true
         if a.str_args.len > 0
           if a.str_args[0] == "live_human"
             fn_decl.auth = hvt.CausalAuth.live_human
           elsif a.str_args[0] == "delegated"
             fn_decl.auth = hvt.CausalAuth.delegated
+          elsif a.str_args[0] == "ambient"
+            fn_decl.auth = hvt.CausalAuth.ambient
+          else
+            self.add_err(a.line, "unknown auth tier '#{a.str_args[0]}' in @[auth]")
           end
         end
       end

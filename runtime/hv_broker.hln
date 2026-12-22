@@ -9,6 +9,7 @@
 import "std/binary" as binary
 import "runtime/hv_types" as hvt
 import "runtime/hv_blake3" as b3
+import "runtime/hv_crypto" as cry
 import "runtime/hv_verifier" as ver
 import "runtime/hv_vm" as vm
 
@@ -52,9 +53,11 @@ extern "C" def hv_os_probe_ambient_memfd() -> I32 = "hv_os_probe_ambient_memfd"
 extern "C" def hv_os_probe_ambient_fork() -> I32 = "hv_os_probe_ambient_fork"
 extern "C" def hv_os_make_slice_u8(ptr: Ptr[U8], len: Usize) -> Slice[U8] = "hv_os_make_slice_u8"
 extern "C" def hv_os_net_dial_send(allow_csv: Ptr[U8], host_port: Ptr[U8], data: Ptr[U8], data_len: U32, out_resp: Ptr[U8], resp_cap: U32) -> I64 = "hv_os_net_dial_send"
+extern "C" def hv_os_net_listen_once(allow_csv: Ptr[U8], bind_host_port: Ptr[U8], reply_data: Ptr[U8], reply_len: U32, out_req: Ptr[U8], req_cap: U32) -> I64 = "hv_os_net_listen_once"
 extern "C" def hv_os_env_get(name: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_env_get"
 extern "C" def hv_os_spawn_exec(prog: Ptr[U8], arg1: Ptr[U8]) -> I32 = "hv_os_spawn_exec"
 extern "C" def hv_os_random_bytes(out_buf: Ptr[U8], len: U32) -> I32 = "hv_os_random_bytes"
+extern "C" def hv_os_load_broker_key(out_seed: Ptr[U8]) -> I32 = "hv_os_load_broker_key"
 extern "C" def hv_os_broker_has_host() -> I32 = "hv_os_broker_has_host"
 extern "C" def hv_os_broker_host_send(msg_type: U32, data: Ptr[U8], len: U32) -> I32 = "hv_os_broker_host_send"
 extern "C" def hv_os_broker_host_recv(out_msg_type: Ptr[U32], out_buf: Ptr[U8], cap: U32) -> I64 = "hv_os_broker_host_recv"
@@ -76,6 +79,10 @@ enum IpcOp
   process_spawn = 12
   host_send = 13
   host_recv = 14
+  crypto_pubkey = 15
+  crypto_seal = 16
+  crypto_unseal = 17
+  net_listen = 18
 end
 
 # Fixed 48-byte IPC request header over SOCK_SEQPACKET (payload lives in shared-memory SPSC buffer).
@@ -92,7 +99,8 @@ struct IpcReq
   path_len: U32
   data_len: U32
   flags: U32
-  pad0: U32
+  max_pc_q8: U16
+  pad0: U16
   aux0: U64
   aux1: U64
 end
@@ -313,18 +321,154 @@ def ledger_append(
 end
 
 @[nogc]
+def copy_bytes_priv(dst: Ptr[U8], src: Ptr[U8], len: Usize) -> Void
+  i: Usize = 0
+  while i < len
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def cap_bit_from_action(param_u64: U64, fallback_bit: U32) -> U32
+  if param_u64 >= 1 and param_u64 <= 8
+    return 1.to_u32 << (param_u64.to_u32 - 1)
+  end
+  fallback_bit
+end
+
+# Apply a Broker policy action consistently across events.
+# Returns 0 to allow proceeding, 1 if blocked (resp.err_code set), 2 if Target was aborted.
+@[nogc]
+def apply_policy_action(
+  img: Slice[U8],
+  layout: Ptr[ver.HvbcLayout],
+  slot: Ptr[ActiveIntent],
+  cid: U64,
+  cbit: U32,
+  act: hvt.ActionResult,
+  resp: Ptr[IpcResp]
+) -> I32
+  resp.action_kind = act.kind.to_u8
+  if act.kind == hvt.ActionKind.step_up_auth
+    label_ptr = &img[layout.str_off + slot.desc.label_off.to_usize]
+    hrc = hv_os_request_live_human(cid, label_ptr)
+    if hrc != 0
+      resp.err_code = hvt.HvErr.auth_unavailable.to_u16
+      if hrc == -2
+        resp.err_code = hvt.HvErr.auth_denied.to_u16
+      end
+      return 1
+    end
+    return 0
+  elsif act.kind == hvt.ActionKind.revoke
+    discard_all_staged(slot)
+    resp.err_code = hvt.HvErr.revoked.to_u16
+    return 1
+  elsif act.kind == hvt.ActionKind.abort
+    discard_all_staged(slot)
+    hv_os_kill_target()
+    return 2
+  elsif act.kind == hvt.ActionKind.degrade
+    slot.degraded_caps = slot.degraded_caps | cap_bit_from_action(act.param_u64, cbit)
+    resp.err_code = hvt.HvErr.cap_denied.to_u16
+    return 1
+  elsif act.kind == hvt.ActionKind.throttle
+    hv_os_sleep_ms(act.param_u64.to_u32)
+    return 0
+  end
+  0
+end
+
+# Enforce branch budget, residual capacity, and live_human auth across all capabilities.
+# Returns 0 to proceed, 1 if blocked, 2 if Target was aborted.
+@[nogc]
+def check_pre_op_guards(
+  img: Slice[U8],
+  layout: Ptr[ver.HvbcLayout],
+  slot: Ptr[ActiveIntent],
+  req: Ptr[IpcReq],
+  cid: U64,
+  cbit: U32,
+  resp: Ptr[IpcResp]
+) -> I32
+  if (req.flags & 1) != 0 and req.pc_bits_q8 > req.max_pc_q8
+    ev_p = vm.VmEventRegs.zero()
+    ev_p.regs[0] = cid.to_i64
+    ev_p.regs[1] = req.pc_bits_q8.to_i64
+    ev_p.regs[3] = slot.intent_id.to_i64
+    act_p = vm.dispatch_event(img, layout, hvt.EventKind.branch_budget_exceeded, &ev_p)
+    rc_p = apply_policy_action(img, layout, slot, cid, cbit, act_p, resp)
+    if rc_p != 0
+      return rc_p
+    end
+  end
+  if req.res_bits_q8 > req.max_res_q8
+    ev_r = vm.VmEventRegs.zero()
+    ev_r.regs[0] = cid.to_i64
+    ev_r.regs[1] = req.res_bits_q8.to_i64
+    ev_r.regs[3] = slot.intent_id.to_i64
+    ev_r.regs[7] = req.res_bits_q8.to_i64
+    act_r = vm.dispatch_event(img, layout, hvt.EventKind.residual_exceeded, &ev_r)
+    rc_r = apply_policy_action(img, layout, slot, cid, cbit, act_r, resp)
+    if rc_r != 0
+      return rc_r
+    end
+  end
+  if slot.desc.auth == hvt.CausalAuth.live_human.to_u8
+    label_ptr = &img[layout.str_off + slot.desc.label_off.to_usize]
+    hrc2 = hv_os_request_live_human(cid, label_ptr)
+    if hrc2 != 0
+      resp.err_code = hvt.HvErr.auth_unavailable.to_u16
+      if hrc2 == -2
+        resp.err_code = hvt.HvErr.auth_denied.to_u16
+      end
+      return 1
+    end
+  end
+  0
+end
+
+@[nogc]
 def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
-  # Static @[nogc] Broker arena: Causal Ledger (256 * 64B = 16 KiB) + scratch baseline buffer (32 KiB).
-  with_arena(96 * 1024) do |broker_arena|
+  # Static @[nogc] Broker arena:
+  # - Causal Ledger (256 * 64B = 16 KiB)
+  # - baseline/resp buffer (64 KiB)
+  # - private request path + data snapshot buffers (1 KiB + 128 KiB) to prevent shm TOCTOU
+  # - ActiveIntent table (8 slots)
+  with_arena(320 * 1024) do |broker_arena|
     ledger = broker_arena.alloc_slice[hvt.LedgerEntry](256)
-    baseline_buf = broker_arena.alloc_slice[U8](32768)
+    baseline_buf = broker_arena.alloc_slice[U8](65536)
+    priv_path = broker_arena.alloc_slice[U8](1024)
+    priv_data = broker_arena.alloc_slice[U8](128 * 1024)
     intents = broker_arena.alloc_slice[ActiveIntent](8)
     ledger_len: Usize = 0
     next_cid: U64 = 1
     last_cid: U64 = 0
     active_depth: Usize = 0
     broker_key = StaticArray[U8, 32].zero()
-    _ = hv_os_random_bytes(&broker_key[0], 32)
+    _ = hv_os_load_broker_key(&broker_key[0])
+    broker_ed_pub = cry.ed25519_public_key(broker_key)
+    aead_domain = StaticArray[U8, 17].zero()
+    # "hv-broker-aead-v1"
+    aead_domain[0] = 104
+    aead_domain[1] = 118
+    aead_domain[2] = 45
+    aead_domain[3] = 98
+    aead_domain[4] = 114
+    aead_domain[5] = 111
+    aead_domain[6] = 107
+    aead_domain[7] = 101
+    aead_domain[8] = 114
+    aead_domain[9] = 45
+    aead_domain[10] = 97
+    aead_domain[11] = 101
+    aead_domain[12] = 97
+    aead_domain[13] = 100
+    aead_domain[14] = 45
+    aead_domain[15] = 118
+    aead_domain[16] = 49
+    broker_aead_key = b3.keyed_hash32(broker_key, aead_domain.as_slice)
 
     # EWMA IPC cadence telemetry state.
     last_ns: U64 = 0
@@ -434,10 +578,13 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
           _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
         elsif req.op == IpcOp.sanitizer_note.to_u16
           plen = req.path_len.to_usize
-          if plen > shm_cap
+          if plen >= 1024 or plen > shm_cap
             plen = 0
           end
-          pslice = hv_os_make_slice_u8(shm, plen)
+          if plen > 0
+            copy_bytes_priv(&priv_path[0], shm, plen)
+          end
+          pslice = hv_os_make_slice_u8(&priv_path[0], plen)
           ledger_append(ledger, &ledger_len, cid, last_cid, req.intent_id, 0, hvt.Origin.trusted, hvt.CommitStatus.committed, 0, 0, 0, pslice)
           last_cid = cid
           resp.err_code = hvt.HvErr.ok.to_u16
@@ -461,7 +608,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
             ops_ok = (slot.desc.max_ops == 0) or (slot.op_count < slot.desc.max_ops)
 
             if !cap_allowed or !dca_ok or !ops_ok
-              empty_sl = hv_os_make_slice_u8(shm, 0)
+              empty_sl = hv_os_make_slice_u8(&priv_data[0], 0)
               ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.aborted, req.pc_bits_q8, req.res_bits_q8, 0, empty_sl)
               last_cid = cid
               ev_v = vm.VmEventRegs.zero()
@@ -478,102 +625,67 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                 hv_os_kill_target()
                 running = false
               else
+                if act_v.kind == hvt.ActionKind.throttle
+                  hv_os_sleep_ms(act_v.param_u64.to_u32)
+                end
                 _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
               end
             else
-              # Check residual capacity budget against meta policy if exceeded.
-              blocked = false
-              if req.res_bits_q8 > req.max_res_q8
-                ev_r = vm.VmEventRegs.zero()
-                ev_r.regs[0] = cid.to_i64
-                ev_r.regs[1] = req.res_bits_q8.to_i64
-                ev_r.regs[3] = slot.intent_id.to_i64
-                ev_r.regs[7] = req.res_bits_q8.to_i64
-                act_r = vm.dispatch_event(img, layout, hvt.EventKind.residual_exceeded, &ev_r)
-                resp.action_kind = act_r.kind.to_u8
-                if act_r.kind == hvt.ActionKind.step_up_auth
-                  label_ptr = &img[layout.str_off + slot.desc.label_off.to_usize]
-                  hrc = hv_os_request_live_human(cid, label_ptr)
-                  if hrc != 0
-                    resp.err_code = hvt.HvErr.auth_unavailable.to_u16
-                    if hrc == -2
-                      resp.err_code = hvt.HvErr.auth_denied.to_u16
-                    end
-                    blocked = true
-                  end
-                elsif act_r.kind == hvt.ActionKind.revoke
-                  discard_all_staged(slot)
-                  resp.err_code = hvt.HvErr.revoked.to_u16
-                  blocked = true
-                elsif act_r.kind == hvt.ActionKind.abort
-                  discard_all_staged(slot)
-                  hv_os_kill_target()
-                  running = false
-                  blocked = true
-                elsif act_r.kind == hvt.ActionKind.degrade
-                  slot.degraded_caps = slot.degraded_caps | cbit
-                  resp.err_code = hvt.HvErr.cap_denied.to_u16
-                  blocked = true
-                elsif act_r.kind == hvt.ActionKind.throttle
-                  hv_os_sleep_ms(act_r.param_u64.to_u32)
-                end
-              end
-
-              if !blocked and running
-                # Baseline auth check for CausalAuth.live_human envelopes.
-                if slot.desc.auth == hvt.CausalAuth.live_human.to_u8
-                  label_ptr = &img[layout.str_off + slot.desc.label_off.to_usize]
-                  hrc2 = hv_os_request_live_human(cid, label_ptr)
-                  if hrc2 != 0
-                    resp.err_code = hvt.HvErr.auth_unavailable.to_u16
-                    if hrc2 == -2
-                      resp.err_code = hvt.HvErr.auth_denied.to_u16
-                    end
-                    blocked = true
-                  end
-                end
+              # Enforce pc_bits, res_bits, and baseline live_human auth uniformly.
+              guard_rc = check_pre_op_guards(img, layout, slot, &req, cid, cbit, &resp)
+              blocked = (guard_rc != 0)
+              if guard_rc == 2
+                running = false
               end
 
               if !blocked and running
                 path_len = req.path_len.to_usize
                 data_len = req.data_len.to_usize
-                if path_len == 0 or path_len >= 1024 or (path_len + 1 + data_len) > shm_cap or slot.dir_fd < 0 or slot.desc.prefix_off == 0xFFFFFFFF
+                if path_len == 0 or path_len >= 1024 or (path_len + 1 + data_len) > shm_cap or data_len > (128 * 1024) or slot.dir_fd < 0 or slot.desc.prefix_off == 0xFFFFFFFF
                   resp.err_code = hvt.HvErr.invalid_argument.to_u16
                 else
-                  shm[path_len] = 0
+                  # Snapshot path & payload out of shared memory into Broker-private memory (prevents TOCTOU).
+                  copy_bytes_priv(&priv_path[0], shm, path_len)
+                  priv_path[path_len] = 0
+                  if data_len > 0
+                    copy_bytes_priv(&priv_data[0], &shm[path_len + 1], data_len)
+                  end
                   prefix_ptr = &img[layout.str_off + slot.desc.prefix_off.to_usize]
-                  data_ptr = &shm[path_len + 1]
-                  payload_sl = hv_os_make_slice_u8(data_ptr, data_len)
+                  payload_sl = hv_os_make_slice_u8(&priv_data[0], data_len)
 
                   if req.op == IpcOp.fs_read.to_u16
                     max_read = (shm_cap - 1024).to_u32
                     if max_read > 65536
                       max_read = 65536
                     end
-                    nread = hv_os_read_scoped(slot.dir_fd, prefix_ptr, shm, shm, max_read)
+                    nread = hv_os_read_scoped(slot.dir_fd, prefix_ptr, &priv_path[0], &baseline_buf[0], max_read)
+                    slot.dca_state = next_st
+                    slot.op_count += 1
+                    resp.dca_state = slot.dca_state
                     if nread == -2
                       resp.err_code = hvt.HvErr.path_escape.to_u16
                       ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl)
                     elsif nread < 0
                       resp.err_code = hvt.HvErr.io_error.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl)
                     else
-                      slot.dca_state = next_st
-                      slot.op_count += 1
+                      read_sl = hv_os_make_slice_u8(&baseline_buf[0], nread.to_usize)
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, next_st, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, read_sl)
+                      if nread > 0
+                        copy_bytes_priv(shm, &baseline_buf[0], nread.to_usize)
+                      end
                       resp.data_len = nread.to_u32
-                      resp.dca_state = slot.dca_state
                       resp.err_code = hvt.HvErr.ok.to_u16
-                      read_sl = hv_os_make_slice_u8(shm, nread.to_usize)
-                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, read_sl)
                     end
                     last_cid = cid
                   elsif req.op == IpcOp.fs_write.to_u16
-                    # Compute baseline entropy (0 if new file) and staged payload entropy.
-                    base_n = hv_os_read_scoped(slot.dir_fd, prefix_ptr, shm, &baseline_buf[0], 32768)
+                    # Compute baseline entropy (0 if new file) and staged payload entropy from private snapshot.
+                    base_n = hv_os_read_scoped(slot.dir_fd, prefix_ptr, &priv_path[0], &baseline_buf[0], 65536)
                     base_ent: I16 = 0
                     if base_n > 0
                       base_ent = shannon_entropy_q8(&baseline_buf[0], base_n.to_usize)
                     end
-                    new_ent = shannon_entropy_q8(data_ptr, data_len)
+                    new_ent = shannon_entropy_q8(&priv_data[0], data_len)
                     ent_delta: I16 = new_ent - base_ent
                     resp.entropy_delta_q8 = ent_delta
 
@@ -594,9 +706,9 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                       wrc = hv_os_stage_write(
                         slot.dir_fd,
                         prefix_ptr,
-                        shm,
+                        &priv_path[0],
                         cid,
-                        data_ptr,
+                        &priv_data[0],
                         data_len.to_u32,
                         &slot.staged[fslot_idx].rel_name[0],
                         256,
@@ -608,6 +720,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                         ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, ent_delta, payload_sl)
                       elsif wrc != 0
                         resp.err_code = hvt.HvErr.io_error.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, ent_delta, payload_sl)
                       else
                         slot.staged[fslot_idx].used = 1
                         slot.dca_state = next_st
@@ -616,6 +729,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                         ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.staged, req.pc_bits_q8, req.res_bits_q8, ent_delta, payload_sl)
 
                         # Fire Event.entropy_spike if delta exceeds envelope threshold.
+                        ent_ok = true
                         if slot.desc.max_entropy_delta_q8 > 0 and ent_delta > slot.desc.max_entropy_delta_q8
                           ev_e = vm.VmEventRegs.zero()
                           ev_e.regs[0] = cid.to_i64
@@ -623,22 +737,16 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                           ev_e.regs[3] = slot.intent_id.to_i64
                           ev_e.regs[8] = ent_delta.to_i64
                           act_e = vm.dispatch_event(img, layout, hvt.EventKind.entropy_spike, &ev_e)
-                          resp.action_kind = act_e.kind.to_u8
-                          if act_e.kind == hvt.ActionKind.revoke
-                            discard_all_staged(slot)
-                            resp.err_code = hvt.HvErr.revoked.to_u16
-                          elsif act_e.kind == hvt.ActionKind.abort
-                            discard_all_staged(slot)
-                            hv_os_kill_target()
+                          arc_e = apply_policy_action(img, layout, slot, cid, cbit, act_e, &resp)
+                          if arc_e == 2
                             running = false
-                          elsif act_e.kind == hvt.ActionKind.throttle
-                            hv_os_sleep_ms(act_e.param_u64.to_u32)
-                            resp.err_code = hvt.HvErr.ok.to_u16
-                          else
-                            resp.err_code = hvt.HvErr.ok.to_u16
+                            ent_ok = false
+                          elsif arc_e == 1
+                            ent_ok = false
                           end
-                        else
-                          # Immediate mode promotes directly; staged mode waits for commit_intent.
+                        end
+                        if ent_ok and running
+                          # Immediate mode promotes directly; staged mode waits for commit_intent / clean exit.
                           if slot.desc.mode == hvt.EffectMode.immediate.to_u8
                             if promote_all_staged(slot)
                               resp.err_code = hvt.HvErr.ok.to_u16
@@ -655,18 +763,20 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                     end
                   else
                     # fs_delete
-                    drc = hv_os_delete_scoped(slot.dir_fd, prefix_ptr, shm)
+                    drc = hv_os_delete_scoped(slot.dir_fd, prefix_ptr, &priv_path[0])
                     if drc == -2
                       resp.err_code = hvt.HvErr.path_escape.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl)
                     elsif drc != 0
                       resp.err_code = hvt.HvErr.io_error.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl)
                     else
                       slot.dca_state = next_st
                       slot.op_count += 1
                       resp.dca_state = slot.dca_state
                       resp.err_code = hvt.HvErr.ok.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl)
                     end
-                    ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl)
                     last_cid = cid
                   end
                 end
@@ -687,15 +797,10 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
             ev_c.regs[1] = slot.intent_id.to_i64
             ev_c.regs[3] = slot.intent_id.to_i64
             act_c = vm.dispatch_event(img, layout, hvt.EventKind.pre_commit, &ev_c)
-            resp.action_kind = act_c.kind.to_u8
-            if act_c.kind == hvt.ActionKind.revoke
-              discard_all_staged(slot)
-              resp.err_code = hvt.HvErr.revoked.to_u16
-            elsif act_c.kind == hvt.ActionKind.abort
-              discard_all_staged(slot)
-              hv_os_kill_target()
+            arc_c = apply_policy_action(img, layout, slot, cid, hvt.cap_bit(hvt.Cap.fs_write), act_c, &resp)
+            if arc_c == 2
               running = false
-            else
+            elsif arc_c == 0
               if promote_all_staged(slot)
                 slot.committed = 1
                 resp.err_code = hvt.HvErr.ok.to_u16
@@ -713,26 +818,48 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
             active_depth -= 1
             slot = &intents[active_depth]
             if req.flags == 1 and slot.committed == 0
-              _ = promote_all_staged(slot)
+              ev_ce = vm.VmEventRegs.zero()
+              ev_ce.regs[0] = cid.to_i64
+              ev_ce.regs[1] = slot.intent_id.to_i64
+              ev_ce.regs[3] = slot.intent_id.to_i64
+              act_ce = vm.dispatch_event(img, layout, hvt.EventKind.pre_commit, &ev_ce)
+              arc_ce = apply_policy_action(img, layout, slot, cid, hvt.cap_bit(hvt.Cap.fs_write), act_ce, &resp)
+              if arc_ce == 2
+                running = false
+              elsif arc_ce == 0
+                if promote_all_staged(slot)
+                  slot.committed = 1
+                  resp.err_code = hvt.HvErr.ok.to_u16
+                else
+                  discard_all_staged(slot)
+                  resp.err_code = hvt.HvErr.io_error.to_u16
+                end
+              end
             else
               discard_all_staged(slot)
+              resp.err_code = hvt.HvErr.ok.to_u16
             end
             hv_os_close_fd(slot.dir_fd)
             slot.dir_fd = -1
             slot.active = 0
+          else
+            resp.err_code = hvt.HvErr.ok.to_u16
           end
-          resp.err_code = hvt.HvErr.ok.to_u16
-          _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
-        elsif req.op == IpcOp.net_send.to_u16 or req.op == IpcOp.env_get.to_u16 or req.op == IpcOp.crypto_sign.to_u16 or req.op == IpcOp.process_spawn.to_u16
+          if running
+            _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
+          end
+        elsif req.op == IpcOp.net_send.to_u16 or req.op == IpcOp.net_listen.to_u16 or req.op == IpcOp.env_get.to_u16 or req.op == IpcOp.crypto_sign.to_u16 or req.op == IpcOp.crypto_pubkey.to_u16 or req.op == IpcOp.crypto_seal.to_u16 or req.op == IpcOp.crypto_unseal.to_u16 or req.op == IpcOp.process_spawn.to_u16
           if active_depth == 0
             resp.err_code = hvt.HvErr.intent_violation.to_u16
             _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
           else
             slot = &intents[active_depth - 1]
             cap_k2 = hvt.Cap.net_dial
-            if req.op == IpcOp.env_get.to_u16
+            if req.op == IpcOp.net_listen.to_u16
+              cap_k2 = hvt.Cap.net_listen
+            elsif req.op == IpcOp.env_get.to_u16
               cap_k2 = hvt.Cap.env_read
-            elsif req.op == IpcOp.crypto_sign.to_u16
+            elsif req.op == IpcOp.crypto_sign.to_u16 or req.op == IpcOp.crypto_pubkey.to_u16 or req.op == IpcOp.crypto_seal.to_u16 or req.op == IpcOp.crypto_unseal.to_u16
               cap_k2 = hvt.Cap.crypto_sign
             elsif req.op == IpcOp.process_spawn.to_u16
               cap_k2 = hvt.Cap.process_spawn
@@ -743,7 +870,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
             cap_ok2 = ((slot.desc.caps_mask & cbit2) != 0) and ((slot.degraded_caps & cbit2) == 0)
             ops_ok2 = (slot.desc.max_ops == 0) or (slot.op_count < slot.desc.max_ops)
             if !cap_ok2 or !dca_ok2 or !ops_ok2
-              empty_sl2 = hv_os_make_slice_u8(shm, 0)
+              empty_sl2 = hv_os_make_slice_u8(&priv_data[0], 0)
               ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.aborted, req.pc_bits_q8, req.res_bits_q8, 0, empty_sl2)
               last_cid = cid
               ev_v2 = vm.VmEventRegs.zero()
@@ -758,98 +885,222 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                 hv_os_kill_target()
                 running = false
               else
+                if act_v2.kind == hvt.ActionKind.throttle
+                  hv_os_sleep_ms(act_v2.param_u64.to_u32)
+                end
                 _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
               end
             else
+              # Enforce pc_bits, res_bits, and baseline live_human auth uniformly on all non-FS caps too.
+              guard_rc2 = check_pre_op_guards(img, layout, slot, &req, cid, cbit2, &resp)
+              blocked2 = (guard_rc2 != 0)
+              if guard_rc2 == 2
+                running = false
+              end
               p_len = req.path_len.to_usize
               d_len = req.data_len.to_usize
-              if (p_len + 1 + d_len) >= shm_cap
-                resp.err_code = hvt.HvErr.invalid_argument.to_u16
-              elsif req.op == IpcOp.net_send.to_u16
-                # Enforce egress_bytes_max before dialing.
-                if slot.desc.egress_bytes_max > 0 and (slot.egress_bytes.to_u64 + d_len.to_u64) > slot.desc.egress_bytes_max.to_u64
-                  resp.err_code = hvt.HvErr.egress_exceeded.to_u16
-                  ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, 0))
-                elsif slot.desc.net_allow_off == 0xFFFFFFFF
-                  resp.err_code = hvt.HvErr.net_denied.to_u16
+              if !blocked2 and running
+                if p_len >= 1024 or (p_len + 1 + d_len) >= shm_cap or d_len >= (128 * 1024)
+                  resp.err_code = hvt.HvErr.invalid_argument.to_u16
                 else
-                  shm[p_len] = 0
-                  allow_ptr = &img[layout.str_off + slot.desc.net_allow_off.to_usize]
-                  data_ptr2 = &shm[p_len + 1]
-                  payload_sl2 = hv_os_make_slice_u8(data_ptr2, d_len)
-                  nresp = hv_os_net_dial_send(allow_ptr, shm, data_ptr2, d_len.to_u32, &baseline_buf[0], 32768)
-                  if nresp == -2
-                    resp.err_code = hvt.HvErr.net_denied.to_u16
-                    ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl2)
-                  elsif nresp < 0
-                    resp.err_code = hvt.HvErr.io_error.to_u16
-                  else
-                    bi: Usize = 0
-                    while bi < nresp.to_usize
-                      shm[bi] = baseline_buf[bi]
-                      bi += 1
+                  # Snapshot request strings/bytes into Broker-private buffers (prevents shm TOCTOU).
+                  if p_len > 0
+                    copy_bytes_priv(&priv_path[0], shm, p_len)
+                  end
+                  priv_path[p_len] = 0
+                  if d_len > 0
+                    copy_bytes_priv(&priv_data[0], &shm[p_len + 1], d_len)
+                  end
+                  priv_data[d_len] = 0
+
+                  if req.op == IpcOp.net_send.to_u16
+                    slot.dca_state = nx2
+                    slot.op_count += 1
+                    resp.dca_state = slot.dca_state
+                    # Enforce egress_bytes_max before dialing.
+                    if slot.desc.egress_bytes_max > 0 and (slot.egress_bytes.to_u64 + d_len.to_u64) > slot.desc.egress_bytes_max.to_u64
+                      resp.err_code = hvt.HvErr.egress_exceeded.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                    elsif slot.desc.net_allow_off == 0xFFFFFFFF
+                      resp.err_code = hvt.HvErr.net_denied.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                    else
+                      allow_ptr = &img[layout.str_off + slot.desc.net_allow_off.to_usize]
+                      payload_sl2 = hv_os_make_slice_u8(&priv_data[0], d_len)
+                      nresp = hv_os_net_dial_send(allow_ptr, &priv_path[0], &priv_data[0], d_len.to_u32, &baseline_buf[0], 65536)
+                      if nresp == -2
+                        resp.err_code = hvt.HvErr.net_denied.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl2)
+                      elsif nresp < 0
+                        resp.err_code = hvt.HvErr.io_error.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl2)
+                      else
+                        if nresp > 0
+                          copy_bytes_priv(shm, &baseline_buf[0], nresp.to_usize)
+                        end
+                        slot.egress_bytes += d_len.to_u32
+                        resp.data_len = nresp.to_u32
+                        resp.err_code = hvt.HvErr.ok.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl2)
+                      end
+                    end
+                    last_cid = cid
+                  elsif req.op == IpcOp.net_listen.to_u16
+                    slot.dca_state = nx2
+                    slot.op_count += 1
+                    resp.dca_state = slot.dca_state
+                    if slot.desc.egress_bytes_max > 0 and (slot.egress_bytes.to_u64 + d_len.to_u64) > slot.desc.egress_bytes_max.to_u64
+                      resp.err_code = hvt.HvErr.egress_exceeded.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                    elsif slot.desc.net_allow_off == 0xFFFFFFFF
+                      resp.err_code = hvt.HvErr.net_denied.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                    else
+                      allow_ptr_l = &img[layout.str_off + slot.desc.net_allow_off.to_usize]
+                      reply_sl = hv_os_make_slice_u8(&priv_data[0], d_len)
+                      lresp = hv_os_net_listen_once(allow_ptr_l, &priv_path[0], &priv_data[0], d_len.to_u32, &baseline_buf[0], 65536)
+                      if lresp == -2
+                        resp.err_code = hvt.HvErr.net_denied.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, reply_sl)
+                      elsif lresp < 0
+                        resp.err_code = hvt.HvErr.io_error.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, reply_sl)
+                      else
+                        if lresp > 0
+                          copy_bytes_priv(shm, &baseline_buf[0], lresp.to_usize)
+                        end
+                        slot.egress_bytes += d_len.to_u32
+                        resp.data_len = lresp.to_u32
+                        resp.err_code = hvt.HvErr.ok.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&baseline_buf[0], lresp.to_usize))
+                      end
+                    end
+                    last_cid = cid
+                  elsif req.op == IpcOp.env_get.to_u16
+                    en = hv_os_env_get(&priv_path[0], &baseline_buf[0], 32768)
+                    if en < 0
+                      resp.err_code = hvt.HvErr.io_error.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_path[0], p_len))
+                    else
+                      env_sl = hv_os_make_slice_u8(&baseline_buf[0], en.to_usize)
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, nx2, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, env_sl)
+                      if en > 0
+                        copy_bytes_priv(shm, &baseline_buf[0], en.to_usize)
+                      end
+                      slot.dca_state = nx2
+                      slot.op_count += 1
+                      resp.dca_state = slot.dca_state
+                      resp.data_len = en.to_u32
+                      resp.err_code = hvt.HvErr.ok.to_u16
+                    end
+                    last_cid = cid
+                  elsif req.op == IpcOp.crypto_sign.to_u16
+                    msg_sl = hv_os_make_slice_u8(&priv_data[0], d_len)
+                    sig = cry.ed25519_sign(broker_key, msg_sl)
+                    si2: Usize = 0
+                    while si2 < 64
+                      shm[si2] = sig[si2]
+                      si2 += 1
                     end
                     slot.dca_state = nx2
                     slot.op_count += 1
-                    slot.egress_bytes += d_len.to_u32
                     resp.dca_state = slot.dca_state
-                    resp.data_len = nresp.to_u32
+                    resp.data_len = 64
                     resp.err_code = hvt.HvErr.ok.to_u16
-                    ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, payload_sl2)
+                    ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, msg_sl)
+                    last_cid = cid
+                  elsif req.op == IpcOp.crypto_pubkey.to_u16
+                    pi2: Usize = 0
+                    while pi2 < 32
+                      shm[pi2] = broker_ed_pub[pi2]
+                      pi2 += 1
+                    end
+                    slot.dca_state = nx2
+                    slot.op_count += 1
+                    resp.dca_state = slot.dca_state
+                    resp.data_len = 32
+                    resp.err_code = hvt.HvErr.ok.to_u16
+                    ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, broker_ed_pub.as_slice)
+                    last_cid = cid
+                  elsif req.op == IpcOp.crypto_seal.to_u16
+                    if d_len + 28 > 65536 or d_len + 28 > shm_cap
+                      resp.err_code = hvt.HvErr.invalid_argument.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                    else
+                      nonce = StaticArray[U8, 12].zero()
+                      if hv_os_random_bytes(&nonce[0], 12) != 0
+                        resp.err_code = hvt.HvErr.io_error.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                      else
+                        ni: Usize = 0
+                        while ni < 12
+                          baseline_buf[ni] = nonce[ni]
+                          ni += 1
+                        end
+                        pt_sl = hv_os_make_slice_u8(&priv_data[0], d_len)
+                        ct_sl = hv_os_make_slice_u8(&baseline_buf[12], d_len)
+                        empty_aad = hv_os_make_slice_u8(&priv_path[0], 0)
+                        tag = cry.aead_seal_raw(broker_aead_key.as_slice, nonce.as_slice, empty_aad, pt_sl, ct_sl)
+                        ti: Usize = 0
+                        while ti < 16
+                          baseline_buf[12 + d_len + ti] = tag[ti]
+                          ti += 1
+                        end
+                        out_len = d_len + 28
+                        copy_bytes_priv(shm, &baseline_buf[0], out_len)
+                        slot.dca_state = nx2
+                        slot.op_count += 1
+                        resp.dca_state = slot.dca_state
+                        resp.data_len = out_len.to_u32
+                        resp.err_code = hvt.HvErr.ok.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&baseline_buf[0], out_len))
+                      end
+                    end
+                    last_cid = cid
+                  elsif req.op == IpcOp.crypto_unseal.to_u16
+                    slot.dca_state = nx2
+                    slot.op_count += 1
+                    resp.dca_state = slot.dca_state
+                    if d_len < 28 or (d_len - 28) > 65536
+                      resp.err_code = hvt.HvErr.invalid_argument.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
+                    else
+                      pt_len = d_len - 28
+                      nonce_sl = hv_os_make_slice_u8(&priv_data[0], 12)
+                      ct_sl2 = hv_os_make_slice_u8(&priv_data[12], pt_len)
+                      tag_sl = hv_os_make_slice_u8(&priv_data[12 + pt_len], 16)
+                      pt_out = hv_os_make_slice_u8(&baseline_buf[0], pt_len)
+                      empty_aad2 = hv_os_make_slice_u8(&priv_path[0], 0)
+                      if !cry.aead_open_raw(broker_aead_key.as_slice, nonce_sl, empty_aad2, ct_sl2, tag_sl, pt_out)
+                        resp.err_code = hvt.HvErr.invalid_argument.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], d_len))
+                      else
+                        if pt_len > 0
+                          copy_bytes_priv(shm, &baseline_buf[0], pt_len)
+                        end
+                        resp.data_len = pt_len.to_u32
+                        resp.err_code = hvt.HvErr.ok.to_u16
+                        ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, pt_out)
+                      end
+                    end
+                    last_cid = cid
+                  else
+                    # process_spawn
+                    prc = hv_os_spawn_exec(&priv_path[0], &priv_data[0])
+                    if prc < 0
+                      resp.err_code = hvt.HvErr.exec_failed.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_path[0], p_len))
+                    else
+                      slot.dca_state = nx2
+                      slot.op_count += 1
+                      resp.dca_state = slot.dca_state
+                      resp.aux0 = prc.to_u64
+                      resp.err_code = hvt.HvErr.ok.to_u16
+                      ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_path[0], p_len))
+                    end
+                    last_cid = cid
                   end
                 end
-                last_cid = cid
-              elsif req.op == IpcOp.env_get.to_u16
-                shm[p_len] = 0
-                en = hv_os_env_get(shm, &baseline_buf[0], 32768)
-                if en < 0
-                  resp.err_code = hvt.HvErr.io_error.to_u16
-                else
-                  bi2: Usize = 0
-                  while bi2 < en.to_usize
-                    shm[bi2] = baseline_buf[bi2]
-                    bi2 += 1
-                  end
-                  slot.dca_state = nx2
-                  slot.op_count += 1
-                  resp.dca_state = slot.dca_state
-                  resp.data_len = en.to_u32
-                  resp.err_code = hvt.HvErr.ok.to_u16
-                  ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, en.to_usize))
-                end
-                last_cid = cid
-              elsif req.op == IpcOp.crypto_sign.to_u16
-                msg_sl = hv_os_make_slice_u8(shm, d_len)
-                sig = b3.keyed_hash32(broker_key, msg_sl)
-                si2: Usize = 0
-                while si2 < 32
-                  shm[si2] = sig[si2]
-                  si2 += 1
-                end
-                slot.dca_state = nx2
-                slot.op_count += 1
-                resp.dca_state = slot.dca_state
-                resp.data_len = 32
-                resp.err_code = hvt.HvErr.ok.to_u16
-                ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, msg_sl)
-                last_cid = cid
-              else
-                # process_spawn
-                shm[p_len] = 0
-                arg_ptr = &shm[p_len + 1]
-                shm[p_len + 1 + d_len] = 0
-                prc = hv_os_spawn_exec(shm, arg_ptr)
-                if prc < 0
-                  resp.err_code = hvt.HvErr.exec_failed.to_u16
-                else
-                  slot.dca_state = nx2
-                  slot.op_count += 1
-                  resp.dca_state = slot.dca_state
-                  resp.aux0 = prc.to_u64
-                  resp.err_code = hvt.HvErr.ok.to_u16
-                end
-                ledger_append(ledger, &ledger_len, cid, last_cid, slot.intent_id, slot.dca_state, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, p_len))
-                last_cid = cid
               end
               if running
                 _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
@@ -860,16 +1111,20 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
           d_len = req.data_len.to_usize
           if hv_os_broker_has_host() != 1
             resp.err_code = hvt.HvErr.io_error.to_u16
-            ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, 0))
+            ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
           elsif d_len > 65536 or d_len > shm_cap
             resp.err_code = hvt.HvErr.invalid_argument.to_u16
           else
-            hrc = hv_os_broker_host_send(req.aux0.to_u32, shm, d_len.to_u32)
+            if d_len > 0
+              copy_bytes_priv(&priv_data[0], shm, d_len)
+            end
+            hrc = hv_os_broker_host_send(req.aux0.to_u32, &priv_data[0], d_len.to_u32)
             if hrc != 0
               resp.err_code = hvt.HvErr.ipc_error.to_u16
+              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], d_len))
             else
               resp.err_code = hvt.HvErr.ok.to_u16
-              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, d_len))
+              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], d_len))
             end
           end
           last_cid = cid
@@ -877,21 +1132,25 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
         elsif req.op == IpcOp.host_recv.to_u16
           if hv_os_broker_has_host() != 1
             resp.err_code = hvt.HvErr.io_error.to_u16
-            ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, 0))
+            ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&priv_data[0], 0))
           else
             rcap: U32 = 65536
             if shm_cap < 65536
               rcap = shm_cap.to_u32
             end
             mtype_out: U32 = 0
-            hn = hv_os_broker_host_recv(&mtype_out, shm, rcap)
+            hn = hv_os_broker_host_recv(&mtype_out, &baseline_buf[0], rcap)
             if hn < 0
               resp.err_code = hvt.HvErr.ipc_error.to_u16
+              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&baseline_buf[0], 0))
             else
+              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(&baseline_buf[0], hn.to_usize))
+              if hn > 0
+                copy_bytes_priv(shm, &baseline_buf[0], hn.to_usize)
+              end
               resp.aux0 = mtype_out.to_u64
               resp.data_len = hn.to_u32
               resp.err_code = hvt.HvErr.ok.to_u16
-              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, hn.to_usize))
             end
           end
           last_cid = cid
@@ -909,13 +1168,25 @@ end
 
 # Privileged dual-plane entry point (_hv_entry) per SPEC Section 2.1.
 @[nogc]
-def hv_boot_and_run(hvbc_ptr: Ptr[U8], hvbc_len: Usize, target_main: @[nogc] Fn() -> I32) -> I32
-  # 1. Bytecode verification (abort with exit code 126 on failure).
+def hv_boot_and_run_with_note(
+  hvbc_ptr: Ptr[U8],
+  hvbc_len: Usize,
+  note_ptr: Ptr[U8],
+  note_len: Usize,
+  target_main: @[nogc] Fn() -> I32
+) -> I32
+  # 1. Bytecode and .note.hv verification (abort with exit code 126 on failure).
   img = hv_os_make_slice_u8(hvbc_ptr, hvbc_len)
   layout = ver.HvbcLayout.zero()
   verr = ver.verify_image(img, &layout)
   if verr != hvt.VerifyErr.ok
     hv_os_exit(126)
+  end
+  if note_len > 0
+    note_sl = hv_os_make_slice_u8(note_ptr, note_len)
+    if ver.verify_note_hv(note_sl, img) != hvt.VerifyErr.ok
+      hv_os_exit(126)
+    end
   end
 
   # 2. Broker arena & IPC allocation.
@@ -948,4 +1219,9 @@ def hv_boot_and_run(hvbc_ptr: Ptr[U8], hvbc_len: Usize, target_main: @[nogc] Fn(
   end
 
   broker_serve_loop(img, &layout)
+end
+
+@[nogc]
+def hv_boot_and_run(hvbc_ptr: Ptr[U8], hvbc_len: Usize, target_main: @[nogc] Fn() -> I32) -> I32
+  hv_boot_and_run_with_note(hvbc_ptr, hvbc_len, hvbc_ptr, 0, target_main)
 end

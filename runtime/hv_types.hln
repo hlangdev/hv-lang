@@ -218,7 +218,7 @@ end
 
 static_assert(sizeof[HandlerEntry]() == 16, "HandlerEntry must be 16 bytes")
 
-# Fixed-size .note.hv build lineage record (128 bytes).
+# Fixed-size .note.hv build lineage record (192 bytes).
 @[repr(C)]
 struct NoteHv
   magic: StaticArray[U8, 4]
@@ -229,10 +229,12 @@ struct NoteHv
   reserved: U32
   source_merkle_blake3: StaticArray[U8, 32]
   hvbc_blake3: StaticArray[U8, 32]
-  ed25519_sig_prefix: StaticArray[U8, 48]
+  ed25519_pubkey: StaticArray[U8, 32]
+  ed25519_sig: StaticArray[U8, 64]
+  reserved_tail: StaticArray[U8, 16]
 end
 
-static_assert(sizeof[NoteHv]() == 128, "NoteHv must be 128 bytes")
+static_assert(sizeof[NoteHv]() == 192, "NoteHv must be 192 bytes")
 
 struct ActionResult
   kind: ActionKind

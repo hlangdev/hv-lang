@@ -1,0 +1,1178 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Self-contained @[nogc] RFC 8032 Ed25519 digital signatures (with FIPS 180-4 SHA-512)
+# and RFC 8439 ChaCha20-Poly1305 AEAD for HV .note.hv attestation and Broker-held keys.
+
+import "std/binary" as binary
+
+@[nogc]
+def constant_time_eq(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  diff: U8 = 0
+  i: Usize = 0
+  while i < a.len
+    diff |= a[i] ^ b[i]
+    i += 1
+  end
+  diff == 0
+end
+
+# ---- FIPS 180-4 SHA-512 (used internally by RFC 8032 Ed25519) ----
+
+const sha512_k: StaticArray[U64, 80] = [
+  0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+  0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+  0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+  0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+  0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+  0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+  0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+  0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+  0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+  0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+  0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+  0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+  0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+  0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+  0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+  0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+  0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+  0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+  0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+  0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+]
+
+@[nogc]
+priv def sha512_compress(h: Ptr[U64], blk: Slice[U8]) -> Void
+  w = StaticArray[U64, 80].zero()
+  i: Usize = 0
+  while i < 16
+    w[i] = binary.get_u64_be(blk, i * 8)
+    i += 1
+  end
+  while i < 80
+    w15 = w[i - 15]
+    w2 = w[i - 2]
+    s0 = w15.rotr(1) ^ w15.rotr(8) ^ (w15 >> 7)
+    s1 = w2.rotr(19) ^ w2.rotr(61) ^ (w2 >> 6)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    i += 1
+  end
+
+  a = h[0]
+  b = h[1]
+  c = h[2]
+  d = h[3]
+  e = h[4]
+  f = h[5]
+  g = h[6]
+  hv = h[7]
+
+  r: Usize = 0
+  while r < 80
+    sum1 = e.rotr(14) ^ e.rotr(18) ^ e.rotr(41)
+    ch = (e & f) ^ ((~e) & g)
+    t1 = hv + sum1 + ch + sha512_k[r] + w[r]
+    sum0 = a.rotr(28) ^ a.rotr(34) ^ a.rotr(39)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    t2 = sum0 + maj
+    hv = g
+    g = f
+    f = e
+    e = d + t1
+    d = c
+    c = b
+    b = a
+    a = t1 + t2
+    r += 1
+  end
+
+  h[0] = h[0] + a
+  h[1] = h[1] + b
+  h[2] = h[2] + c
+  h[3] = h[3] + d
+  h[4] = h[4] + e
+  h[5] = h[5] + f
+  h[6] = h[6] + g
+  h[7] = h[7] + hv
+end
+
+struct Sha512Ctx
+  h: StaticArray[U64, 8]
+  buf: StaticArray[U8, 128]
+  buf_len: Usize
+  total_lo: U64
+  total_hi: U64
+
+  @[nogc]
+  mut def reset() -> Void
+    @h[0] = 0x6a09e667f3bcc908
+    @h[1] = 0xbb67ae8584caa73b
+    @h[2] = 0x3c6ef372fe94f82b
+    @h[3] = 0xa54ff53a5f1d36f1
+    @h[4] = 0x510e527fade682d1
+    @h[5] = 0x9b05688c2b3e6c1f
+    @h[6] = 0x1f83d9abfb41bd6b
+    @h[7] = 0x5be0cd19137e2179
+    @buf = StaticArray[U8, 128].zero()
+    @buf_len = 0
+    @total_lo = 0
+    @total_hi = 0
+  end
+
+  @[nogc]
+  mut def update(data: Slice[U8]) -> Void
+    old_lo = @total_lo
+    @total_lo += data.len.to_u64
+    if @total_lo < old_lo
+      @total_hi += 1
+    end
+    off: Usize = 0
+    if @buf_len > 0
+      need = 128 - @buf_len
+      take = data.len
+      if take > need
+        take = need
+      end
+      j: Usize = 0
+      while j < take
+        @buf[@buf_len + j] = data[j]
+        j += 1
+      end
+      @buf_len += take
+      off += take
+      if @buf_len == 128
+        sha512_compress(&@h[0], @buf.as_slice)
+        @buf_len = 0
+      end
+    end
+    while off + 128 <= data.len
+      sha512_compress(&@h[0], data.slice(off, off + 128))
+      off += 128
+    end
+    while off < data.len
+      @buf[@buf_len] = data[off]
+      @buf_len += 1
+      off += 1
+    end
+  end
+
+  @[nogc]
+  mut def finish() -> StaticArray[U8, 64]
+    bits_lo: U64 = @total_lo << 3
+    bits_hi: U64 = (@total_hi << 3) | (@total_lo >> 61)
+    @buf[@buf_len] = 0x80
+    @buf_len += 1
+    if @buf_len > 112
+      while @buf_len < 128
+        @buf[@buf_len] = 0
+        @buf_len += 1
+      end
+      sha512_compress(&@h[0], @buf.as_slice)
+      @buf_len = 0
+    end
+    while @buf_len < 112
+      @buf[@buf_len] = 0
+      @buf_len += 1
+    end
+    binary.put_u64_be(@buf.as_slice, 112, bits_hi)
+    binary.put_u64_be(@buf.as_slice, 120, bits_lo)
+    sha512_compress(&@h[0], @buf.as_slice)
+    @buf_len = 0
+    out = StaticArray[U8, 64].zero()
+    i: Usize = 0
+    while i < 8
+      binary.put_u64_be(out.as_slice, i * 8, @h[i])
+      i += 1
+    end
+    out
+  end
+end
+
+@[nogc]
+priv def sha512_new() -> Sha512Ctx
+  st = Sha512Ctx.zero()
+  st.reset()
+  st
+end
+
+@[nogc]
+priv def sha512_hash(data: Slice[U8]) -> StaticArray[U8, 64]
+  st = sha512_new()
+  st.update(data)
+  st.finish()
+end
+
+# ---- Field arithmetic mod 2^255 - 19 & RFC 8032 Ed25519 ----
+
+@[nogc]
+priv def fe_zero() -> StaticArray[I64, 16]
+  StaticArray[I64, 16].zero()
+end
+
+@[nogc]
+priv def fe_one() -> StaticArray[I64, 16]
+  r = StaticArray[I64, 16].zero()
+  r[0] = 1
+  r
+end
+
+@[nogc]
+priv def fe_copy(dst: Ptr[I64], src: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_car25519(o: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    v = o[i]
+    rem = v & 0xFFFF
+    c = (v - rem) / 65536
+    o[i] = rem
+    if i < 15
+      o[i + 1] += c
+    else
+      o[0] += 38 * c
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_sel25519(p: Ptr[I64], q: Ptr[I64], b: I64) -> Void
+  c = 0 - b
+  i: Usize = 0
+  while i < 16
+    t = c & (p[i] ^ q[i])
+    p[i] ^= t
+    q[i] ^= t
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_unpack25519(o: Ptr[I64], n: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < 16
+    lo = n[2 * i].to_i64
+    hi = n[2 * i + 1].to_i64
+    if i == 15
+      hi = hi & 0x7F
+    end
+    o[i] = lo + (hi << 8)
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_pack25519(o: Slice[U8], n: Ptr[I64]) -> Void
+  t = StaticArray[I64, 16].zero()
+  m = StaticArray[I64, 16].zero()
+  i: Usize = 0
+  while i < 16
+    t[i] = n[i]
+    i += 1
+  end
+  fe_car25519(&t[0])
+  fe_car25519(&t[0])
+  fe_car25519(&t[0])
+
+  j: Usize = 0
+  while j < 2
+    m[0] = t[0] - 0xFFED
+    i = 1
+    while i < 15
+      m[i] = t[i] - 0xFFFF - ((m[i - 1] >> 16) & 1)
+      m[i - 1] &= 0xFFFF
+      i += 1
+    end
+    m[15] = t[15] - 0x7FFF - ((m[14] >> 16) & 1)
+    b = (m[15] >> 16) & 1
+    m[14] &= 0xFFFF
+    fe_sel25519(&t[0], &m[0], 1 - b)
+    j += 1
+  end
+
+  i = 0
+  while i < 16
+    o[2 * i] = (t[i] & 0xFF).to_u8
+    o[2 * i + 1] = ((t[i] >> 8) & 0xFF).to_u8
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_add(o: Ptr[I64], a: Ptr[I64], b: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    o[i] = a[i] + b[i]
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_sub(o: Ptr[I64], a: Ptr[I64], b: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    o[i] = a[i] - b[i]
+    i += 1
+  end
+end
+
+@[nogc]
+priv def fe_neg(o: Ptr[I64], a: Ptr[I64]) -> Void
+  z = fe_zero()
+  fe_sub(o, &z[0], a)
+end
+
+@[nogc]
+priv def fe_mul(o: Ptr[I64], a: Ptr[I64], b: Ptr[I64]) -> Void
+  t = StaticArray[I64, 31].zero()
+  i: Usize = 0
+  while i < 16
+    ai = a[i]
+    j: Usize = 0
+    while j < 16
+      t[i + j] += ai * b[j]
+      j += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < 15
+    t[i] += 38 * t[i + 16]
+    i += 1
+  end
+  i = 0
+  while i < 16
+    o[i] = t[i]
+    i += 1
+  end
+  fe_car25519(o)
+  fe_car25519(o)
+end
+
+@[nogc]
+priv def fe_sq(o: Ptr[I64], a: Ptr[I64]) -> Void
+  fe_mul(o, a, a)
+end
+
+@[nogc]
+priv def fe_inv25519(o: Ptr[I64], i_in: Ptr[I64]) -> Void
+  c = StaticArray[I64, 16].zero()
+  fe_copy(&c[0], i_in)
+  b: I32 = 253
+  while b >= 0
+    fe_sq(&c[0], &c[0])
+    if b != 2 and b != 4
+      fe_mul(&c[0], &c[0], i_in)
+    end
+    b -= 1
+  end
+  fe_copy(o, &c[0])
+end
+
+@[nogc]
+priv def fe_pow2523(o: Ptr[I64], z: Ptr[I64]) -> Void
+  c = StaticArray[I64, 16].zero()
+  fe_copy(&c[0], z)
+  b: I32 = 250
+  while b >= 0
+    fe_sq(&c[0], &c[0])
+    if b != 1
+      fe_mul(&c[0], &c[0], z)
+    end
+    b -= 1
+  end
+  fe_copy(o, &c[0])
+end
+
+@[nogc]
+priv def fe_is_zero(a: Ptr[I64]) -> Bool
+  buf = StaticArray[U8, 32].zero()
+  fe_pack25519(buf.as_slice, a)
+  acc: U8 = 0
+  i: Usize = 0
+  while i < 32
+    acc |= buf[i]
+    i += 1
+  end
+  acc == 0
+end
+
+@[nogc]
+priv def fe_eq(a: Ptr[I64], b: Ptr[I64]) -> Bool
+  diff = StaticArray[I64, 16].zero()
+  fe_sub(&diff[0], a, b)
+  fe_is_zero(&diff[0])
+end
+
+struct GePoint
+  x: StaticArray[I64, 16]
+  y: StaticArray[I64, 16]
+  z: StaticArray[I64, 16]
+  t: StaticArray[I64, 16]
+end
+
+const fe_d: StaticArray[I64, 16] = [
+  0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+  0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203
+]
+
+const fe_d2: StaticArray[I64, 16] = [
+  0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+  0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406
+]
+
+const fe_sqrtm1: StaticArray[I64, 16] = [
+  0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+  0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83
+]
+
+const fe_bx: StaticArray[I64, 16] = [
+  0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+  0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169
+]
+
+const fe_by: StaticArray[I64, 16] = [
+  0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+  0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666
+]
+
+const fe_bt: StaticArray[I64, 16] = [
+  0xdda3, 0xa5b7, 0x8ab3, 0x6dde, 0x52f5, 0x7751, 0x9f80, 0x20f0,
+  0xe37d, 0x64ab, 0x4e8e, 0x66ea, 0x7665, 0xd78b, 0x5f0f, 0x6787
+]
+
+const sc_l: StaticArray[I64, 32] = [
+  0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+  0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+]
+
+@[nogc]
+priv def ge_identity() -> GePoint
+  GePoint.new(fe_zero(), fe_one(), fe_one(), fe_zero())
+end
+
+@[nogc]
+priv def ge_base() -> GePoint
+  GePoint.new(fe_bx, fe_by, fe_one(), fe_bt)
+end
+
+@[nogc]
+priv def ge_cswap(p: Ptr[GePoint], q: Ptr[GePoint], b: I64) -> Void
+  fe_sel25519(&p.x[0], &q.x[0], b)
+  fe_sel25519(&p.y[0], &q.y[0], b)
+  fe_sel25519(&p.z[0], &q.z[0], b)
+  fe_sel25519(&p.t[0], &q.t[0], b)
+end
+
+@[nogc]
+priv def ge_add(p: Ptr[GePoint], q: Ptr[GePoint]) -> GePoint
+  a = StaticArray[I64, 16].zero()
+  b = StaticArray[I64, 16].zero()
+  c = StaticArray[I64, 16].zero()
+  d = StaticArray[I64, 16].zero()
+  e = StaticArray[I64, 16].zero()
+  f = StaticArray[I64, 16].zero()
+  g = StaticArray[I64, 16].zero()
+  h = StaticArray[I64, 16].zero()
+  t0 = StaticArray[I64, 16].zero()
+  t1 = StaticArray[I64, 16].zero()
+  d2_local = fe_d2
+
+  fe_sub(&t0[0], &p.y[0], &p.x[0])
+  fe_sub(&t1[0], &q.y[0], &q.x[0])
+  fe_mul(&a[0], &t0[0], &t1[0])
+
+  fe_add(&t0[0], &p.y[0], &p.x[0])
+  fe_add(&t1[0], &q.y[0], &q.x[0])
+  fe_mul(&b[0], &t0[0], &t1[0])
+
+  fe_mul(&t0[0], &p.t[0], &d2_local[0])
+  fe_mul(&c[0], &t0[0], &q.t[0])
+
+  fe_mul(&t0[0], &p.z[0], &q.z[0])
+  fe_add(&d[0], &t0[0], &t0[0])
+
+  fe_sub(&e[0], &b[0], &a[0])
+  fe_sub(&f[0], &d[0], &c[0])
+  fe_add(&g[0], &d[0], &c[0])
+  fe_add(&h[0], &b[0], &a[0])
+
+  rx = StaticArray[I64, 16].zero()
+  ry = StaticArray[I64, 16].zero()
+  rz = StaticArray[I64, 16].zero()
+  rt = StaticArray[I64, 16].zero()
+  fe_mul(&rx[0], &e[0], &f[0])
+  fe_mul(&ry[0], &g[0], &h[0])
+  fe_mul(&rt[0], &e[0], &h[0])
+  fe_mul(&rz[0], &f[0], &g[0])
+
+  GePoint.new(rx, ry, rz, rt)
+end
+
+@[nogc]
+priv def ge_scalarmult(p_in: Ptr[GePoint], scalar: Slice[U8]) -> GePoint
+  r0 = ge_identity()
+  r1 = p_in.*
+  bit_idx: I32 = 255
+  while bit_idx >= 0
+    b = ((scalar[(bit_idx >> 3).to_usize].to_i64 >> (bit_idx & 7).to_i64) & 1)
+    ge_cswap(&r0, &r1, b)
+    sum = ge_add(&r0, &r1)
+    dbl = ge_add(&r0, &r0)
+    r0 = dbl
+    r1 = sum
+    ge_cswap(&r0, &r1, b)
+    bit_idx -= 1
+  end
+  r0
+end
+
+@[nogc]
+priv def ge_scalarmult_base(scalar: Slice[U8]) -> GePoint
+  bp = ge_base()
+  ge_scalarmult(&bp, scalar)
+end
+
+@[nogc]
+priv def ge_pack(p: Ptr[GePoint]) -> StaticArray[U8, 32]
+  inv_z = StaticArray[I64, 16].zero()
+  x_aff = StaticArray[I64, 16].zero()
+  y_aff = StaticArray[I64, 16].zero()
+  fe_inv25519(&inv_z[0], &p.z[0])
+  fe_mul(&x_aff[0], &p.x[0], &inv_z[0])
+  fe_mul(&y_aff[0], &p.y[0], &inv_z[0])
+
+  out = StaticArray[U8, 32].zero()
+  xb = StaticArray[U8, 32].zero()
+  fe_pack25519(out.as_slice, &y_aff[0])
+  fe_pack25519(xb.as_slice, &x_aff[0])
+  out[31] |= ((xb[0] & 1) << 7)
+  out
+end
+
+@[nogc]
+priv def ge_unpack(out: Ptr[GePoint], s: Slice[U8]) -> Bool
+  if s.len != 32
+    return false
+  end
+  sign_bit: U8 = (s[31] >> 7) & 1
+  y = StaticArray[I64, 16].zero()
+  fe_unpack25519(&y[0], s)
+
+  all_high: Bool = (y[15] == 0x7FFF)
+  i: Usize = 1
+  while i < 15
+    if y[i] != 0xFFFF
+      all_high = false
+    end
+    i += 1
+  end
+  if all_high and y[0] >= 0xFFED
+    return false
+  end
+
+  one = fe_one()
+  d_local = fe_d
+  sqrtm1_local = fe_sqrtm1
+
+  y2 = StaticArray[I64, 16].zero()
+  u = StaticArray[I64, 16].zero()
+  v = StaticArray[I64, 16].zero()
+  v2 = StaticArray[I64, 16].zero()
+  v3 = StaticArray[I64, 16].zero()
+  v6 = StaticArray[I64, 16].zero()
+  v7 = StaticArray[I64, 16].zero()
+  uv7 = StaticArray[I64, 16].zero()
+  pow = StaticArray[I64, 16].zero()
+  uv3 = StaticArray[I64, 16].zero()
+  x = StaticArray[I64, 16].zero()
+  x2 = StaticArray[I64, 16].zero()
+  vx2 = StaticArray[I64, 16].zero()
+  neg_u = StaticArray[I64, 16].zero()
+
+  fe_sq(&y2[0], &y[0])
+  fe_sub(&u[0], &y2[0], &one[0])
+  fe_mul(&v[0], &d_local[0], &y2[0])
+  fe_add(&v[0], &v[0], &one[0])
+
+  fe_sq(&v2[0], &v[0])
+  fe_mul(&v3[0], &v2[0], &v[0])
+  fe_sq(&v6[0], &v3[0])
+  fe_mul(&v7[0], &v6[0], &v[0])
+  fe_mul(&uv7[0], &u[0], &v7[0])
+  fe_pow2523(&pow[0], &uv7[0])
+  fe_mul(&uv3[0], &u[0], &v3[0])
+  fe_mul(&x[0], &uv3[0], &pow[0])
+
+  fe_sq(&x2[0], &x[0])
+  fe_mul(&vx2[0], &v[0], &x2[0])
+  fe_neg(&neg_u[0], &u[0])
+
+  if !fe_eq(&vx2[0], &u[0])
+    if fe_eq(&vx2[0], &neg_u[0])
+      fe_mul(&x[0], &x[0], &sqrtm1_local[0])
+    else
+      return false
+    end
+  end
+
+  xb = StaticArray[U8, 32].zero()
+  fe_pack25519(xb.as_slice, &x[0])
+  if fe_is_zero(&x[0]) and sign_bit == 1
+    return false
+  end
+  if (xb[0] & 1) != sign_bit
+    fe_neg(&x[0], &x[0])
+  end
+
+  t = StaticArray[I64, 16].zero()
+  fe_mul(&t[0], &x[0], &y[0])
+  out.* = GePoint.new(x, y, one, t)
+  true
+end
+
+@[nogc]
+priv def sc_mod_l(x: Ptr[I64]) -> StaticArray[U8, 32]
+  i: I32 = 63
+  while i >= 32
+    carry: I64 = 0
+    j: I32 = i - 32
+    limit: I32 = i - 12
+    while j < limit
+      x[j.to_usize] += carry - 16 * x[i.to_usize] * sc_l[(j - (i - 32)).to_usize]
+      carry = (x[j.to_usize] + 128) >> 8
+      x[j.to_usize] -= carry * 256
+      j += 1
+    end
+    x[j.to_usize] += carry
+    x[i.to_usize] = 0
+    i -= 1
+  end
+
+  carry2: I64 = 0
+  k: Usize = 0
+  while k < 32
+    x[k] += carry2 - (x[31] >> 4) * sc_l[k]
+    carry2 = x[k] >> 8
+    x[k] &= 255
+    k += 1
+  end
+
+  k = 0
+  while k < 32
+    x[k] -= carry2 * sc_l[k]
+    k += 1
+  end
+
+  out = StaticArray[U8, 32].zero()
+  k = 0
+  while k < 32
+    if k < 31
+      x[k + 1] += x[k] >> 8
+    end
+    out[k] = (x[k] & 255).to_u8
+    k += 1
+  end
+
+  borrow: I64 = 0
+  diff = StaticArray[U8, 32].zero()
+  k = 0
+  while k < 32
+    v = out[k].to_i64 - sc_l[k] - borrow
+    borrow = (v >> 8) & 1
+    diff[k] = (v & 255).to_u8
+    k += 1
+  end
+  mask: U8 = (0 - (1 - borrow)).to_u8
+  k = 0
+  while k < 32
+    out[k] ^= mask & (out[k] ^ diff[k])
+    k += 1
+  end
+  out
+end
+
+@[nogc]
+priv def sc_reduce64(s: Slice[U8]) -> StaticArray[U8, 32]
+  x = StaticArray[I64, 64].zero()
+  i: Usize = 0
+  while i < 64
+    x[i] = s[i].to_i64
+    i += 1
+  end
+  sc_mod_l(&x[0])
+end
+
+@[nogc]
+priv def sc_muladd(a: Slice[U8], b: Slice[U8], c: Slice[U8]) -> StaticArray[U8, 32]
+  x = StaticArray[I64, 64].zero()
+  i: Usize = 0
+  while i < 32
+    x[i] = c[i].to_i64
+    i += 1
+  end
+  i = 0
+  while i < 32
+    ai = a[i].to_i64
+    j: Usize = 0
+    while j < 32
+      x[i + j] += ai * b[j].to_i64
+      j += 1
+    end
+    i += 1
+  end
+  sc_mod_l(&x[0])
+end
+
+@[nogc]
+priv def sc_is_canonical(s: Slice[U8]) -> Bool
+  if s.len != 32
+    return false
+  end
+  borrow: I64 = 0
+  i: Usize = 0
+  while i < 32
+    v = s[i].to_i64 - sc_l[i] - borrow
+    borrow = (v >> 8) & 1
+    i += 1
+  end
+  borrow == 1
+end
+
+@[nogc]
+priv def ed25519_clamp(h: Slice[U8]) -> StaticArray[U8, 32]
+  a = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32
+    a[i] = h[i]
+    i += 1
+  end
+  a[0] &= 248
+  a[31] = (a[31] & 127) | 64
+  a
+end
+
+@[nogc]
+def ed25519_public_key(seed: StaticArray[U8, 32]) -> StaticArray[U8, 32]
+  sbuf = seed
+  h = sha512_hash(sbuf.as_slice)
+  a = ed25519_clamp(h.as_slice)
+  pk_pt = ge_scalarmult_base(a.as_slice)
+  ge_pack(&pk_pt)
+end
+
+@[nogc]
+def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 64]
+  sbuf = seed
+  h = sha512_hash(sbuf.as_slice)
+  a = ed25519_clamp(h.as_slice)
+  pk_pt = ge_scalarmult_base(a.as_slice)
+  pk = ge_pack(&pk_pt)
+
+  st_r = sha512_new()
+  st_r.update(h.as_slice.slice(32, 64))
+  st_r.update(msg)
+  r_hash = st_r.finish()
+  r = sc_reduce64(r_hash.as_slice)
+
+  r_pt = ge_scalarmult_base(r.as_slice)
+  r_bytes = ge_pack(&r_pt)
+
+  st_k = sha512_new()
+  st_k.update(r_bytes.as_slice)
+  st_k.update(pk.as_slice)
+  st_k.update(msg)
+  k_hash = st_k.finish()
+  k = sc_reduce64(k_hash.as_slice)
+
+  s_bytes = sc_muladd(k.as_slice, a.as_slice, r.as_slice)
+  sig = StaticArray[U8, 64].zero()
+  i: Usize = 0
+  while i < 32
+    sig[i] = r_bytes[i]
+    sig[32 + i] = s_bytes[i]
+    i += 1
+  end
+  sig
+end
+
+@[nogc]
+def ed25519_verify(pubkey: Slice[U8], msg: Slice[U8], sig: Slice[U8]) -> Bool
+  if pubkey.len != 32 or sig.len != 64
+    return false
+  end
+  r_slice = sig.slice(0, 32)
+  s_slice = sig.slice(32, 64)
+  if !sc_is_canonical(s_slice)
+    return false
+  end
+  a_pt = ge_identity()
+  if !ge_unpack(&a_pt, pubkey)
+    return false
+  end
+  r_pt = ge_identity()
+  if !ge_unpack(&r_pt, r_slice)
+    return false
+  end
+
+  st_k = sha512_new()
+  st_k.update(r_slice)
+  st_k.update(pubkey)
+  st_k.update(msg)
+  k_hash = st_k.finish()
+  k = sc_reduce64(k_hash.as_slice)
+
+  sb = ge_scalarmult_base(s_slice)
+  ka = ge_scalarmult(&a_pt, k.as_slice)
+  rhs = ge_add(&r_pt, &ka)
+
+  lhs_enc = ge_pack(&sb)
+  rhs_enc = ge_pack(&rhs)
+  constant_time_eq(lhs_enc.as_slice, rhs_enc.as_slice)
+end
+
+# ---- RFC 8439 ChaCha20-Poly1305 AEAD (@[nogc] in-place seal/unseal) ----
+
+@[nogc]
+priv def chacha20_qr(st: Ptr[U32], a: Usize, b: Usize, c: Usize, d: Usize) -> Void
+  st[a] += st[b]
+  st[d] = (st[d] ^ st[a]).rotl(16)
+  st[c] += st[d]
+  st[b] = (st[b] ^ st[c]).rotl(12)
+  st[a] += st[b]
+  st[d] = (st[d] ^ st[a]).rotl(8)
+  st[c] += st[d]
+  st[b] = (st[b] ^ st[c]).rotl(7)
+end
+
+@[nogc]
+priv def chacha20_block(key: Slice[U8], counter: U32, nonce: Slice[U8]) -> StaticArray[U8, 64]
+  state = StaticArray[U32, 16].zero()
+  state[0] = 0x61707865
+  state[1] = 0x3320646e
+  state[2] = 0x79622d32
+  state[3] = 0x6b206574
+  i: Usize = 0
+  while i < 8
+    state[4 + i] = binary.get_u32_le(key, i * 4)
+    i += 1
+  end
+  state[12] = counter
+  state[13] = binary.get_u32_le(nonce, 0)
+  state[14] = binary.get_u32_le(nonce, 4)
+  state[15] = binary.get_u32_le(nonce, 8)
+
+  work = state
+  r: Usize = 0
+  while r < 10
+    chacha20_qr(&work[0], 0, 4, 8, 12)
+    chacha20_qr(&work[0], 1, 5, 9, 13)
+    chacha20_qr(&work[0], 2, 6, 10, 14)
+    chacha20_qr(&work[0], 3, 7, 11, 15)
+    chacha20_qr(&work[0], 0, 5, 10, 15)
+    chacha20_qr(&work[0], 1, 6, 11, 12)
+    chacha20_qr(&work[0], 2, 7, 8, 13)
+    chacha20_qr(&work[0], 3, 4, 9, 14)
+    r += 1
+  end
+
+  out = StaticArray[U8, 64].zero()
+  i = 0
+  while i < 16
+    binary.put_u32_le(out.as_slice, i * 4, work[i] + state[i])
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+priv def chacha20_xor(key: Slice[U8], counter: U32, nonce: Slice[U8], input: Slice[U8], out: Slice[U8]) -> Void
+  ctr = counter
+  off: Usize = 0
+  while off < input.len
+    ks = chacha20_block(key, ctr, nonce)
+    take = input.len - off
+    if take > 64
+      take = 64
+    end
+    j: Usize = 0
+    while j < take
+      out[off + j] = input[off + j] ^ ks[j]
+      j += 1
+    end
+    off += take
+    ctr += 1
+  end
+end
+
+struct Poly1305Ctx
+  r0: U64
+  r1: U64
+  r2: U64
+  r3: U64
+  r4: U64
+  s1: U64
+  s2: U64
+  s3: U64
+  s4: U64
+  h0: U64
+  h1: U64
+  h2: U64
+  h3: U64
+  h4: U64
+  pad0: U64
+  pad1: U64
+  pad2: U64
+  pad3: U64
+  buf: StaticArray[U8, 16]
+  buf_len: Usize
+
+  @[nogc]
+  mut def init_key(key: Slice[U8]) -> Void
+    rb = StaticArray[U8, 16].zero()
+    i: Usize = 0
+    while i < 16
+      rb[i] = key[i]
+      i += 1
+    end
+    rb[3] = rb[3] & 0x0F
+    rb[7] = rb[7] & 0x0F
+    rb[11] = rb[11] & 0x0F
+    rb[15] = rb[15] & 0x0F
+    rb[4] = rb[4] & 0xFC
+    rb[8] = rb[8] & 0xFC
+    rb[12] = rb[12] & 0xFC
+
+    rbs = rb.as_slice
+    @r0 = (binary.get_u32_le(rbs, 0).to_u64) & 0x3FFFFFF
+    @r1 = ((binary.get_u32_le(rbs, 3).to_u64) >> 2) & 0x3FFFFFF
+    @r2 = ((binary.get_u32_le(rbs, 6).to_u64) >> 4) & 0x3FFFFFF
+    @r3 = ((binary.get_u32_le(rbs, 9).to_u64) >> 6) & 0x3FFFFFF
+    @r4 = ((binary.get_u32_le(rbs, 12).to_u64) >> 8) & 0x3FFFFFF
+    @s1 = @r1 * 5
+    @s2 = @r2 * 5
+    @s3 = @r3 * 5
+    @s4 = @r4 * 5
+    @h0 = 0
+    @h1 = 0
+    @h2 = 0
+    @h3 = 0
+    @h4 = 0
+    @pad0 = binary.get_u32_le(key, 16).to_u64
+    @pad1 = binary.get_u32_le(key, 20).to_u64
+    @pad2 = binary.get_u32_le(key, 24).to_u64
+    @pad3 = binary.get_u32_le(key, 28).to_u64
+    @buf = StaticArray[U8, 16].zero()
+    @buf_len = 0
+  end
+
+  @[nogc]
+  mut def block(data: Slice[U8], len: Usize) -> Void
+    if len == 0
+      return
+    end
+    blk = StaticArray[U8, 17].zero()
+    i: Usize = 0
+    while i < len
+      blk[i] = data[i]
+      i += 1
+    end
+    blk[len] = 1
+    bs = blk.as_slice
+    @h0 += (binary.get_u32_le(bs, 0).to_u64) & 0x3FFFFFF
+    @h1 += ((binary.get_u32_le(bs, 3).to_u64) >> 2) & 0x3FFFFFF
+    @h2 += ((binary.get_u32_le(bs, 6).to_u64) >> 4) & 0x3FFFFFF
+    @h3 += ((binary.get_u32_le(bs, 9).to_u64) >> 6) & 0x3FFFFFF
+    @h4 += ((binary.get_u32_le(bs, 12).to_u64) >> 8) | (blk[16].to_u64 << 24)
+
+    d0 = @h0 * @r0 + @h1 * @s4 + @h2 * @s3 + @h3 * @s2 + @h4 * @s1
+    d1 = @h0 * @r1 + @h1 * @r0 + @h2 * @s4 + @h3 * @s3 + @h4 * @s2
+    d2 = @h0 * @r2 + @h1 * @r1 + @h2 * @r0 + @h3 * @s4 + @h4 * @s3
+    d3 = @h0 * @r3 + @h1 * @r2 + @h2 * @r1 + @h3 * @r0 + @h4 * @s4
+    d4 = @h0 * @r4 + @h1 * @r3 + @h2 * @r2 + @h3 * @r1 + @h4 * @r0
+
+    c = d0 >> 26
+    @h0 = d0 & 0x3FFFFFF
+    d1 += c
+    c = d1 >> 26
+    @h1 = d1 & 0x3FFFFFF
+    d2 += c
+    c = d2 >> 26
+    @h2 = d2 & 0x3FFFFFF
+    d3 += c
+    c = d3 >> 26
+    @h3 = d3 & 0x3FFFFFF
+    d4 += c
+    c = d4 >> 26
+    @h4 = d4 & 0x3FFFFFF
+    @h0 += c * 5
+    c = @h0 >> 26
+    @h0 = @h0 & 0x3FFFFFF
+    @h1 += c
+  end
+
+  @[nogc]
+  mut def update(data: Slice[U8]) -> Void
+    off: Usize = 0
+    if @buf_len > 0
+      need = 16 - @buf_len
+      take = data.len
+      if take > need
+        take = need
+      end
+      j: Usize = 0
+      while j < take
+        @buf[@buf_len + j] = data[j]
+        j += 1
+      end
+      @buf_len += take
+      off += take
+      if @buf_len == 16
+        self.block(@buf.as_slice, 16)
+        @buf_len = 0
+      end
+    end
+    while off + 16 <= data.len
+      self.block(data.slice(off, off + 16), 16)
+      off += 16
+    end
+    while off < data.len
+      @buf[@buf_len] = data[off]
+      @buf_len += 1
+      off += 1
+    end
+  end
+
+  @[nogc]
+  mut def pad16(len: Usize) -> Void
+    rem = len & 15
+    if rem == 0
+      return
+    end
+    zeros = StaticArray[U8, 16].zero()
+    self.update(zeros.as_slice.slice(0, 16 - rem))
+  end
+
+  @[nogc]
+  mut def finish() -> StaticArray[U8, 16]
+    if @buf_len > 0
+      self.block(@buf.as_slice, @buf_len)
+      @buf_len = 0
+    end
+    c = @h1 >> 26
+    @h1 = @h1 & 0x3FFFFFF
+    @h2 += c
+    c = @h2 >> 26
+    @h2 = @h2 & 0x3FFFFFF
+    @h3 += c
+    c = @h3 >> 26
+    @h3 = @h3 & 0x3FFFFFF
+    @h4 += c
+    c = @h4 >> 26
+    @h4 = @h4 & 0x3FFFFFF
+    @h0 += c * 5
+    c = @h0 >> 26
+    @h0 = @h0 & 0x3FFFFFF
+    @h1 += c
+
+    g0 = @h0 + 5
+    c = g0 >> 26
+    g0 = g0 & 0x3FFFFFF
+    g1 = @h1 + c
+    c = g1 >> 26
+    g1 = g1 & 0x3FFFFFF
+    g2 = @h2 + c
+    c = g2 >> 26
+    g2 = g2 & 0x3FFFFFF
+    g3 = @h3 + c
+    c = g3 >> 26
+    g3 = g3 & 0x3FFFFFF
+    g4 = (@h4 + c) - (1.to_u64 << 26)
+
+    mask = (g4 >> 63) - 1
+    nmask = ~mask
+    @h0 = (@h0 & nmask) | (g0 & mask)
+    @h1 = (@h1 & nmask) | (g1 & mask)
+    @h2 = (@h2 & nmask) | (g2 & mask)
+    @h3 = (@h3 & nmask) | (g3 & mask)
+    @h4 = (@h4 & nmask) | (g4 & mask)
+
+    w0 = (@h0 | (@h1 << 26)) & 0xFFFFFFFF
+    w1 = ((@h1 >> 6) | (@h2 << 20)) & 0xFFFFFFFF
+    w2 = ((@h2 >> 12) | (@h3 << 14)) & 0xFFFFFFFF
+    w3 = ((@h3 >> 18) | (@h4 << 8)) & 0xFFFFFFFF
+
+    f0 = w0 + @pad0
+    w0 = f0 & 0xFFFFFFFF
+    f1 = w1 + @pad1 + (f0 >> 32)
+    w1 = f1 & 0xFFFFFFFF
+    f2 = w2 + @pad2 + (f1 >> 32)
+    w2 = f2 & 0xFFFFFFFF
+    f3 = w3 + @pad3 + (f2 >> 32)
+    w3 = f3 & 0xFFFFFFFF
+
+    tag = StaticArray[U8, 16].zero()
+    binary.put_u32_le(tag.as_slice, 0, w0.to_u32)
+    binary.put_u32_le(tag.as_slice, 4, w1.to_u32)
+    binary.put_u32_le(tag.as_slice, 8, w2.to_u32)
+    binary.put_u32_le(tag.as_slice, 12, w3.to_u32)
+    tag
+  end
+end
+
+@[nogc]
+priv def aead_poly_tag(otk: Slice[U8], aad: Slice[U8], ct: Slice[U8]) -> StaticArray[U8, 16]
+  st = Poly1305Ctx.zero()
+  st.init_key(otk)
+  st.update(aad)
+  st.pad16(aad.len)
+  st.update(ct)
+  st.pad16(ct.len)
+  lens = StaticArray[U8, 16].zero()
+  binary.put_u64_le(lens.as_slice, 0, aad.len.to_u64)
+  binary.put_u64_le(lens.as_slice, 8, ct.len.to_u64)
+  st.update(lens.as_slice)
+  st.finish()
+end
+
+# Seal plaintext into out_ct (same len as pt) and return 16-byte Poly1305 tag.
+@[nogc]
+def aead_seal_raw(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], pt: Slice[U8], out_ct: Slice[U8]) -> StaticArray[U8, 16]
+  otk_blk = chacha20_block(key, 0, nonce)
+  otk = otk_blk.as_slice.slice(0, 32)
+  if pt.len > 0
+    chacha20_xor(key, 1, nonce, pt, out_ct)
+  end
+  aead_poly_tag(otk, aad, out_ct)
+end
+
+# Verify tag in constant time and decrypt ct into out_pt. Returns true iff authentic.
+@[nogc]
+def aead_open_raw(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], ct: Slice[U8], tag: Slice[U8], out_pt: Slice[U8]) -> Bool
+  if tag.len != 16
+    return false
+  end
+  otk_blk = chacha20_block(key, 0, nonce)
+  otk = otk_blk.as_slice.slice(0, 32)
+  expected = aead_poly_tag(otk, aad, ct)
+  if !constant_time_eq(expected.as_slice, tag)
+    return false
+  end
+  if ct.len > 0
+    chacha20_xor(key, 1, nonce, ct, out_pt)
+  end
+  true
+end

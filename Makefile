@@ -12,7 +12,7 @@ runtime:
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c runtime/hv_os.c -o $(BUILD_DIR)/lib/hv_os.o
 
 build: runtime
-	$(HLC) -O2 -I . compiler/main.hln -o $(BUILD_DIR)/bin/hvc
+	$(HLC) -O2 -I . compiler/main.hln $(BUILD_DIR)/lib/hv_os.o -o $(BUILD_DIR)/bin/hvc
 
 test: build
 	$(HLC) test -I . tests/hvbc_test.hln $(BUILD_DIR)/lib/hv_os.o

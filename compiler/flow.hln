@@ -49,6 +49,7 @@ class FlowResult
   errors: Array[String]
   reports: Array[FlowReportLine]
   hvbc_bytes: Array[U8]
+  imported_files: Array[String]
   ffi_unverified: Bool
   policy_strict: Bool
 
@@ -56,6 +57,7 @@ class FlowResult
     @errors = Array[String].new()
     @reports = Array[FlowReportLine].new()
     @hvbc_bytes = Array[U8].new()
+    @imported_files = Array[String].new()
     @ffi_unverified = false
   end
 end
@@ -155,6 +157,7 @@ class FlowChecker
   builder: bcg.HvbcBuilder
   next_call_site: U16
   has_res_meta_handler: Bool
+  has_pc_meta_handler: Bool
   include_dirs: Array[String]
 
   def initialize(@prog: par.HvProgram, @policy_strict: Bool, @allow_trusted_ffi: Bool)
@@ -166,6 +169,7 @@ class FlowChecker
     @builder = bcg.HvbcBuilder.new(pflags)
     @next_call_site = 1
     @has_res_meta_handler = false
+    @has_pc_meta_handler = false
     @include_dirs = Array[String].new()
     mi: Usize = 0
     while mi < prog.metas.len
@@ -173,6 +177,8 @@ class FlowChecker
       while hi < prog.metas[mi].handlers.len
         if prog.metas[mi].handlers[hi].event_kind == hvt.EventKind.residual_exceeded
           @has_res_meta_handler = true
+        elsif prog.metas[mi].handlers[hi].event_kind == hvt.EventKind.branch_budget_exceeded
+          @has_pc_meta_handler = true
         end
         hi += 1
       end
@@ -359,9 +365,45 @@ class FlowChecker
     end
   end
 
+  def str_lt(a: String, b: String) -> Bool
+    ap = a.cstr
+    bp = b.cstr
+    lim = a.len
+    if b.len < lim
+      lim = b.len
+    end
+    k: Usize = 0
+    while k < lim
+      if ap[k] < bp[k]
+        return true
+      elsif ap[k] > bp[k]
+        return false
+      end
+      k += 1
+    end
+    a.len < b.len
+  end
+
   def check_imported_hln_ffi() -> Void
     visited = Array[String].new()
     self.scan_hln_imports_recursive(@prog.imports, visited, 0)
+    # Sort visited imported files deterministically for .note.hv source Merkle root.
+    if visited.len > 1
+      i: Usize = 0
+      while i < visited.len
+        j = i + 1
+        while j < visited.len
+          if self.str_lt(visited[j], visited[i])
+            tmp = visited[i]
+            visited[i] = visited[j]
+            visited[j] = tmp
+          end
+          j += 1
+        end
+        i += 1
+      end
+    end
+    @res.imported_files = visited
   end
 
   def check_externs() -> Void
@@ -380,13 +422,45 @@ class FlowChecker
     self.check_imported_hln_ffi()
   end
 
+  def clone_u16_array(src: Array[U16]) -> Array[U16]
+    out = Array[U16].new()
+    i: Usize = 0
+    while i < src.len
+      out.push(src[i])
+      i += 1
+    end
+    out
+  end
+
+  def contains_u16(arr: Array[U16], v: U16) -> Bool
+    i: Usize = 0
+    while i < arr.len
+      if arr[i] == v
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def merge_u16_set(dst: Array[U16], src: Array[U16]) -> Void
+    i: Usize = 0
+    while i < src.len
+      if !self.contains_u16(dst, src[i])
+        dst.push(src[i])
+      end
+      i += 1
+    end
+  end
+
   def eval_call_flow(
     fn_decl: par.HvFuncDecl,
     env: Array[VarFlow],
     cs: par.FlowCallSite,
     cur_pc_q8: U16,
     active_intent: par.HvIntentSpec?,
-    dca_state_ptr: Ptr[U16],
+    dca_states: Array[U16],
+    next_dca_state_ptr: Ptr[U16],
     out_orig: Ptr[hvt.Origin],
     out_pc: Ptr[U16],
     out_res: Ptr[U16]
@@ -395,6 +469,24 @@ class FlowChecker
     ap = cur_pc_q8
     ar: U16 = 0
     self.join_refs(env, cs.arg_vars, cur_pc_q8, &ao, &ap, &ar)
+
+    # Recursively evaluate nested calls inside argument expressions so opaque res_bits,
+    # provenance origins, sanitizers, and ambient capabilities inside sub-expressions flow accurately.
+    nci: Usize = 0
+    while nci < cs.nested_calls.len
+      sub_o = hvt.Origin.trusted
+      sub_p = cur_pc_q8
+      sub_r: U16 = 0
+      self.eval_call_flow(fn_decl, env, cs.nested_calls[nci], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &sub_o, &sub_p, &sub_r)
+      ao = hvt.origin_join(ao, sub_o)
+      if sub_p > ap
+        ap = sub_p
+      end
+      if sub_r > ar
+        ar = sub_r
+      end
+      nci += 1
+    end
 
     if cs.is_cap
       # Capability sink check!
@@ -409,20 +501,27 @@ class FlowChecker
           self.add_err(cs.line, "capability '#{cs.callee}' not declared in with_intent(label: \"#{active_intent.label}\") caps list")
           @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, 0, 0, "ERR(cap_not_in_intent)"))
         else
-          # Emit DCA transition edge for this static call site.
+          # Emit DCA transition edges from every reachable state in dca_states -> next_st.
           site_id = @next_call_site
           @next_call_site += 1
           cs.site_id = site_id
-          cur_st = dca_state_ptr.*
-          next_st = cur_st + 1
-          edge = hvt.DcaEdge.zero()
-          edge.intent_id = active_intent.intent_id
-          edge.state_current = cur_st
-          edge.call_site_id = site_id
-          edge.cap_kind = cs.cap_kind.to_u16
-          edge.state_next = next_st
-          @builder.add_edge(edge)
-          dca_state_ptr.* = next_st
+          next_st = next_dca_state_ptr.*
+          next_dca_state_ptr.* = next_st + 1
+          si: Usize = 0
+          while si < dca_states.len
+            edge = hvt.DcaEdge.zero()
+            edge.intent_id = active_intent.intent_id
+            edge.state_current = dca_states[si]
+            edge.call_site_id = site_id
+            edge.cap_kind = cs.cap_kind.to_u16
+            edge.state_next = next_st
+            @builder.add_edge(edge)
+            si += 1
+          end
+          while dca_states.len > 0
+            _ = dca_states.pop()
+          end
+          dca_states.push(next_st)
         end
       end
 
@@ -451,11 +550,16 @@ class FlowChecker
       cs.flow_pc_q8 = ap
       cs.flow_res_q8 = ar
       cs.flow_max_res_q8 = max_res_q8
+      cs.flow_max_pc_q8 = max_pc_q8
 
       st_str = "OK"
       if ap > max_pc_q8
-        self.add_err(cs.line, "branch budget exceeded at '#{cs.callee}': pc_bits=#{format_q8(ap)} > max=#{format_q8(max_pc_q8)}")
-        st_str = "ERR(pc_bits)"
+        if !@has_pc_meta_handler or @policy_strict
+          self.add_err(cs.line, "branch budget exceeded at '#{cs.callee}': pc_bits=#{format_q8(ap)} > max=#{format_q8(max_pc_q8)}")
+          st_str = "ERR(pc_bits)"
+        else
+          st_str = "STEP_UP_RUNTIME(pc_bits)"
+        end
       end
       if ar > max_res_q8
         if !@has_res_meta_handler or @policy_strict
@@ -490,7 +594,24 @@ class FlowChecker
     # Check if callee is a user function or @[sanitizer].
     uf = self.find_func(cs.callee)
     if uf != nil
+      if uf.sensitive_caps_mask != 0
+        if active_intent == nil
+          if @policy_strict or (fn_decl.ambient_caps_mask & uf.sensitive_caps_mask) != uf.sensitive_caps_mask
+            self.add_err(cs.line, "call to @[sensitive] function '#{uf.name}' forbidden outside matching with_intent")
+          end
+        elsif (active_intent.caps_mask & uf.sensitive_caps_mask) != uf.sensitive_caps_mask
+          self.add_err(cs.line, "call to @[sensitive] function '#{uf.name}' requires capabilities not declared in with_intent(label: \"#{active_intent.label}\")")
+        end
+      end
+      if uf.has_auth
+        if active_intent != nil and active_intent.auth.to_u8 < uf.auth.to_u8
+          self.add_err(cs.line, "call to '#{uf.name}' requires stronger @[auth] tier than with_intent(label: \"#{active_intent.label}\")")
+        elsif active_intent == nil and fn_decl.has_auth and fn_decl.auth.to_u8 < uf.auth.to_u8
+          self.add_err(cs.line, "call to '#{uf.name}' requires stronger @[auth] tier than caller '#{fn_decl.name}'")
+        end
+      end
       if uf.is_sanitizer
+        cs.is_sanitizer_call = true
         out_orig.* = hvt.Origin.trusted
         out_pc.* = cur_pc_q8
         out_res.* = 0
@@ -520,13 +641,43 @@ class FlowChecker
     out_res.* = ar
   end
 
+  def eval_nested_calls(
+    fn_decl: par.HvFuncDecl,
+    env: Array[VarFlow],
+    calls: Array[par.FlowCallSite],
+    cur_pc_q8: U16,
+    active_intent: par.HvIntentSpec?,
+    dca_states: Array[U16],
+    next_dca_state_ptr: Ptr[U16],
+    io_orig: Ptr[hvt.Origin],
+    io_pc: Ptr[U16],
+    io_res: Ptr[U16]
+  ) -> Void
+    ci: Usize = 0
+    while ci < calls.len
+      so = hvt.Origin.trusted
+      sp = cur_pc_q8
+      sr: U16 = 0
+      self.eval_call_flow(fn_decl, env, calls[ci], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &so, &sp, &sr)
+      io_orig.* = hvt.origin_join(io_orig.*, so)
+      if sp > io_pc.*
+        io_pc.* = sp
+      end
+      if sr > io_res.*
+        io_res.* = sr
+      end
+      ci += 1
+    end
+  end
+
   def check_stmts(
     fn_decl: par.HvFuncDecl,
     env: Array[VarFlow],
     stmts: Array[par.FlowStmt],
     cur_pc_q8: U16,
     active_intent: par.HvIntentSpec?,
-    dca_state_ptr: Ptr[U16]
+    dca_states: Array[U16],
+    next_dca_state_ptr: Ptr[U16]
   ) -> Void
     i: Usize = 0
     while i < stmts.len
@@ -541,9 +692,10 @@ class FlowChecker
         rr: U16 = 0
         cs = st.rhs_call
         if cs != nil
-          self.eval_call_flow(fn_decl, env, cs, cur_pc_q8, active_intent, dca_state_ptr, &ro, &rp, &rr)
+          self.eval_call_flow(fn_decl, env, cs, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro, &rp, &rr)
         else
           self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro, &rp, &rr)
+          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro, &rp, &rr)
         end
         if st.has_declassify and fn_decl.is_sanitizer
           ro = hvt.Origin.trusted
@@ -557,7 +709,12 @@ class FlowChecker
           ro2 = hvt.Origin.trusted
           rp2 = cur_pc_q8
           rr2: U16 = 0
-          self.eval_call_flow(fn_decl, env, cs2, cur_pc_q8, active_intent, dca_state_ptr, &ro2, &rp2, &rr2)
+          self.eval_call_flow(fn_decl, env, cs2, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro2, &rp2, &rr2)
+        elsif st.nested_calls.len > 0
+          ro2b = hvt.Origin.trusted
+          rp2b = cur_pc_q8
+          rr2b: U16 = 0
+          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro2b, &rp2b, &rr2b)
         end
       elsif st.kind == par.FlowStmtKind.return_stmt
         ro3 = hvt.Origin.trusted
@@ -565,9 +722,10 @@ class FlowChecker
         rr3: U16 = 0
         cs3 = st.rhs_call
         if cs3 != nil
-          self.eval_call_flow(fn_decl, env, cs3, cur_pc_q8, active_intent, dca_state_ptr, &ro3, &rp3, &rr3)
+          self.eval_call_flow(fn_decl, env, cs3, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro3, &rp3, &rr3)
         else
           self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro3, &rp3, &rr3)
+          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro3, &rp3, &rr3)
         end
         if st.has_declassify and fn_decl.is_sanitizer
           ro3 = hvt.Origin.trusted
@@ -583,25 +741,47 @@ class FlowChecker
         cp = cur_pc_q8
         cr: U16 = 0
         self.join_refs(env, st.cond_refs, cur_pc_q8, &co, &cp, &cr)
+        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &co, &cp, &cr)
         branch_pc = cp
         if is_untrusted_origin(co)
           branch_pc = sat_add_q8(cp, 256)
         end
-        self.check_stmts(fn_decl, env, st.body, branch_pc, active_intent, dca_state_ptr)
-        self.check_stmts(fn_decl, env, st.else_body, branch_pc, active_intent, dca_state_ptr)
+        pre_states = self.clone_u16_array(dca_states)
+        then_states = self.clone_u16_array(pre_states)
+        else_states = self.clone_u16_array(pre_states)
+        self.check_stmts(fn_decl, env, st.body, branch_pc, active_intent, then_states, next_dca_state_ptr)
+        if st.else_body.len > 0
+          self.check_stmts(fn_decl, env, st.else_body, branch_pc, active_intent, else_states, next_dca_state_ptr)
+        end
+        while dca_states.len > 0
+          _ = dca_states.pop()
+        end
+        self.merge_u16_set(dca_states, then_states)
+        self.merge_u16_set(dca_states, else_states)
       elsif st.kind == par.FlowStmtKind.match_stmt
         so = hvt.Origin.trusted
         sp = cur_pc_q8
         sr: U16 = 0
         self.join_refs(env, st.scrutinee_refs, cur_pc_q8, &so, &sp, &sr)
+        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &so, &sp, &sr)
         branch_pc = sp
         if is_untrusted_origin(so)
           branch_pc = sat_add_q8(sp, ceil_q8_log2(st.arms.len))
         end
+        pre_m = self.clone_u16_array(dca_states)
+        merged_m = Array[U16].new()
         ai: Usize = 0
         while ai < st.arms.len
-          self.check_stmts(fn_decl, env, st.arms[ai].body, branch_pc, active_intent, dca_state_ptr)
+          arm_states = self.clone_u16_array(pre_m)
+          self.check_stmts(fn_decl, env, st.arms[ai].body, branch_pc, active_intent, arm_states, next_dca_state_ptr)
+          self.merge_u16_set(merged_m, arm_states)
           ai += 1
+        end
+        if merged_m.len > 0
+          while dca_states.len > 0
+            _ = dca_states.pop()
+          end
+          self.merge_u16_set(dca_states, merged_m)
         end
         if st.target_var.len > 0
           # Variable assigned from match carries the enclosing branch_pc (and trusted enum tag if literal variants).
@@ -612,14 +792,18 @@ class FlowChecker
         lp = cur_pc_q8
         lr: U16 = 0
         self.join_refs(env, st.cond_refs, cur_pc_q8, &lo, &lp, &lr)
+        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &lo, &lp, &lr)
         loop_pc = lp
         if is_untrusted_origin(lo)
           loop_pc = 0xFFFF
         end
-        self.check_stmts(fn_decl, env, st.body, loop_pc, active_intent, dca_state_ptr)
+        self.check_stmts(fn_decl, env, st.body, loop_pc, active_intent, dca_states, next_dca_state_ptr)
       elsif st.kind == par.FlowStmtKind.intent_stmt
         ispec = st.intent_spec
         if ispec != nil
+          if fn_decl.has_auth and ispec.auth.to_u8 < fn_decl.auth.to_u8
+            self.add_err(ispec.line, "with_intent(label: \"#{ispec.label}\") auth tier is weaker than enclosing @[auth] requirement on '#{fn_decl.name}'")
+          end
           desc = hvt.IntentDesc.zero()
           desc.intent_id = ispec.intent_id
           desc.caps_mask = ispec.caps_mask
@@ -641,8 +825,10 @@ class FlowChecker
           end
           @builder.add_intent(desc)
 
-          local_dca_state: U16 = 0
-          self.check_stmts(fn_decl, env, st.body, cur_pc_q8, ispec, &local_dca_state)
+          local_states = Array[U16].new()
+          local_states.push(0)
+          local_next_st: U16 = 1
+          self.check_stmts(fn_decl, env, st.body, cur_pc_q8, ispec, local_states, &local_next_st)
         end
       end
       i += 1
@@ -660,8 +846,10 @@ class FlowChecker
         env.push(VarFlow.new(p.name, p.origin, 0, 0))
         pi += 1
       end
-      dca_st: U16 = 0
-      self.check_stmts(fn_decl, env, fn_decl.body, 0, nil, &dca_st)
+      root_states = Array[U16].new()
+      root_states.push(0)
+      root_next_st: U16 = 1
+      self.check_stmts(fn_decl, env, fn_decl.body, 0, nil, root_states, &root_next_st)
       fi += 1
     end
   end

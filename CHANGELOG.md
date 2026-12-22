@@ -2,6 +2,27 @@
 
 All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Self-contained `@[nogc]` RFC 8032 Ed25519 (with FIPS 180-4 SHA-512) and RFC 8439 ChaCha20-Poly1305 AEAD module (`runtime/hv_crypto.hln`).
+- Expanded `.note.hv` (`NoteHv`) to 192 bytes exact (`ed25519_pubkey[32]`, `ed25519_sig[64]`, `reserved_tail[16]`), with real Ed25519 attestation signing over header bytes `[0..80)`, `hvc keygen [-o <file>]`, `--attest-key <file>` / `HV_ATTEST_KEY`, and `hvc inspect-bc --verify-note [--pubkey <hex>]` plus boot-time `.note.hv` verification in `_hv_entry` (`verify_note_hv`).
+- Multi-file BLAKE3 source Merkle root over the entry `.hlv` and sorted transitively imported `.hln` files (`compute_source_merkle`).
+- Broker-held Ed25519 and AEAD capability APIs (`Crypto.sign` returning 64-byte Ed25519 signatures, `Crypto.public_key`, `Crypto.seal`, `Crypto.unseal`) with persistent key loading via `HV_BROKER_KEY_FILE` (CSPRNG fallback when unset).
+- `Net.send` / `Net.dial` transport support for `udp://`, `tls://` (strict OS CA + hostname verification via H runtime TLS), and explicit `tls+insecure://`, plus `Cap.net_listen` (`Net.listen`, `Net.listen_bytes`) for Broker-scoped TCP and UDP listeners gated by `net_allow`.
+- Hardware FIDO2 / CTAP2 HID presence support for `CausalAuth.live_human` (pre-fork Broker-only Linux `/dev/hidraw*` `0xF1D0` and FreeBSD `/dev/uhid*` descriptors closed in Target on `fork()`, CTAPHID `INIT`/`WINK`/`MSG` touch flow, `/dev/tty` fallback, and Windows pre-fork non-inheritable `CONIN$`/`CONOUT$` handles; headless fail-closed preserved).
+- Extent-preserving 4 KiB CoW delta staging across Linux (`FICLONE`), FreeBSD (`copy_file_range()` ZFS Block Cloning), and macOS (`clonefileat`) without discarding cloned extents prior to write.
+- Recursive nested-call provenance tracking in `compiler/parser.hln` and `compiler/flow.hln` (nested `@[opaque]` calls, nested ambient capability calls, and nested `@[sanitizer]` calls).
+- Compile-time `@[sensitive(Cap, ...)]` and `@[auth(CausalAuth)]` enforcement, branch-aware DCA edge emission across `if`/`else`/`match`, automatic clean-exit staged commit (`Event.pre_commit`), and sanitizer ledger notes (`hv_sanitizer_note`).
+- End-to-end `--backend=c11` verification (`E2E 17`) alongside new tests for Ed25519 attestation, Broker AEAD, UDP/TLS/`Net.listen`, and extent-preserving CoW (`E2E 15`–`E2E 20`).
+
+### Fixed
+- Eliminated shared-memory TOCTOU windows in `runtime/hv_broker.hln` by snapshotting request paths and payloads into Broker-private `@[nogc]` buffers once before validation, entropy analysis, writes, and ledger hashing.
+- Enforced `Event.branch_budget_exceeded`, `Event.residual_exceeded`, `CausalAuth.live_human`, and `Action.degrade(cap)` uniformly across all Broker capabilities (`fs_*`, `net_*`, `env_get`, `crypto_*`, `process_spawn`), recording denied ops with `CommitStatus.denied`.
+- Hardened Linux `seccomp-bpf` in `runtime/hv_os.c` to deny `tkill`, `mount_setattr`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `personality`, and `set*uid`/`set*gid`, while restricting `tgkill` strictly to the Target's own thread group (`self_tgid`) for STW GC compatibility.
+- Fixed `crypto_sign_call_ex` shared-memory payload offset (`shm[1..]`) so signed bytes match the exact input string.
+- Advanced DCA state on authorized capability transitions that return data/IO errors so error-handling paths inside `with_intent` remain valid.
+
 ## [0.0.2] - 2026-12-21
 
 ### Added

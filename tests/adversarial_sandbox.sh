@@ -76,11 +76,18 @@ int main(void) {
 
         if (ptrace(PTRACE_ATTACH, getppid(), NULL, NULL) == 0) escaped |= (1 << 7);
 
+#ifdef __NR_tgkill
+        /* Cross-process tgkill targeting the Broker parent must be denied,
+         * while self-thread-group tgkill (required by pthread_kill/STW GC) stays allowed. */
+        if (syscall(__NR_tgkill, getppid(), getppid(), SIGKILL) == 0) escaped |= (1 << 8);
+        if (syscall(__NR_tgkill, getpid(), syscall(__NR_gettid), 0) != 0) escaped |= (1 << 9);
+#endif
+
         if (escaped != 0) {
             fprintf(stderr, "FAIL: hostile C escaped! mask=0x%x\n", escaped);
             _exit(50);
         }
-        printf("PASS [1/7] Hostile C inside Target: open, socket, io_uring, memfd, fork, execve, kill, ptrace ALL BLOCKED\n");
+        printf("PASS [1/7] Hostile C inside Target: open, socket, io_uring, memfd, fork, execve, kill, cross-tgkill, ptrace ALL BLOCKED (self-tgkill OK)\n");
         fflush(stdout);
         _exit(0);
     }

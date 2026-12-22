@@ -15,6 +15,7 @@
 import "std/binary" as binary
 import "runtime/hv_types" as hvt
 import "runtime/hv_blake3" as b3
+import "runtime/hv_crypto" as cry
 
 struct HvbcLayout
   header: hvt.HvbcHeader
@@ -303,5 +304,38 @@ def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
     h += 1
   end
 
+  hvt.VerifyErr.ok
+end
+
+# Verify embedded 192-byte .note.hv manifest structure, BLAKE3 commitment, and Ed25519 signature at _hv_entry.
+@[nogc]
+def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
+  if note.len < 192
+    return hvt.VerifyErr.too_small
+  end
+  if note[0] != 72 or note[1] != 86 or note[2] != 78 or note[3] != 84
+    return hvt.VerifyErr.bad_magic
+  end
+  ver_n = binary.get_u16_le(note, 4)
+  if ver_n != hvt.hvbc_version()
+    return hvt.VerifyErr.bad_version
+  end
+  actual_bc = b3.hash(hvbc)
+  i: Usize = 0
+  while i < 32
+    if note[48 + i] != actual_bc[i]
+      return hvt.VerifyErr.bad_hash
+    end
+    i += 1
+  end
+  att = binary.get_u16_le(note, 10)
+  if att == 1
+    pubkey = note.slice(80, 112)
+    signed_hdr = note.slice(0, 80)
+    sig = note.slice(112, 176)
+    if !cry.ed25519_verify(pubkey, signed_hdr, sig)
+      return hvt.VerifyErr.bad_hash
+    end
+  end
   hvt.VerifyErr.ok
 end

@@ -290,7 +290,7 @@ At `_hv_entry`, the `@[nogc]` verifier (written in `.hln`) validates four proper
 
 HV distinguishes who built the binary from who is driving it at runtime:
 
-- **Build Lineage (`.note.hv`):** Stores the BLAKE3 Merkle root of all compiled `.hlv`/`.hln` source files, the `.rodata.hv_bc` BLAKE3 digest, policy flags (`strict` vs. `audit`, `FfiPosture`), and an optional Ed25519 / FIDO2 developer signature produced by `hvc build --attest`.
+- **Build Lineage (`.note.hv`, 192 bytes exact):** Stores the magic (`"HVNT"`), format version (`0x0004`), policy flags (`strict` vs. `audit`, `FfiPosture`), `attested` flag, the BLAKE3 Merkle root of all compiled `.hlv`/`.hln` source files (`[16..48)`), the `.rodata.hv_bc` BLAKE3 digest (`[48..80)`), an embedded 32-byte Ed25519 public key (`[80..112)`), a 64-byte RFC 8032 Ed25519 signature over header bytes `[0..80)` (`[112..176)`), and 16 reserved tail bytes (`[176..192)`), produced by `hvc build --attest [--attest-key <file>]`.
 - **Runtime Authorization (`CausalAuth`):**
   - `CausalAuth.ambient` — Permitted without session token (low-sensitivity operations).
   - `CausalAuth.delegated` — Permitted under a bounded automation token or parent session, subject to dynamic cadence step-up.

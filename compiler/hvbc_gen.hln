@@ -9,6 +9,7 @@ import "std/hex" as hex
 import "std/fs" as fs
 import "runtime/hv_types" as hvt
 import "runtime/hv_blake3" as b3
+import "runtime/hv_crypto" as cry
 import "runtime/hv_verifier" as ver
 
 class HvbcBuilder
@@ -167,6 +168,150 @@ class HvbcBuilder
   end
 end
 
+def compute_source_merkle(entry_src: Slice[U8], imported_files: Array[String]) -> StaticArray[U8, 32]
+  if imported_files.len == 0
+    return b3.hash(entry_src)
+  end
+  level = Array[StaticArray[U8, 32]].new()
+  level.push(b3.hash(entry_src))
+  fi: Usize = 0
+  while fi < imported_files.len
+    raw_res = fs.read_bytes(imported_files[fi])
+    match raw_res
+    when .ok(bytes)
+      level.push(b3.hash(bytes.as_slice))
+    when .err(_)
+    end
+    fi += 1
+  end
+  while level.len > 1
+    next_lvl = Array[StaticArray[U8, 32]].new()
+    i: Usize = 0
+    while i < level.len
+      left = level[i]
+      if i + 1 < level.len
+        right = level[i + 1]
+        pair = StaticArray[U8, 64].zero()
+        k: Usize = 0
+        while k < 32
+          pair[k] = left[k]
+          pair[32 + k] = right[k]
+          k += 1
+        end
+        next_lvl.push(b3.hash(pair.as_slice))
+      else
+        next_lvl.push(left)
+      end
+      i += 2
+    end
+    level = next_lvl
+  end
+  level[0]
+end
+
+def build_note_hv_signed(
+  source_bytes: Slice[U8],
+  imported_files: Array[String],
+  hvbc_bytes: Slice[U8],
+  policy_flags: U16,
+  ffi_posture: U16,
+  attested: Bool,
+  attest_seed: StaticArray[U8, 32]
+) -> Array[U8]
+  src_hash = compute_source_merkle(source_bytes, imported_files)
+  bc_hash = b3.hash(hvbc_bytes)
+  out = Array[U8].new()
+  # [0..4) Magic "HVNT"
+  out.push(72)
+  out.push(86)
+  out.push(78)
+  out.push(84)
+  # [4..6) version
+  ver_u16 = hvt.hvbc_version()
+  out.push((ver_u16 & 0xFF).to_u8)
+  out.push(((ver_u16 >> 8) & 0xFF).to_u8)
+  # [6..8) policy_flags
+  out.push((policy_flags & 0xFF).to_u8)
+  out.push(((policy_flags >> 8) & 0xFF).to_u8)
+  # [8..10) ffi_posture
+  out.push((ffi_posture & 0xFF).to_u8)
+  out.push(((ffi_posture >> 8) & 0xFF).to_u8)
+  # [10..12) attested
+  att_u16: U16 = 0
+  if attested
+    att_u16 = 1
+  end
+  out.push((att_u16 & 0xFF).to_u8)
+  out.push(((att_u16 >> 8) & 0xFF).to_u8)
+  # [12..16) reserved U32
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  # [16..48) source_merkle_blake3
+  i: Usize = 0
+  while i < 32
+    out.push(src_hash[i])
+    i += 1
+  end
+  # [48..80) hvbc_blake3
+  i = 0
+  while i < 32
+    out.push(bc_hash[i])
+    i += 1
+  end
+  # [80..112) ed25519_pubkey, [112..176) ed25519_sig over [0..80)
+  if attested
+    pk = cry.ed25519_public_key(attest_seed)
+    sig = cry.ed25519_sign(attest_seed, out.as_slice.slice(0, 80))
+    i = 0
+    while i < 32
+      out.push(pk[i])
+      i += 1
+    end
+    i = 0
+    while i < 64
+      out.push(sig[i])
+      i += 1
+    end
+  else
+    i = 0
+    while i < 96
+      out.push(0)
+      i += 1
+    end
+  end
+  # [176..192) reserved_tail
+  i = 0
+  while i < 16
+    out.push(0)
+    i += 1
+  end
+  out
+end
+
+def build_note_hv_merkle(
+  source_bytes: Slice[U8],
+  imported_files: Array[String],
+  hvbc_bytes: Slice[U8],
+  policy_flags: U16,
+  ffi_posture: U16,
+  attested: Bool
+) -> Array[U8]
+  # Derive deterministic fallback seed from (src_merkle || hvbc_blake3) when no explicit key is supplied.
+  src_h = compute_source_merkle(source_bytes, imported_files)
+  bc_h = b3.hash(hvbc_bytes)
+  comb = StaticArray[U8, 64].zero()
+  i: Usize = 0
+  while i < 32
+    comb[i] = src_h[i]
+    comb[32 + i] = bc_h[i]
+    i += 1
+  end
+  seed = b3.hash(comb.as_slice)
+  build_note_hv_signed(source_bytes, imported_files, hvbc_bytes, policy_flags, ffi_posture, attested, seed)
+end
+
 def build_note_hv(
   source_bytes: Slice[U8],
   hvbc_bytes: Slice[U8],
@@ -174,65 +319,8 @@ def build_note_hv(
   ffi_posture: U16,
   attested: Bool
 ) -> Array[U8]
-  src_hash = b3.hash(source_bytes)
-  bc_hash = b3.hash(hvbc_bytes)
-  out = Array[U8].new()
-  # Magic "HVNT"
-  out.push(72)
-  out.push(86)
-  out.push(78)
-  out.push(84)
-  ver_u16 = hvt.hvbc_version()
-  out.push((ver_u16 & 0xFF).to_u8)
-  out.push(((ver_u16 >> 8) & 0xFF).to_u8)
-  out.push((policy_flags & 0xFF).to_u8)
-  out.push(((policy_flags >> 8) & 0xFF).to_u8)
-  out.push((ffi_posture & 0xFF).to_u8)
-  out.push(((ffi_posture >> 8) & 0xFF).to_u8)
-  att_u16: U16 = 0
-  if attested
-    att_u16 = 1
-  end
-  out.push((att_u16 & 0xFF).to_u8)
-  out.push(((att_u16 >> 8) & 0xFF).to_u8)
-  # reserved U32
-  out.push(0)
-  out.push(0)
-  out.push(0)
-  out.push(0)
-  i: Usize = 0
-  while i < 32
-    out.push(src_hash[i])
-    i += 1
-  end
-  i = 0
-  while i < 32
-    out.push(bc_hash[i])
-    i += 1
-  end
-  # Deterministic attestation commitment over (src_hash || bc_hash) when --attest is set.
-  sig_input = Array[U8].new()
-  i = 0
-  while i < 32
-    sig_input.push(src_hash[i])
-    i += 1
-  end
-  i = 0
-  while i < 32
-    sig_input.push(bc_hash[i])
-    i += 1
-  end
-  sig_h = b3.hash(sig_input.as_slice)
-  i = 0
-  while i < 48
-    if attested and i < 32
-      out.push(sig_h[i])
-    else
-      out.push(0)
-    end
-    i += 1
-  end
-  out
+  empty = Array[String].new()
+  build_note_hv_merkle(source_bytes, empty, hvbc_bytes, policy_flags, ffi_posture, attested)
 end
 
 def reg_name(r: U8) -> String
@@ -609,11 +697,11 @@ def find_hvbc_in_rodata(rodata: Slice[U8]) -> Array[U8]?
 end
 
 def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array[U8]?
-  if bin.len < 128 or expected_bc_hash.len < 32
+  if bin.len < 192 or expected_bc_hash.len < 32
     return nil
   end
   i: Usize = 0
-  limit = bin.len - 128
+  limit = bin.len - 192
   while i <= limit
     if bin[i] == 72 and bin[i + 1] == 86 and bin[i + 2] == 78 and bin[i + 3] == 84
       ver_n = binary.get_u16_le(bin, i + 4)
@@ -630,7 +718,7 @@ def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array
         if matches
           out = Array[U8].new()
           j: Usize = 0
-          while j < 128
+          while j < 192
             out.push(bin[i + j])
             j += 1
           end
@@ -643,7 +731,7 @@ def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array
   nil
 end
 
-def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
+def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_hex: String) -> I32
   raw_res = fs.read_bytes(path)
   raw = Array[U8].new()
   match raw_res
@@ -741,7 +829,7 @@ def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
   end
   if note_opt != nil
     note = note_opt
-    if note.len >= 128 and note[0] == 72 and note[1] == 86 and note[2] == 78 and note[3] == 84
+    if note.len >= 192 and note[0] == 72 and note[1] == 86 and note[2] == 78 and note[3] == 84
       ver_n = binary.get_u16_le(note.as_slice, 4)
       if ver_n != hvt.hvbc_version()
         puts("hvc inspect-bc: unsupported .note.hv version #{ver_n} in '#{path}'")
@@ -765,19 +853,21 @@ def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
         return 126
       end
       if att == 1
-        sig_in = Array[U8].new()
-        si: Usize = 0
-        while si < 64
-          sig_in.push(note[16 + si])
-          si += 1
-        end
-        exp_sig = b3.hash(sig_in.as_slice)
-        exp_sig_hex = hex.encode(exp_sig.as_slice)
-        got_sig_hex = hex.encode(note.as_slice.slice(80, 112))
-        if got_sig_hex != exp_sig_hex
-          puts("  WARNING: .note.hv attestation commitment mismatch!")
+        pk_sl = note.as_slice.slice(80, 112)
+        sig_sl = note.as_slice.slice(112, 176)
+        pk_hex = hex.encode(pk_sl)
+        puts("  ed25519_pub   : #{pk_hex}")
+        if !cry.ed25519_verify(pk_sl, note.as_slice.slice(0, 80), sig_sl)
+          puts("  WARNING: .note.hv Ed25519 signature verification FAILED!")
           return 126
         end
+        if expected_pubkey_hex.len > 0 and pk_hex != expected_pubkey_hex
+          puts("  WARNING: .note.hv Ed25519 public key mismatch (expected #{expected_pubkey_hex})!")
+          return 126
+        end
+      elsif expected_pubkey_hex.len > 0
+        puts("  WARNING: --pubkey specified but .note.hv is not attested!")
+        return 126
       end
       puts("  note_status   : VALID")
     elsif require_note
@@ -791,6 +881,10 @@ def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
   0
 end
 
+def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
+  inspect_binary_file_full(path, require_note, "")
+end
+
 def inspect_binary_file(path: String) -> I32
-  inspect_binary_file_opts(path, false)
+  inspect_binary_file_full(path, false, "")
 end

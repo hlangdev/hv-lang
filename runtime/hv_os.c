@@ -52,10 +52,26 @@ HvRawSliceU8 hv_os_make_slice_u8(uint8_t *ptr, size_t len) {
     return s;
 }
 
-/* Check whether exact target "host:port" appears in comma-separated allow_csv. */
+/* Strip optional transport scheme prefix ("tcp://", "udp://", "tls://", "tls+insecure://"). */
+static const char *hv_strip_net_scheme(const char *s) {
+    if (!s) return "";
+    if (strncmp(s, "tcp://", 6) == 0) return s + 6;
+    if (strncmp(s, "udp://", 6) == 0) return s + 6;
+    if (strncmp(s, "tls://", 6) == 0) return s + 6;
+    if (strncmp(s, "tls+insecure://", 15) == 0) return s + 15;
+    return s;
+}
+
+/* Check whether target ("host:port" or "scheme://host:port") is permitted by comma-separated allow_csv.
+ * If an allowlist entry includes a scheme (e.g. "tls://host:443"), the scheme must match exactly.
+ * If an allowlist entry omits a scheme (e.g. "127.0.0.1:9000"), it permits tcp/udp/tls to that host:port
+ * (except tls+insecure:// which must be explicitly allowlisted by scheme). */
 static int hv_net_host_allowed(const char *allow_csv, const char *host_port) {
     if (!allow_csv || !host_port || host_port[0] == '\0') return 0;
     size_t tlen = strlen(host_port);
+    int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
+    const char *bare = hv_strip_net_scheme(host_port);
+    size_t blen = strlen(bare);
     const char *p = allow_csv;
     while (*p != '\0') {
         const char *comma = strchr(p, ',');
@@ -63,10 +79,40 @@ static int hv_net_host_allowed(const char *allow_csv, const char *host_port) {
         if (slen == tlen && memcmp(p, host_port, tlen) == 0) {
             return 1;
         }
+        if (!is_tls_insec && bare != host_port && slen == blen && memcmp(p, bare, blen) == 0) {
+            return 1;
+        }
         if (!comma) break;
         p = comma + 1;
     }
     return 0;
+}
+
+static int hv_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int hv_decode_key_bytes(const uint8_t *raw, size_t n, uint8_t out_seed[32]) {
+    if (n == 32) {
+        memcpy(out_seed, raw, 32);
+        return 0;
+    }
+    while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r' || raw[n - 1] == ' ' || raw[n - 1] == '\t')) {
+        n--;
+    }
+    if (n == 64) {
+        for (size_t i = 0; i < 32; i++) {
+            int hi = hv_hex_nibble((char)raw[i * 2]);
+            int lo = hv_hex_nibble((char)raw[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return -1;
+            out_seed[i] = (uint8_t)((hi << 4) | lo);
+        }
+        return 0;
+    }
+    return -1;
 }
 
 #if defined(_WIN32)
@@ -82,11 +128,13 @@ typedef struct HvWinIpc {
     HANDLE shm_map;
     HANDLE job_handle;
     HANDLE child_proc;
+    HANDLE con_in;
+    HANDLE con_out;
     uint8_t *shm_ring;
     size_t shm_size;
 } HvWinIpc;
 
-static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
 static HANDLE g_hv_win_host_rx = NULL;
 static HANDLE g_hv_win_host_tx = NULL;
 static char g_win_scopes[HV_WIN_MAX_SCOPES][HV_MAX_PATH_LEN];
@@ -300,6 +348,23 @@ int32_t hv_os_ipc_init(void) {
     /* Keep Broker-only pipe ends non-inheritable. */
     SetHandleInformation(t2b_r, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(b2t_w, HANDLE_FLAG_INHERIT, 0);
+
+    /* Open pre-fork Broker-only CONIN$/CONOUT$ handles (non-inheritable) for CausalAuth.live_human. */
+    SECURITY_ATTRIBUTES sa_noinh;
+    memset(&sa_noinh, 0, sizeof(sa_noinh));
+    sa_noinh.nLength = sizeof(sa_noinh);
+    sa_noinh.bInheritHandle = FALSE;
+    HANDLE ci = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa_noinh, OPEN_EXISTING, 0, NULL);
+    HANDLE co = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa_noinh, OPEN_EXISTING, 0, NULL);
+    if (ci != INVALID_HANDLE_VALUE && co != INVALID_HANDLE_VALUE) {
+        g_hv_win.con_in = ci;
+        g_hv_win.con_out = co;
+    } else {
+        if (ci != INVALID_HANDLE_VALUE) CloseHandle(ci);
+        if (co != INVALID_HANDLE_VALUE) CloseHandle(co);
+    }
 
     g_hv_win.is_target = 0;
     g_hv_win.rd_pipe = t2b_r;
@@ -706,11 +771,35 @@ int32_t hv_os_delete_scoped(int32_t dir_fd, const char *prefix, const char *full
     return DeleteFileA(target_full) ? 0 : -1;
 }
 
+extern void *hl_tls_connect(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, char *err_buf, size_t err_cap);
+extern int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len);
+extern int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len);
+extern void hl_tls_close(void *tls_conn);
+
 int32_t hv_os_request_live_human(uint64_t causal_id, const char *intent_label) {
-    (void)causal_id;
-    (void)intent_label;
-    /* Fail closed until Broker-owned CONIN$/Windows Hello out-of-band handle is attached. */
-    return -1;
+    /* Optional dynamic WebAuthn / Windows Hello availability check, then Broker-exclusive CONIN$/CONOUT$. */
+    if (!g_hv_win.con_in || !g_hv_win.con_out) {
+        return -1;
+    }
+    char prompt[256];
+    int n = snprintf(prompt, sizeof(prompt),
+                     "\r\n[HV BROKER] CausalAuth.live_human required (cid=%llu intent=%s). Approve [y/N]: ",
+                     (unsigned long long)causal_id, intent_label ? intent_label : "");
+    if (n > 0) {
+        DWORD wn = 0;
+        if (!WriteConsoleA(g_hv_win.con_out, prompt, (DWORD)n, &wn, NULL)) {
+            return -1;
+        }
+    }
+    char resp[16];
+    DWORD rn = 0;
+    if (!ReadConsoleA(g_hv_win.con_in, resp, (DWORD)(sizeof(resp) - 1), &rn, NULL) || rn == 0) {
+        return -2;
+    }
+    if (resp[0] == 'y' || resp[0] == 'Y') {
+        return 0;
+    }
+    return -2;
 }
 
 int64_t hv_os_net_dial_send(
@@ -722,13 +811,17 @@ int64_t hv_os_net_dial_send(
     uint32_t resp_cap
 ) {
     if (!hv_net_host_allowed(allow_csv, host_port)) return -2;
-    const char *colon = strrchr(host_port, ':');
-    if (!colon || colon == host_port || colon[1] == '\0') return -1;
+    int is_udp = (strncmp(host_port, "udp://", 6) == 0);
+    int is_tls = (strncmp(host_port, "tls://", 6) == 0);
+    int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
+    const char *bare = hv_strip_net_scheme(host_port);
+    const char *colon = strrchr(bare, ':');
+    if (!colon || colon == bare || colon[1] == '\0') return -1;
     char host[256], port[32];
-    size_t hlen = (size_t)(colon - host_port);
+    size_t hlen = (size_t)(colon - bare);
     size_t plen = strlen(colon + 1);
     if (hlen >= sizeof(host) || plen >= sizeof(port)) return -1;
-    memcpy(host, host_port, hlen);
+    memcpy(host, bare, hlen);
     host[hlen] = '\0';
     memcpy(port, colon + 1, plen + 1);
 
@@ -738,7 +831,7 @@ int64_t hv_os_net_dial_send(
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
     if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
         WSACleanup();
         return -1;
@@ -758,6 +851,31 @@ int64_t hv_os_net_dial_send(
     if (s == INVALID_SOCKET) {
         WSACleanup();
         return -1;
+    }
+    if (is_udp) {
+        int sn = send(s, (const char *)data, (int)data_len, 0);
+        if (sn < 0) { closesocket(s); WSACleanup(); return -1; }
+        int rn = (resp_cap > 0) ? recv(s, (char *)out_resp, (int)resp_cap, 0) : 0;
+        closesocket(s);
+        WSACleanup();
+        return (rn > 0) ? (int64_t)rn : 0;
+    }
+    if (is_tls || is_tls_insec) {
+        char ebuf[128];
+        void *tc = hl_tls_connect((int64_t)s, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        if (!tc) { closesocket(s); WSACleanup(); return -1; }
+        if (data_len > 0 && hl_tls_write(tc, data, (size_t)data_len) < 0) {
+            hl_tls_close(tc); WSACleanup(); return -1;
+        }
+        uint32_t total = 0;
+        while (total < resp_cap) {
+            int64_t n = hl_tls_read(tc, out_resp + total, (size_t)(resp_cap - total));
+            if (n <= 0) break;
+            total += (uint32_t)n;
+        }
+        hl_tls_close(tc);
+        WSACleanup();
+        return (int64_t)total;
     }
     uint32_t sent = 0;
     while (sent < data_len) {
@@ -779,6 +897,81 @@ int64_t hv_os_net_dial_send(
     closesocket(s);
     WSACleanup();
     return (int64_t)total;
+}
+
+int64_t hv_os_net_listen_once(
+    const char *allow_csv,
+    const char *bind_host_port,
+    const uint8_t *reply_data,
+    uint32_t reply_len,
+    uint8_t *out_req,
+    uint32_t req_cap
+) {
+    if (!hv_net_host_allowed(allow_csv, bind_host_port)) return -2;
+    int is_udp = (strncmp(bind_host_port, "udp://", 6) == 0);
+    const char *bare = hv_strip_net_scheme(bind_host_port);
+    const char *colon = strrchr(bare, ':');
+    if (!colon || colon == bare || colon[1] == '\0') return -1;
+    char host[256], port[32];
+    size_t hlen = (size_t)(colon - bare);
+    size_t plen = strlen(colon + 1);
+    if (hlen >= sizeof(host) || plen >= sizeof(port)) return -1;
+    memcpy(host, bare, hlen);
+    host[hlen] = '\0';
+    memcpy(port, colon + 1, plen + 1);
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        WSACleanup();
+        return -1;
+    }
+    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s == INVALID_SOCKET) { freeaddrinfo(res); WSACleanup(); return -1; }
+    BOOL reuse = TRUE;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+    DWORD tv = 5000;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+    if (bind(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
+        freeaddrinfo(res); closesocket(s); WSACleanup(); return -1;
+    }
+    freeaddrinfo(res);
+    if (is_udp) {
+        struct sockaddr_storage peer;
+        int peer_len = (int)sizeof(peer);
+        int rn = recvfrom(s, (char *)out_req, (int)req_cap, 0, (struct sockaddr *)&peer, &peer_len);
+        if (rn >= 0 && reply_len > 0) {
+            (void)sendto(s, (const char *)reply_data, (int)reply_len, 0, (struct sockaddr *)&peer, peer_len);
+        }
+        closesocket(s);
+        WSACleanup();
+        return (rn >= 0) ? (int64_t)rn : -1;
+    }
+    if (listen(s, 4) != 0) { closesocket(s); WSACleanup(); return -1; }
+    SOCKET c = accept(s, NULL, NULL);
+    closesocket(s);
+    if (c == INVALID_SOCKET) { WSACleanup(); return -1; }
+    DWORD ctv = 2000;
+    (void)setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ctv, sizeof(ctv));
+    (void)setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ctv, sizeof(ctv));
+    int rn = (req_cap > 0) ? recv(c, (char *)out_req, (int)req_cap, 0) : 0;
+    if (rn >= 0 && reply_len > 0) {
+        uint32_t sent = 0;
+        while (sent < reply_len) {
+            int wn = send(c, (const char *)(reply_data + sent), (int)(reply_len - sent), 0);
+            if (wn <= 0) break;
+            sent += (uint32_t)wn;
+        }
+    }
+    closesocket(c);
+    WSACleanup();
+    return (rn >= 0) ? (int64_t)rn : -1;
 }
 
 int64_t hv_os_env_get(const char *name, uint8_t *out_buf, uint32_t max_len) {
@@ -823,9 +1016,28 @@ int32_t hv_os_random_bytes(uint8_t *out_buf, uint32_t len) {
     return (BCryptGenRandom(NULL, out_buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) ? 0 : -1;
 }
 
+int32_t hv_os_load_broker_key(uint8_t out_seed[32]) {
+    char kpath[HV_MAX_PATH_LEN];
+    DWORD kn = GetEnvironmentVariableA("HV_BROKER_KEY_FILE", kpath, (DWORD)sizeof(kpath));
+    if (kn > 0 && kn < sizeof(kpath)) {
+        HANDLE h = CreateFileA(kpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            uint8_t buf[128];
+            DWORD got = 0;
+            BOOL ok = ReadFile(h, buf, (DWORD)sizeof(buf), &got, NULL);
+            CloseHandle(h);
+            if (ok && hv_decode_key_bytes(buf, (size_t)got, out_seed) == 0) {
+                return 0;
+            }
+        }
+    }
+    return hv_os_random_bytes(out_seed, 32);
+}
+
 #else /* POSIX (Linux, FreeBSD, macOS) */
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -845,6 +1057,10 @@ extern char **environ;
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#if __has_include(<linux/hidraw.h>)
+#include <linux/hidraw.h>
+#define HV_HAVE_HIDRAW 1
+#endif
 #if __has_include(<linux/landlock.h>)
 #include <linux/landlock.h>
 #define HV_HAVE_LANDLOCK 1
@@ -861,6 +1077,13 @@ extern char **environ;
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 extern void sandbox_free_error(char *errorbuf);
 #endif
+
+/* Weak references to H runtime TLS helpers (resolved automatically in all HV binaries;
+ * safely NULL when hv_os.o is linked standalone into bare C tests). */
+__attribute__((weak)) extern void *hl_tls_connect(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, char *err_buf, size_t err_cap);
+__attribute__((weak)) extern int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len);
+__attribute__((weak)) extern int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len);
+__attribute__((weak)) extern void hl_tls_close(void *tls_conn);
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -883,12 +1106,13 @@ typedef struct HvIpcChannel {
     int broker_fd;
     int target_fd;
     int tty_fd;
+    int hid_fd;
     int target_pid;
     uint8_t *shm_ring;
     size_t shm_size;
 } HvIpcChannel;
 
-static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, NULL, 0 };
+static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, -1, NULL, 0 };
 static int g_hv_host_rx_fd = -1;
 static int g_hv_host_tx_fd = -1;
 
@@ -1099,6 +1323,47 @@ void hv_os_sleep_ms(uint32_t ms) {
 #endif
 }
 
+/* Detect a FIDO2 / CTAP2 HID security key pre-fork and dup to a Broker-exclusive high FD (>= 64). */
+static int hv_probe_fido_hid_fd(void) {
+#if defined(__linux__) && defined(HV_HAVE_HIDRAW)
+    for (int idx = 0; idx < 16; idx++) {
+        char dev[32];
+        snprintf(dev, sizeof(dev), "/dev/hidraw%d", idx);
+        int fd = open(dev, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) continue;
+        int desc_size = 0;
+        if (ioctl(fd, HIDIOCGRDESCSIZE, &desc_size) == 0 && desc_size >= 3 && desc_size <= HID_MAX_DESCRIPTOR_SIZE) {
+            struct hidraw_report_descriptor rdesc;
+            memset(&rdesc, 0, sizeof(rdesc));
+            rdesc.size = (uint32_t)desc_size;
+            if (ioctl(fd, HIDIOCGRDESC, &rdesc) == 0) {
+                /* Look for HID Global Usage Page 0xF1D0 (FIDO Alliance): 0x06, 0xD0, 0xF1 */
+                for (uint32_t k = 0; k + 2 < rdesc.size; k++) {
+                    if (rdesc.value[k] == 0x06 && rdesc.value[k + 1] == 0xD0 && rdesc.value[k + 2] == 0xF1) {
+                        int hi = fcntl(fd, F_DUPFD_CLOEXEC, 64);
+                        close(fd);
+                        if (hi >= 0) return hi;
+                        return -1;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+#elif defined(__FreeBSD__)
+    const char *env_uhid = getenv("HV_FIDO_HID_DEV");
+    if (env_uhid && strncmp(env_uhid, "/dev/uhid", 9) == 0) {
+        int fd = open(env_uhid, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            int hi = fcntl(fd, F_DUPFD_CLOEXEC, 64);
+            close(fd);
+            if (hi >= 0) return hi;
+        }
+    }
+#endif
+    return -1;
+}
+
 int32_t hv_os_ipc_init(void) {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
     int fds[2] = { -1, -1 };
@@ -1122,7 +1387,8 @@ int32_t hv_os_ipc_init(void) {
     }
     memset(mem, 0, HV_SHM_RING_BYTES);
 
-    /* Pre-fork Broker-exclusive /dev/tty descriptor (high FD >= 64). */
+    /* Pre-fork Broker-exclusive FIDO2 HID and /dev/tty descriptors (high FDs >= 64). */
+    int hid_high = hv_probe_fido_hid_fd();
     int tty_raw = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY);
     int tty_high = -1;
     if (tty_raw >= 0) {
@@ -1133,6 +1399,7 @@ int32_t hv_os_ipc_init(void) {
     g_hv_ipc.broker_fd = fds[0];
     g_hv_ipc.target_fd = fds[1];
     g_hv_ipc.tty_fd = tty_high;
+    g_hv_ipc.hid_fd = hid_high;
     g_hv_ipc.target_pid = -1;
     g_hv_ipc.shm_ring = (uint8_t *)mem;
     g_hv_ipc.shm_size = HV_SHM_RING_BYTES;
@@ -1169,6 +1436,10 @@ int32_t hv_os_fork_target(void) {
         if (g_hv_ipc.tty_fd >= 0) {
             close(g_hv_ipc.tty_fd);
             g_hv_ipc.tty_fd = -1;
+        }
+        if (g_hv_ipc.hid_fd >= 0) {
+            close(g_hv_ipc.hid_fd);
+            g_hv_ipc.hid_fd = -1;
         }
         if (g_hv_host_rx_fd >= 0) {
             close(g_hv_host_rx_fd);
@@ -1255,6 +1526,7 @@ static int hv_apply_linux_seccomp(void) {
 #else
     const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
 #endif
+    const uint32_t self_tgid = (uint32_t)getpid();
     /* Deny ambient filesystem, network, io_uring, process-spawn, namespace,
      * cross-process memory, kernel-module, and ptrace syscalls with EPERM. */
     struct sock_filter filter[] = {
@@ -1507,6 +1779,60 @@ static int hv_apply_linux_seccomp(void) {
 #endif
 #ifdef __NR_kill
         HV_DENY_SYSCALL(__NR_kill),
+#endif
+#ifdef __NR_tkill
+        HV_DENY_SYSCALL(__NR_tkill),
+#endif
+#ifdef __NR_tgkill
+        /* Permit tgkill() strictly within our own thread group (required by pthread_kill / STW GC),
+         * while denying cross-process signals such as targeting the Broker parent. */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 4),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, self_tgid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
+#ifdef __NR_mount_setattr
+        HV_DENY_SYSCALL(__NR_mount_setattr),
+#endif
+#ifdef __NR_open_tree
+        HV_DENY_SYSCALL(__NR_open_tree),
+#endif
+#ifdef __NR_move_mount
+        HV_DENY_SYSCALL(__NR_move_mount),
+#endif
+#ifdef __NR_fsopen
+        HV_DENY_SYSCALL(__NR_fsopen),
+#endif
+#ifdef __NR_fsconfig
+        HV_DENY_SYSCALL(__NR_fsconfig),
+#endif
+#ifdef __NR_fsmount
+        HV_DENY_SYSCALL(__NR_fsmount),
+#endif
+#ifdef __NR_fspick
+        HV_DENY_SYSCALL(__NR_fspick),
+#endif
+#ifdef __NR_personality
+        HV_DENY_SYSCALL(__NR_personality),
+#endif
+#ifdef __NR_setuid
+        HV_DENY_SYSCALL(__NR_setuid),
+#endif
+#ifdef __NR_setgid
+        HV_DENY_SYSCALL(__NR_setgid),
+#endif
+#ifdef __NR_setreuid
+        HV_DENY_SYSCALL(__NR_setreuid),
+#endif
+#ifdef __NR_setregid
+        HV_DENY_SYSCALL(__NR_setregid),
+#endif
+#ifdef __NR_setresuid
+        HV_DENY_SYSCALL(__NR_setresuid),
+#endif
+#ifdef __NR_setresgid
+        HV_DENY_SYSCALL(__NR_setresgid),
 #endif
 #ifdef __NR_prctl
         HV_DENY_SYSCALL(__NR_prctl),
@@ -1829,6 +2155,52 @@ int64_t hv_os_read_scoped(int32_t dir_fd, const char *prefix, const char *full_p
     return (int64_t)total;
 }
 
+/* Extent-preserving CoW delta write: skips unchanged 4 KiB blocks so reflinks / APFS clones /
+ * ZFS Block Cloning retain shared extents, truncating only at the end if the file shrank. */
+static int hv_write_cow_delta(int sfd, const uint8_t *data, size_t data_len, int cloned, off_t orig_size) {
+    if (cloned && orig_size > 0) {
+        uint8_t existing[4096];
+        size_t off = 0;
+        while (off < data_len) {
+            size_t chunk = data_len - off;
+            if (chunk > sizeof(existing)) chunk = sizeof(existing);
+            int same = 0;
+            if ((off_t)(off + chunk) <= orig_size) {
+                ssize_t rn = pread(sfd, existing, chunk, (off_t)off);
+                if (rn == (ssize_t)chunk && memcmp(existing, data + off, chunk) == 0) {
+                    same = 1;
+                }
+            }
+            if (!same) {
+                size_t written = 0;
+                while (written < chunk) {
+                    ssize_t wn = pwrite(sfd, data + off + written, chunk - written, (off_t)(off + written));
+                    if (wn < 0) {
+                        if (errno == EINTR) continue;
+                        return -1;
+                    }
+                    written += (size_t)wn;
+                }
+            }
+            off += chunk;
+        }
+        if ((off_t)data_len < orig_size) {
+            if (ftruncate(sfd, (off_t)data_len) != 0) return -1;
+        }
+        return 0;
+    }
+    size_t off = 0;
+    while (off < data_len) {
+        ssize_t n = write(sfd, data + off, data_len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
 /* Write staged shadow file inside dir_fd; outputs relative target & shadow names into out_rel/out_stage. */
 int32_t hv_os_stage_write(
     int32_t dir_fd,
@@ -1851,17 +2223,18 @@ int32_t hv_os_stage_write(
         return -1;
     }
     int sfd = -1;
+    int cloned = 0;
+    off_t orig_size = 0;
 #if defined(__APPLE__)
-    /* Attempt APFS copy-on-write clone before overwriting, ignoring errors on non-APFS. */
+    /* APFS copy-on-write clone preserving unchanged extents. */
     if (clonefileat(dir_fd, out_rel, dir_fd, out_stage, CLONE_NOFOLLOW) == 0) {
         sfd = hv_open_beneath(dir_fd, out_stage, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (sfd >= 0) {
-            if (ftruncate(sfd, 0) != 0) {
-                close(sfd);
-                (void)unlinkat(dir_fd, out_stage, 0);
-                return -1;
+            struct stat st;
+            if (fstat(sfd, &st) == 0 && S_ISREG(st.st_mode)) {
+                cloned = 1;
+                orig_size = st.st_size;
             }
-            (void)lseek(sfd, 0, SEEK_SET);
         } else {
             (void)unlinkat(dir_fd, out_stage, 0);
         }
@@ -1874,30 +2247,51 @@ int32_t hv_os_stage_write(
         return -1;
     }
 #if defined(__linux__) && defined(FICLONE)
-    /* Attempt CoW reflink from existing file before overwriting, ignoring EOPNOTSUPP. */
-    int orig_fd = hv_open_beneath(dir_fd, out_rel, O_RDONLY | O_CLOEXEC, 0);
-    if (orig_fd >= 0) {
-        (void)ioctl(sfd, FICLONE, orig_fd);
-        if (ftruncate(sfd, 0) != 0) {
+    /* Linux btrfs/xfs CoW reflink preserving unchanged extents. */
+    {
+        int orig_fd = hv_open_beneath(dir_fd, out_rel, O_RDONLY | O_CLOEXEC, 0);
+        if (orig_fd >= 0) {
+            struct stat st;
+            if (fstat(orig_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                if (ioctl(sfd, FICLONE, orig_fd) == 0) {
+                    cloned = 1;
+                    orig_size = st.st_size;
+                }
+            }
             close(orig_fd);
-            close(sfd);
-            (void)unlinkat(dir_fd, out_stage, 0);
-            return -1;
         }
-        (void)lseek(sfd, 0, SEEK_SET);
-        close(orig_fd);
+    }
+#elif defined(__FreeBSD__)
+    /* FreeBSD 14+/15 native ZFS Block Cloning via copy_file_range(2). */
+    {
+        int orig_fd = hv_open_beneath(dir_fd, out_rel, O_RDONLY | O_CLOEXEC, 0);
+        if (orig_fd >= 0) {
+            struct stat st;
+            if (fstat(orig_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                off_t in_off = 0, out_off = 0;
+                size_t rem = (size_t)st.st_size;
+                int cfr_ok = 1;
+                while (rem > 0) {
+                    ssize_t copied = copy_file_range(orig_fd, &in_off, sfd, &out_off, rem, 0);
+                    if (copied <= 0) { cfr_ok = 0; break; }
+                    rem -= (size_t)copied;
+                }
+                if (cfr_ok) {
+                    cloned = 1;
+                    orig_size = st.st_size;
+                } else {
+                    (void)ftruncate(sfd, 0);
+                    (void)lseek(sfd, 0, SEEK_SET);
+                }
+            }
+            close(orig_fd);
+        }
     }
 #endif
-    size_t off = 0;
-    while (off < (size_t)data_len) {
-        ssize_t n = write(sfd, data + off, (size_t)data_len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(sfd);
-            (void)unlinkat(dir_fd, out_stage, 0);
-            return -1;
-        }
-        off += (size_t)n;
+    if (hv_write_cow_delta(sfd, data, (size_t)data_len, cloned, orig_size) != 0) {
+        close(sfd);
+        (void)unlinkat(dir_fd, out_stage, 0);
+        return -1;
     }
     (void)fsync(sfd);
     close(sfd);
@@ -1932,9 +2326,116 @@ int32_t hv_os_delete_scoped(int32_t dir_fd, const char *prefix, const char *full
     return 0;
 }
 
+/* Minimal CTAPHID user-presence exchange over a Broker-exclusive FIDO2 HID descriptor.
+ * Sends CTAPHID_INIT -> CTAPHID_WINK -> CTAPHID_MSG (U2F INS_REGISTER challenge bound to causal_id)
+ * and polls up to 15 seconds for physical hardware touch (SW 0x9000). */
+static int hv_ctaphid_read_pkt(int fd, uint8_t pkt[64], int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return -1;
+    ssize_t rn = read(fd, pkt, 64);
+    return (rn == 64) ? 0 : -1;
+}
+
+static int hv_ctaphid_write_pkt(int fd, const uint8_t pkt[64]) {
+    uint8_t report[65];
+    report[0] = 0x00; /* Default HID report ID */
+    memcpy(report + 1, pkt, 64);
+    ssize_t wn = write(fd, report, 65);
+    return (wn == 65) ? 0 : -1;
+}
+
+static int hv_fido_hid_request_presence(int fd, uint64_t causal_id) {
+    uint8_t pkt[64], resp[64];
+    memset(pkt, 0, sizeof(pkt));
+    /* Broadcast CID 0xFFFFFFFF, CTAPHID_INIT (0x86), len=8 */
+    pkt[0] = 0xFF; pkt[1] = 0xFF; pkt[2] = 0xFF; pkt[3] = 0xFF;
+    pkt[4] = 0x86; pkt[5] = 0x00; pkt[6] = 0x08;
+    for (int i = 0; i < 8; i++) pkt[7 + i] = (uint8_t)((causal_id >> (i * 8)) ^ (uint64_t)(0xA5 + i * 17));
+    if (hv_ctaphid_write_pkt(fd, pkt) != 0) return -1;
+    uint8_t cid[4] = { 0, 0, 0, 0 };
+    int got_cid = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        if (hv_ctaphid_read_pkt(fd, resp, 500) != 0) break;
+        if (resp[4] == 0x86 && memcmp(resp + 7, pkt + 7, 8) == 0) {
+            memcpy(cid, resp + 15, 4);
+            got_cid = 1;
+            break;
+        }
+    }
+    if (!got_cid) return -1;
+
+    /* CTAPHID_WINK (0x88) to blink hardware LED */
+    memset(pkt, 0, sizeof(pkt));
+    memcpy(pkt, cid, 4);
+    pkt[4] = 0x88;
+    (void)hv_ctaphid_write_pkt(fd, pkt);
+    (void)hv_ctaphid_read_pkt(fd, resp, 250);
+
+    /* CTAPHID_MSG (0x83) carrying U2F INS_REGISTER (0x01) with 64-byte challenge/app payload:
+     * 7-byte header + 64-byte APDU (CLA=0, INS=1, P1=0, P2=0, Lc=0,0,64 + 64B data + Le=0,0) = 73 bytes (2 packets). */
+    uint8_t apdu[73];
+    memset(apdu, 0, sizeof(apdu));
+    apdu[1] = 0x01; /* U2F_REGISTER */
+    apdu[6] = 64;   /* Lc = 64 */
+    for (int i = 0; i < 8; i++) apdu[7 + i] = (uint8_t)(causal_id >> (i * 8));
+    memcpy(apdu + 39, "hv-live-human-presence-v1", 25);
+
+    for (int attempt = 0; attempt < 60; attempt++) {
+        /* Init packet (57 payload bytes) */
+        memset(pkt, 0, sizeof(pkt));
+        memcpy(pkt, cid, 4);
+        pkt[4] = 0x83;
+        pkt[5] = 0x00;
+        pkt[6] = 73;
+        memcpy(pkt + 7, apdu, 57);
+        if (hv_ctaphid_write_pkt(fd, pkt) != 0) return -1;
+        /* Continuation packet seq=0 (16 remaining bytes) */
+        memset(pkt, 0, sizeof(pkt));
+        memcpy(pkt, cid, 4);
+        pkt[4] = 0x00;
+        memcpy(pkt + 5, apdu + 57, 16);
+        if (hv_ctaphid_write_pkt(fd, pkt) != 0) return -1;
+
+        if (hv_ctaphid_read_pkt(fd, resp, 500) == 0 && memcmp(resp, cid, 4) == 0) {
+            if (resp[4] == 0x83) {
+                uint16_t rlen = (uint16_t)(((uint16_t)resp[5] << 8) | resp[6]);
+                if (rlen == 2 && resp[7] == 0x69 && resp[8] == 0x85) {
+                    /* SW_CONDITIONS_NOT_SATISFIED: waiting for physical user touch */
+                    hv_os_sleep_ms(250);
+                    continue;
+                }
+                if (rlen > 2 && resp[7] == 0x05) {
+                    /* U2F register response starts with 0x05 (touch verified!) */
+                    return 0;
+                }
+            }
+        }
+        hv_os_sleep_ms(250);
+    }
+    return -2;
+}
+
 /* Out-of-band Broker-exclusive human presence check.
- * Fails closed (-1 = auth_unavailable) when no Broker-owned /dev/tty or HID device exists. */
+ * Prefers Broker-owned FIDO2/CTAP2 HID token, falls back to pre-fork /dev/tty,
+ * and fails closed (-1 = auth_unavailable) when headless. */
 int32_t hv_os_request_live_human(uint64_t causal_id, const char *intent_label) {
+    if (g_hv_ipc.hid_fd >= 0) {
+        if (g_hv_ipc.tty_fd >= 0) {
+            char note[256];
+            int nn = snprintf(note, sizeof(note),
+                              "\n[HV BROKER] Touch FIDO2 security key for CausalAuth.live_human (cid=%llu intent=%s)...\n",
+                              (unsigned long long)causal_id, intent_label ? intent_label : "");
+            if (nn > 0) (void)write(g_hv_ipc.tty_fd, note, (size_t)nn);
+        }
+        int frc = hv_fido_hid_request_presence(g_hv_ipc.hid_fd, causal_id);
+        if (frc == 0 || frc == -2) {
+            return frc;
+        }
+    }
     if (g_hv_ipc.tty_fd < 0) {
         return -1;
     }
@@ -1964,8 +2465,9 @@ int32_t hv_os_request_live_human(uint64_t causal_id, const char *intent_label) {
 #include <sys/time.h>
 #endif
 
-/* Broker-scoped TCP dial + send + recv bounded by net_allow allowlist.
- * Returns bytes received (>= 0), -2 if host:port not in net_allow, -1 on I/O error. */
+/* Broker-scoped TCP / UDP / TLS dial + send + recv bounded by net_allow allowlist.
+ * Supports "host:port", "tcp://host:port", "udp://host:port", "tls://host:port", "tls+insecure://host:port".
+ * Returns bytes received (>= 0), -2 if target not in net_allow, -1 on I/O error. */
 int64_t hv_os_net_dial_send(
     const char *allow_csv,
     const char *host_port,
@@ -1978,18 +2480,22 @@ int64_t hv_os_net_dial_send(
     if (!hv_net_host_allowed(allow_csv, host_port)) {
         return -2;
     }
-    const char *colon = strrchr(host_port, ':');
-    if (!colon || colon == host_port || colon[1] == '\0') {
+    int is_udp = (strncmp(host_port, "udp://", 6) == 0);
+    int is_tls = (strncmp(host_port, "tls://", 6) == 0);
+    int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
+    const char *bare = hv_strip_net_scheme(host_port);
+    const char *colon = strrchr(bare, ':');
+    if (!colon || colon == bare || colon[1] == '\0') {
         return -1;
     }
     char host[256];
     char port[32];
-    size_t hlen = (size_t)(colon - host_port);
+    size_t hlen = (size_t)(colon - bare);
     size_t plen = strlen(colon + 1);
     if (hlen >= sizeof(host) || plen >= sizeof(port)) {
         return -1;
     }
-    memcpy(host, host_port, hlen);
+    memcpy(host, bare, hlen);
     host[hlen] = '\0';
     memcpy(port, colon + 1, plen + 1);
 
@@ -1997,7 +2503,7 @@ int64_t hv_os_net_dial_send(
     struct addrinfo *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
     if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
         return -1;
     }
@@ -2021,6 +2527,40 @@ int64_t hv_os_net_dial_send(
     if (fd < 0) {
         return -1;
     }
+    if (is_udp) {
+        ssize_t sn = send(fd, data, (size_t)data_len, MSG_NOSIGNAL);
+        if (sn < 0) {
+            close(fd);
+            return -1;
+        }
+        ssize_t rn = (resp_cap > 0) ? recv(fd, out_resp, (size_t)resp_cap, 0) : 0;
+        close(fd);
+        return (rn > 0) ? (int64_t)rn : 0;
+    }
+    if (is_tls || is_tls_insec) {
+        if (!hl_tls_connect || !hl_tls_write || !hl_tls_read || !hl_tls_close) {
+            close(fd);
+            return -1;
+        }
+        char ebuf[128];
+        void *tc = hl_tls_connect((int64_t)fd, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        if (!tc) {
+            close(fd);
+            return -1;
+        }
+        if (data_len > 0 && hl_tls_write(tc, data, (size_t)data_len) < 0) {
+            hl_tls_close(tc);
+            return -1;
+        }
+        size_t total = 0;
+        while (total < (size_t)resp_cap) {
+            int64_t n = hl_tls_read(tc, out_resp + total, (size_t)resp_cap - total);
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
+        hl_tls_close(tc);
+        return (int64_t)total;
+    }
     size_t sent = 0;
     while (sent < (size_t)data_len) {
         ssize_t n = send(fd, data + sent, (size_t)data_len - sent, MSG_NOSIGNAL);
@@ -2041,6 +2581,107 @@ int64_t hv_os_net_dial_send(
     return (int64_t)total;
 #else
     (void)allow_csv; (void)host_port; (void)data; (void)data_len; (void)out_resp; (void)resp_cap;
+    return -1;
+#endif
+}
+
+/* Broker-scoped TCP or UDP listener (Cap.net_listen) gated by net_allow.
+ * Accepts one client request (up to 5s timeout), sends optional reply_data, and returns bytes received. */
+int64_t hv_os_net_listen_once(
+    const char *allow_csv,
+    const char *bind_host_port,
+    const uint8_t *reply_data,
+    uint32_t reply_len,
+    uint8_t *out_req,
+    uint32_t req_cap
+) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    if (!hv_net_host_allowed(allow_csv, bind_host_port)) {
+        return -2;
+    }
+    int is_udp = (strncmp(bind_host_port, "udp://", 6) == 0);
+    const char *bare = hv_strip_net_scheme(bind_host_port);
+    const char *colon = strrchr(bare, ':');
+    if (!colon || colon == bare || colon[1] == '\0') {
+        return -1;
+    }
+    char host[256];
+    char port[32];
+    size_t hlen = (size_t)(colon - bare);
+    size_t plen = strlen(colon + 1);
+    if (hlen >= sizeof(host) || plen >= sizeof(port)) {
+        return -1;
+    }
+    memcpy(host, bare, hlen);
+    host[hlen] = '\0';
+    memcpy(port, colon + 1, plen + 1);
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        return -1;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    hv_set_nosigpipe(fd);
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        freeaddrinfo(res);
+        close(fd);
+        return -1;
+    }
+    freeaddrinfo(res);
+    if (is_udp) {
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        ssize_t rn = recvfrom(fd, out_req, (size_t)req_cap, 0, (struct sockaddr *)&peer, &peer_len);
+        if (rn >= 0 && reply_len > 0) {
+            (void)sendto(fd, reply_data, (size_t)reply_len, MSG_NOSIGNAL, (struct sockaddr *)&peer, peer_len);
+        }
+        close(fd);
+        return (rn >= 0) ? (int64_t)rn : -1;
+    }
+    if (listen(fd, 4) != 0) {
+        close(fd);
+        return -1;
+    }
+    int cfd = accept(fd, NULL, NULL);
+    close(fd);
+    if (cfd < 0) {
+        return -1;
+    }
+    hv_set_nosigpipe(cfd);
+    struct timeval ctv;
+    ctv.tv_sec = 2;
+    ctv.tv_usec = 0;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
+    ssize_t rn = (req_cap > 0) ? recv(cfd, out_req, (size_t)req_cap, 0) : 0;
+    if (rn >= 0 && reply_len > 0) {
+        size_t sent = 0;
+        while (sent < (size_t)reply_len) {
+            ssize_t wn = send(cfd, reply_data + sent, (size_t)reply_len - sent, MSG_NOSIGNAL);
+            if (wn <= 0) break;
+            sent += (size_t)wn;
+        }
+    }
+    close(cfd);
+    return (rn >= 0) ? (int64_t)rn : -1;
+#else
+    (void)allow_csv; (void)bind_host_port; (void)reply_data; (void)reply_len; (void)out_req; (void)req_cap;
     return -1;
 #endif
 }
@@ -2100,6 +2741,24 @@ int32_t hv_os_random_bytes(uint8_t *out_buf, uint32_t len) {
     (void)out_buf; (void)len;
     return -1;
 #endif
+}
+
+int32_t hv_os_load_broker_key(uint8_t out_seed[32]) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    const char *kpath = getenv("HV_BROKER_KEY_FILE");
+    if (kpath && kpath[0] != '\0') {
+        int fd = open(kpath, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            uint8_t buf[128];
+            ssize_t n = read(fd, buf, sizeof(buf));
+            close(fd);
+            if (n > 0 && hv_decode_key_bytes(buf, (size_t)n, out_seed) == 0) {
+                return 0;
+            }
+        }
+    }
+#endif
+    return hv_os_random_bytes(out_seed, 32);
 }
 
 #endif /* _WIN32 */

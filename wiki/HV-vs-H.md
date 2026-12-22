@@ -1,6 +1,6 @@
 # HV vs H
 
-HV (`.hlv`) is a dialect of **H** (`.hln`), not a separate ecosystem. It shares H's block syntax, naming conventions (`UpperCamel` types, `lower_snake` functions and variables), compile-time `nil` safety (`T?`), LLVM and C11 backends, and `@[nogc]` escape hatch.
+HV (`.hlv`) is a dialect of **H** (`.hln`), not a separate ecosystem. It shares H's block syntax, naming conventions (`UpperCamel` types, `lower_snake` functions and variables), compile-time `nil` safety (`T?`), native LLVM codegen (`hlc`), and `@[nogc]` escape hatch.
 
 The main difference is where your code runs and what privileges it holds.
 
