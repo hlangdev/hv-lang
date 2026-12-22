@@ -2,6 +2,11 @@
 
 All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Replaced the HV logo (`logo.png`) and social preview card (`assets/og-preview.png`) with the transparent blue geometric `HV` monogram and matching cobalt-navy palette.
+
 ## [0.0.3] - 2026-12-22
 
 ### Added
