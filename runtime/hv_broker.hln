@@ -55,6 +55,9 @@ extern "C" def hv_os_net_dial_send(allow_csv: Ptr[U8], host_port: Ptr[U8], data:
 extern "C" def hv_os_env_get(name: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_env_get"
 extern "C" def hv_os_spawn_exec(prog: Ptr[U8], arg1: Ptr[U8]) -> I32 = "hv_os_spawn_exec"
 extern "C" def hv_os_random_bytes(out_buf: Ptr[U8], len: U32) -> I32 = "hv_os_random_bytes"
+extern "C" def hv_os_broker_has_host() -> I32 = "hv_os_broker_has_host"
+extern "C" def hv_os_broker_host_send(msg_type: U32, data: Ptr[U8], len: U32) -> I32 = "hv_os_broker_host_send"
+extern "C" def hv_os_broker_host_recv(out_msg_type: Ptr[U32], out_buf: Ptr[U8], cap: U32) -> I64 = "hv_os_broker_host_recv"
 extern "C" def hl_gc_init() -> Void = "hl_gc_init"
 
 @[repr(U16)]
@@ -71,6 +74,8 @@ enum IpcOp
   env_get = 10
   crypto_sign = 11
   process_spawn = 12
+  host_send = 13
+  host_recv = 14
 end
 
 # Fixed 48-byte IPC request header over SOCK_SEQPACKET (payload lives in shared-memory SPSC buffer).
@@ -851,6 +856,46 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
               end
             end
           end
+        elsif req.op == IpcOp.host_send.to_u16
+          d_len = req.data_len.to_usize
+          if hv_os_broker_has_host() != 1
+            resp.err_code = hvt.HvErr.io_error.to_u16
+            ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, 0))
+          elsif d_len > 65536 or d_len > shm_cap
+            resp.err_code = hvt.HvErr.invalid_argument.to_u16
+          else
+            hrc = hv_os_broker_host_send(req.aux0.to_u32, shm, d_len.to_u32)
+            if hrc != 0
+              resp.err_code = hvt.HvErr.ipc_error.to_u16
+            else
+              resp.err_code = hvt.HvErr.ok.to_u16
+              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, d_len))
+            end
+          end
+          last_cid = cid
+          _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
+        elsif req.op == IpcOp.host_recv.to_u16
+          if hv_os_broker_has_host() != 1
+            resp.err_code = hvt.HvErr.io_error.to_u16
+            ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.denied, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, 0))
+          else
+            rcap: U32 = 65536
+            if shm_cap < 65536
+              rcap = shm_cap.to_u32
+            end
+            mtype_out: U32 = 0
+            hn = hv_os_broker_host_recv(&mtype_out, shm, rcap)
+            if hn < 0
+              resp.err_code = hvt.HvErr.ipc_error.to_u16
+            else
+              resp.aux0 = mtype_out.to_u64
+              resp.data_len = hn.to_u32
+              resp.err_code = hvt.HvErr.ok.to_u16
+              ledger_append(ledger, &ledger_len, cid, last_cid, 0, 0, orig, hvt.CommitStatus.committed, req.pc_bits_q8, req.res_bits_q8, 0, hv_os_make_slice_u8(shm, hn.to_usize))
+            end
+          end
+          last_cid = cid
+          _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
         else
           resp.err_code = hvt.HvErr.invalid_argument.to_u16
           _ = hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)

@@ -130,3 +130,85 @@ def test_shannon_entropy_q8() -> Void
   e_uni = brk.shannon_entropy_q8(&uni[0], 256)
   t.assert(e_uni >= 2000 and e_uni <= 2048, "uniform 256-byte entropy ~ 8.0 bits/byte")
 end
+
+def test_verifier_rejects_malformed_headers_and_bounds() -> Void
+  layout = ver.HvbcLayout.zero()
+
+  empty = StaticArray[U8, 4].zero()
+  t.assert_eq(ver.verify_image(empty.as_slice, &layout).to_u16, hvt.VerifyErr.too_small.to_u16, "rejects tiny image")
+
+  bad_magic = StaticArray[U8, 48].zero()
+  bad_magic[0] = 66
+  t.assert_eq(ver.verify_image(bad_magic.as_slice, &layout).to_u16, hvt.VerifyErr.bad_magic.to_u16, "rejects bad magic")
+
+  bad_ver = StaticArray[U8, 48].zero()
+  bad_ver[0] = 72
+  bad_ver[1] = 86
+  bad_ver[2] = 66
+  bad_ver[3] = 67
+  bad_ver[4] = 99
+  t.assert_eq(ver.verify_image(bad_ver.as_slice, &layout).to_u16, hvt.VerifyErr.bad_version.to_u16, "rejects bad version")
+
+  # Huge ro_str_size must fail table_oob without integer overflow.
+  big_str = StaticArray[U8, 48].zero()
+  big_str[0] = 72
+  big_str[1] = 86
+  big_str[2] = 66
+  big_str[3] = 67
+  big_str[4] = hvt.hvbc_version().to_u8
+  big_str[20] = 0xFF
+  big_str[21] = 0xFF
+  big_str[22] = 0xFF
+  big_str[23] = 0xFF
+  t.assert_eq(ver.verify_image(big_str.as_slice, &layout).to_u16, hvt.VerifyErr.table_oob.to_u16, "rejects overflowing ro_str_size")
+
+  # Huge intent_count must fail table_oob.
+  big_int = StaticArray[U8, 48].zero()
+  big_int[0] = 72
+  big_int[1] = 86
+  big_int[2] = 66
+  big_int[3] = 67
+  big_int[4] = hvt.hvbc_version().to_u8
+  big_int[35] = 0x10
+  t.assert_eq(ver.verify_image(big_int.as_slice, &layout).to_u16, hvt.VerifyErr.table_oob.to_u16, "rejects huge intent_count")
+end
+
+def test_verifier_rejects_bad_opcode_and_jump_oob() -> Void
+  b1 = bcg.HvbcBuilder.new(1)
+  p0 = b1.current_pc()
+  _ = b1.emit(0xFE000000)
+  p1 = b1.current_pc()
+  b1.add_handler(hvt.EventKind.pre_commit, p0, p1)
+  img1 = b1.finalize()
+  l1 = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img1.as_slice, &l1).to_u16, hvt.VerifyErr.bad_opcode.to_u16, "rejects bad opcode")
+
+  b2 = bcg.HvbcBuilder.new(1)
+  p2 = b2.current_pc()
+  _ = b2.emit(hvt.encode_ri16(hvt.HvbcOp.jmp, 0, 10))
+  _ = b2.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  p3 = b2.current_pc()
+  b2.add_handler(hvt.EventKind.pre_commit, p2, p3)
+  img2 = b2.finalize()
+  l2 = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img2.as_slice, &l2).to_u16, hvt.VerifyErr.jump_oob.to_u16, "rejects forward jump OOB")
+
+  b3 = bcg.HvbcBuilder.new(1)
+  p4 = b3.current_pc()
+  _ = b3.emit(hvt.encode_rrr(hvt.HvbcOp.jeq, 1, 2, 0))
+  _ = b3.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  p5 = b3.current_pc()
+  b3.add_handler(hvt.EventKind.pre_commit, p4, p5)
+  img3 = b3.finalize()
+  l3 = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img3.as_slice, &l3).to_u16, hvt.VerifyErr.non_positive_jump.to_u16, "rejects jeq zero jump")
+
+  b4 = bcg.HvbcBuilder.new(1)
+  p6 = b4.current_pc()
+  _ = b4.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, 99, 0, 0))
+  p7 = b4.current_pc()
+  b4.add_handler(hvt.EventKind.pre_commit, p6, p7)
+  img4 = b4.finalize()
+  l4 = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img4.as_slice, &l4).to_u16, hvt.VerifyErr.bad_action.to_u16, "rejects bad action")
+end

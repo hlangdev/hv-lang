@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "hv_host.h"
 
 #define HV_SHM_RING_BYTES (128 * 1024)
 #define HV_MAX_PATH_LEN 1024
@@ -86,8 +87,158 @@ typedef struct HvWinIpc {
 } HvWinIpc;
 
 static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+static HANDLE g_hv_win_host_rx = NULL;
+static HANDLE g_hv_win_host_tx = NULL;
 static char g_win_scopes[HV_WIN_MAX_SCOPES][HV_MAX_PATH_LEN];
 static int g_win_scope_used[HV_WIN_MAX_SCOPES];
+
+static int hv_win_write_all(HANDLE h, const void *buf, uint32_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t off = 0;
+    while (off < len) {
+        DWORD wn = 0;
+        if (!WriteFile(h, p + off, (DWORD)(len - off), &wn, NULL) || wn == 0) {
+            return -1;
+        }
+        off += (uint32_t)wn;
+    }
+    return 0;
+}
+
+static int hv_win_read_all(HANDLE h, void *buf, uint32_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    uint32_t off = 0;
+    while (off < len) {
+        DWORD rn = 0;
+        if (!ReadFile(h, p + off, (DWORD)(len - off), &rn, NULL) || rn == 0) {
+            return -1;
+        }
+        off += (uint32_t)rn;
+    }
+    return 0;
+}
+
+int32_t hv_os_broker_has_host(void) {
+    return (g_hv_win_host_rx != NULL && g_hv_win_host_tx != NULL) ? 1 : 0;
+}
+
+int32_t hv_os_broker_host_send(uint32_t msg_type, const uint8_t *data, uint32_t len) {
+    if (!g_hv_win_host_tx || len > HV_HOST_MSG_MAX_BYTES) return -1;
+    HvHostMsgHdr hdr;
+    hdr.magic = HV_HOST_MSG_MAGIC;
+    hdr.msg_type = msg_type;
+    hdr.len = len;
+    hdr.reserved = 0;
+    if (hv_win_write_all(g_hv_win_host_tx, &hdr, (uint32_t)sizeof(hdr)) != 0) return -1;
+    if (len > 0 && hv_win_write_all(g_hv_win_host_tx, data, len) != 0) return -1;
+    return 0;
+}
+
+int64_t hv_os_broker_host_recv(uint32_t *out_msg_type, uint8_t *out_buf, uint32_t cap) {
+    if (!g_hv_win_host_rx) return -1;
+    HvHostMsgHdr hdr;
+    if (hv_win_read_all(g_hv_win_host_rx, &hdr, (uint32_t)sizeof(hdr)) != 0) return -1;
+    if (hdr.magic != HV_HOST_MSG_MAGIC || hdr.len > HV_HOST_MSG_MAX_BYTES) return -1;
+    if (hdr.len > cap) return -2;
+    if (hdr.len > 0 && hv_win_read_all(g_hv_win_host_rx, out_buf, hdr.len) != 0) return -1;
+    if (out_msg_type) *out_msg_type = hdr.msg_type;
+    return (int64_t)hdr.len;
+}
+
+int32_t hv_os_host_spawn(const char *worker_path, const char *arg1, HvHostConn *out_conn) {
+    if (!worker_path || !out_conn) return -1;
+    out_conn->proc_handle = -1;
+    out_conn->tx_handle = -1;
+    out_conn->rx_handle = -1;
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE h2w_r = NULL, h2w_w = NULL, w2h_r = NULL, w2h_w = NULL;
+    if (!CreatePipe(&h2w_r, &h2w_w, &sa, 0)) return -1;
+    if (!CreatePipe(&w2h_r, &w2h_w, &sa, 0)) {
+        CloseHandle(h2w_r); CloseHandle(h2w_w);
+        return -1;
+    }
+    SetHandleInformation(h2w_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(w2h_r, HANDLE_FLAG_INHERIT, 0);
+    char env_val[128];
+    snprintf(env_val, sizeof(env_val), "%llu,%llu",
+             (unsigned long long)(uintptr_t)h2w_r,
+             (unsigned long long)(uintptr_t)w2h_w);
+    char prev_val[128];
+    DWORD prev_n = GetEnvironmentVariableA("HV_HOST_IPC", prev_val, (DWORD)sizeof(prev_val));
+    SetEnvironmentVariableA("HV_HOST_IPC", env_val);
+    char cmdline[2048];
+    if (arg1 && arg1[0] != '\0') {
+        snprintf(cmdline, sizeof(cmdline), "\"%s\" \"%s\"", worker_path, arg1);
+    } else {
+        snprintf(cmdline, sizeof(cmdline), "\"%s\"", worker_path);
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(worker_path, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    if (prev_n > 0 && prev_n < sizeof(prev_val)) {
+        SetEnvironmentVariableA("HV_HOST_IPC", prev_val);
+    } else {
+        SetEnvironmentVariableA("HV_HOST_IPC", NULL);
+    }
+    CloseHandle(h2w_r);
+    CloseHandle(w2h_w);
+    if (!ok) {
+        CloseHandle(h2w_w);
+        CloseHandle(w2h_r);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    out_conn->proc_handle = (int64_t)(intptr_t)pi.hProcess;
+    out_conn->tx_handle = (int64_t)(intptr_t)h2w_w;
+    out_conn->rx_handle = (int64_t)(intptr_t)w2h_r;
+    return 0;
+}
+
+int32_t hv_os_host_send(const HvHostConn *conn, uint32_t msg_type, const uint8_t *data, uint32_t len) {
+    if (!conn || conn->tx_handle < 0 || len > HV_HOST_MSG_MAX_BYTES) return -1;
+    HANDLE h = (HANDLE)(intptr_t)conn->tx_handle;
+    HvHostMsgHdr hdr;
+    hdr.magic = HV_HOST_MSG_MAGIC;
+    hdr.msg_type = msg_type;
+    hdr.len = len;
+    hdr.reserved = 0;
+    if (hv_win_write_all(h, &hdr, (uint32_t)sizeof(hdr)) != 0) return -1;
+    if (len > 0 && hv_win_write_all(h, data, len) != 0) return -1;
+    return 0;
+}
+
+int64_t hv_os_host_recv(const HvHostConn *conn, uint32_t *out_msg_type, uint8_t *out_buf, uint32_t cap) {
+    if (!conn || conn->rx_handle < 0) return -1;
+    HANDLE h = (HANDLE)(intptr_t)conn->rx_handle;
+    HvHostMsgHdr hdr;
+    if (hv_win_read_all(h, &hdr, (uint32_t)sizeof(hdr)) != 0) return -1;
+    if (hdr.magic != HV_HOST_MSG_MAGIC || hdr.len > HV_HOST_MSG_MAX_BYTES) return -1;
+    if (hdr.len > cap) return -2;
+    if (hdr.len > 0 && hv_win_read_all(h, out_buf, hdr.len) != 0) return -1;
+    if (out_msg_type) *out_msg_type = hdr.msg_type;
+    return (int64_t)hdr.len;
+}
+
+int32_t hv_os_host_close(HvHostConn *conn) {
+    if (!conn) return -1;
+    if (conn->tx_handle >= 0) { CloseHandle((HANDLE)(intptr_t)conn->tx_handle); conn->tx_handle = -1; }
+    if (conn->rx_handle >= 0) { CloseHandle((HANDLE)(intptr_t)conn->rx_handle); conn->rx_handle = -1; }
+    DWORD code = 1;
+    if (conn->proc_handle >= 0) {
+        HANDLE p = (HANDLE)(intptr_t)conn->proc_handle;
+        WaitForSingleObject(p, INFINITE);
+        (void)GetExitCodeProcess(p, &code);
+        CloseHandle(p);
+        conn->proc_handle = -1;
+    }
+    return (int32_t)code;
+}
 
 uint64_t hv_os_monotonic_ns(void) {
     LARGE_INTEGER freq, cnt;
@@ -158,6 +309,20 @@ int32_t hv_os_ipc_init(void) {
     g_hv_win.shm_map = shm_h;
     g_hv_win.shm_ring = (uint8_t *)mem;
     g_hv_win.shm_size = HV_SHM_RING_BYTES;
+    {
+        char hbuf[128];
+        DWORD hn = GetEnvironmentVariableA("HV_HOST_IPC", hbuf, (DWORD)sizeof(hbuf));
+        if (hn > 0 && hn < sizeof(hbuf)) {
+            unsigned long long hrx = 0, htx = 0;
+            if (sscanf(hbuf, "%llu,%llu", &hrx, &htx) == 2) {
+                g_hv_win_host_rx = (HANDLE)(uintptr_t)hrx;
+                g_hv_win_host_tx = (HANDLE)(uintptr_t)htx;
+                SetHandleInformation(g_hv_win_host_rx, HANDLE_FLAG_INHERIT, 0);
+                SetHandleInformation(g_hv_win_host_tx, HANDLE_FLAG_INHERIT, 0);
+            }
+            SetEnvironmentVariableA("HV_HOST_IPC", NULL);
+        }
+    }
     return 0;
 }
 
@@ -667,7 +832,9 @@ int32_t hv_os_random_bytes(uint8_t *out_buf, uint32_t len) {
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <spawn.h>
 #include <unistd.h>
+extern char **environ;
 #endif
 
 #if defined(__linux__)
@@ -722,6 +889,195 @@ typedef struct HvIpcChannel {
 } HvIpcChannel;
 
 static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, NULL, 0 };
+static int g_hv_host_rx_fd = -1;
+static int g_hv_host_tx_fd = -1;
+
+static int hv_fd_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int hv_fd_read_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void hv_load_host_fds_from_env(void) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    const char *rx_s = getenv("HV_HOST_RX_FD");
+    const char *tx_s = getenv("HV_HOST_TX_FD");
+    if (rx_s && tx_s) {
+        char *end1 = NULL;
+        char *end2 = NULL;
+        long rx_v = strtol(rx_s, &end1, 10);
+        long tx_v = strtol(tx_s, &end2, 10);
+        if (end1 != rx_s && *end1 == '\0' && end2 != tx_s && *end2 == '\0' && rx_v >= 0 && tx_v >= 0) {
+            (void)fcntl((int)rx_v, F_SETFD, FD_CLOEXEC);
+            (void)fcntl((int)tx_v, F_SETFD, FD_CLOEXEC);
+            g_hv_host_rx_fd = (int)rx_v;
+            g_hv_host_tx_fd = (int)tx_v;
+        }
+        unsetenv("HV_HOST_RX_FD");
+        unsetenv("HV_HOST_TX_FD");
+    }
+#endif
+}
+
+int32_t hv_os_broker_has_host(void) {
+    return (g_hv_host_rx_fd >= 0 && g_hv_host_tx_fd >= 0) ? 1 : 0;
+}
+
+int32_t hv_os_broker_host_send(uint32_t msg_type, const uint8_t *data, uint32_t len) {
+    if (g_hv_host_tx_fd < 0 || len > HV_HOST_MSG_MAX_BYTES) return -1;
+    HvHostMsgHdr hdr;
+    hdr.magic = HV_HOST_MSG_MAGIC;
+    hdr.msg_type = msg_type;
+    hdr.len = len;
+    hdr.reserved = 0;
+    if (hv_fd_write_all(g_hv_host_tx_fd, &hdr, sizeof(hdr)) != 0) return -1;
+    if (len > 0 && hv_fd_write_all(g_hv_host_tx_fd, data, (size_t)len) != 0) return -1;
+    return 0;
+}
+
+int64_t hv_os_broker_host_recv(uint32_t *out_msg_type, uint8_t *out_buf, uint32_t cap) {
+    if (g_hv_host_rx_fd < 0) return -1;
+    HvHostMsgHdr hdr;
+    if (hv_fd_read_all(g_hv_host_rx_fd, &hdr, sizeof(hdr)) != 0) return -1;
+    if (hdr.magic != HV_HOST_MSG_MAGIC || hdr.len > HV_HOST_MSG_MAX_BYTES) return -1;
+    if (hdr.len > cap) return -2;
+    if (hdr.len > 0 && hv_fd_read_all(g_hv_host_rx_fd, out_buf, (size_t)hdr.len) != 0) return -1;
+    if (out_msg_type) *out_msg_type = hdr.msg_type;
+    return (int64_t)hdr.len;
+}
+
+int32_t hv_os_host_spawn(const char *worker_path, const char *arg1, HvHostConn *out_conn) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    if (!worker_path || !out_conn) return -1;
+    out_conn->proc_handle = -1;
+    out_conn->tx_handle = -1;
+    out_conn->rx_handle = -1;
+    int h2w[2] = { -1, -1 };
+    int w2h[2] = { -1, -1 };
+    if (pipe(h2w) != 0) return -1;
+    if (pipe(w2h) != 0) {
+        close(h2w[0]); close(h2w[1]);
+        return -1;
+    }
+    (void)fcntl(h2w[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(w2h[0], F_SETFD, FD_CLOEXEC);
+
+    char rx_env[48], tx_env[48];
+    snprintf(rx_env, sizeof(rx_env), "HV_HOST_RX_FD=%d", h2w[0]);
+    snprintf(tx_env, sizeof(tx_env), "HV_HOST_TX_FD=%d", w2h[1]);
+
+    size_t env_count = 0;
+    while (environ && environ[env_count] != NULL) env_count++;
+    char **child_env = (char **)malloc((env_count + 3) * sizeof(char *));
+    if (!child_env) {
+        close(h2w[0]); close(h2w[1]); close(w2h[0]); close(w2h[1]);
+        return -1;
+    }
+    size_t out_i = 0;
+    for (size_t i = 0; i < env_count; i++) {
+        if (strncmp(environ[i], "HV_HOST_RX_FD=", 14) == 0 ||
+            strncmp(environ[i], "HV_HOST_TX_FD=", 14) == 0) {
+            continue;
+        }
+        child_env[out_i++] = environ[i];
+    }
+    child_env[out_i++] = rx_env;
+    child_env[out_i++] = tx_env;
+    child_env[out_i] = NULL;
+
+    char *argv_exec[3];
+    argv_exec[0] = (char *)worker_path;
+    argv_exec[1] = (arg1 && arg1[0] != '\0') ? (char *)arg1 : NULL;
+    argv_exec[2] = NULL;
+
+    pid_t pid = -1;
+    int sp = posix_spawn(&pid, worker_path, NULL, NULL, argv_exec, child_env);
+    free(child_env);
+    close(h2w[0]);
+    close(w2h[1]);
+    if (sp != 0) {
+        close(h2w[1]);
+        close(w2h[0]);
+        return -1;
+    }
+    out_conn->proc_handle = (int64_t)pid;
+    out_conn->tx_handle = (int64_t)h2w[1];
+    out_conn->rx_handle = (int64_t)w2h[0];
+    return 0;
+#else
+    (void)worker_path; (void)arg1; (void)out_conn;
+    return -1;
+#endif
+}
+
+int32_t hv_os_host_send(const HvHostConn *conn, uint32_t msg_type, const uint8_t *data, uint32_t len) {
+    if (!conn || conn->tx_handle < 0 || len > HV_HOST_MSG_MAX_BYTES) return -1;
+    HvHostMsgHdr hdr;
+    hdr.magic = HV_HOST_MSG_MAGIC;
+    hdr.msg_type = msg_type;
+    hdr.len = len;
+    hdr.reserved = 0;
+    if (hv_fd_write_all((int)conn->tx_handle, &hdr, sizeof(hdr)) != 0) return -1;
+    if (len > 0 && hv_fd_write_all((int)conn->tx_handle, data, (size_t)len) != 0) return -1;
+    return 0;
+}
+
+int64_t hv_os_host_recv(const HvHostConn *conn, uint32_t *out_msg_type, uint8_t *out_buf, uint32_t cap) {
+    if (!conn || conn->rx_handle < 0) return -1;
+    HvHostMsgHdr hdr;
+    if (hv_fd_read_all((int)conn->rx_handle, &hdr, sizeof(hdr)) != 0) return -1;
+    if (hdr.magic != HV_HOST_MSG_MAGIC || hdr.len > HV_HOST_MSG_MAX_BYTES) return -1;
+    if (hdr.len > cap) return -2;
+    if (hdr.len > 0 && hv_fd_read_all((int)conn->rx_handle, out_buf, (size_t)hdr.len) != 0) return -1;
+    if (out_msg_type) *out_msg_type = hdr.msg_type;
+    return (int64_t)hdr.len;
+}
+
+int32_t hv_os_host_close(HvHostConn *conn) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    if (!conn) return -1;
+    if (conn->tx_handle >= 0) { close((int)conn->tx_handle); conn->tx_handle = -1; }
+    if (conn->rx_handle >= 0) { close((int)conn->rx_handle); conn->rx_handle = -1; }
+    if (conn->proc_handle > 0) {
+        int status = 0;
+        pid_t pid = (pid_t)conn->proc_handle;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) { conn->proc_handle = -1; return -1; }
+        }
+        conn->proc_handle = -1;
+        if (WIFEXITED(status)) return WEXITSTATUS(status);
+        if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    }
+    return 0;
+#else
+    (void)conn;
+    return -1;
+#endif
+}
 
 uint64_t hv_os_monotonic_ns(void) {
 #if defined(CLOCK_MONOTONIC)
@@ -780,6 +1136,7 @@ int32_t hv_os_ipc_init(void) {
     g_hv_ipc.target_pid = -1;
     g_hv_ipc.shm_ring = (uint8_t *)mem;
     g_hv_ipc.shm_size = HV_SHM_RING_BYTES;
+    hv_load_host_fds_from_env();
     return 0;
 #else
     return -1;
@@ -812,6 +1169,14 @@ int32_t hv_os_fork_target(void) {
         if (g_hv_ipc.tty_fd >= 0) {
             close(g_hv_ipc.tty_fd);
             g_hv_ipc.tty_fd = -1;
+        }
+        if (g_hv_host_rx_fd >= 0) {
+            close(g_hv_host_rx_fd);
+            g_hv_host_rx_fd = -1;
+        }
+        if (g_hv_host_tx_fd >= 0) {
+            close(g_hv_host_tx_fd);
+            g_hv_host_tx_fd = -1;
         }
         return 0;
     }

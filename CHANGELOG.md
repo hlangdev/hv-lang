@@ -5,9 +5,17 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Embeddable host-Broker worker mode for multi-threaded and GPU hosts (such as plain-H game engines): pure-C header `runtime/hv_host.h` and pure-H host module `std/hv_host.hln` using `posix_spawn` (Unix) / `CreateProcessA` (Windows) with framed binary IPC (`HvHostMsgHdr`, up to 64 KiB/frame), Broker-only pipe isolation (`IpcOp.host_send` / `IpcOp.host_recv`, closed in Target on fork), Causal Ledger logging, Target helpers `hv.host_send` / `hv.host_recv`, and `hvc build --worker-entry <prefix>` for namespaced shared/static worker libraries without `main()`.
+- Pass-through compiler flags in `hvc`: `-O0`/`-O1`/`-O2`/`-O3` (default `-O2`), repeatable `-I <dir>`, `-L <dir>`, `-l <lib>`, and extra `.o`/`.a`/`.obj`/`.lib` object inputs (`compiler/main.hln`, `compiler/emit.hln`).
+- Strict attestation verification flag `hvc inspect-bc <binary> --verify-note` returning exit `126` if `.note.hv` is missing or invalid (`compiler/main.hln`, `compiler/hvbc_gen.hln`).
+- Binary-safe `Slice[U8]` capability helpers preserving embedded NUL bytes: `Fs.read_bytes`, `Fs.write_bytes`, and `Net.send_bytes` (`std/hv.hln`, `compiler/parser.hln`, `compiler/emit.hln`).
+- Permanent 7-test Linux adversarial security suite in `tests/adversarial_sandbox.sh` wired into `make test`.
+- HVBC verifier bounds/overflow/opcode/jump/action regression tests (`tests/hvbc_test.hln`) and E2E tests for `Event.ipc_burst` cadence throttling, transitive `.hln` FFI guards with `-I`/`-O3`/`--verify-note`, and binary-safe `Slice[U8]` round-trips (`tests/e2e_dual_plane.sh`).
 - Added `BENCHMARKS.md` with full 20-benchmark (`hbench` `01_sieve`–`20_mt_binary_trees`) comparison results for HV against C, H, and V plus isolated dual-plane boot overhead measurements.
 
 ### Fixed
+- Overflow-safe table-size bounds checks in `runtime/hv_verifier.hln` (`compute_layout`) preventing `Usize` wrap-around on malformed `ro_str_size` / table counts.
+- Recursive (cycle-safe) transitive `.hln` import FFI scanning across `.`, entry directory, and `-I` include paths in `compiler/flow.hln`.
 - Pre-initialize H GC stack bounds (`hl_gc_init()`) in the Target child immediately after `fork()` and before `hv_os_lockdown_target()` in `runtime/hv_broker.hln`, preventing glibc `pthread_getattr_np()` from failing on `/proc/self/maps` under Linux `seccomp-bpf` during heavy GC workloads.
 - Permit strictly in-process `clone(CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)` worker threads (with zero namespace/ptrace/vfork flags, inheriting Target `seccomp-bpf` + Landlock) on Linux by returning `ENOSYS` for `clone3` and BPF-verifying `clone` flags in `runtime/hv_os.c`, while keeping `fork()`, `vfork()`, and namespace escapes denied.
 - Added E2E 8 regression test in `tests/e2e_dual_plane.sh` exercising repeated GC tree allocations inside the locked-down Target sandbox.

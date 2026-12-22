@@ -70,18 +70,29 @@ def compute_layout(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
 
   intent_off: Usize = 36
   intent_bytes = intent_count.to_usize * 32
-  dca_off = intent_off + intent_bytes
-  dca_bytes = hdr.dca_count.to_usize * 16
-  handler_off = dca_off + dca_bytes
-  handler_bytes = hdr.handler_count.to_usize * 16
-  insn_off = handler_off + handler_bytes
-  insn_bytes = hdr.insn_count.to_usize * 4
-  str_off = insn_off + insn_bytes
-  total_len = str_off + hdr.ro_str_size.to_usize
-
-  if total_len > img.len
+  if intent_bytes > img.len - intent_off
     return hvt.VerifyErr.table_oob
   end
+  dca_off = intent_off + intent_bytes
+  dca_bytes = hdr.dca_count.to_usize * 16
+  if dca_bytes > img.len - dca_off
+    return hvt.VerifyErr.table_oob
+  end
+  handler_off = dca_off + dca_bytes
+  handler_bytes = hdr.handler_count.to_usize * 16
+  if handler_bytes > img.len - handler_off
+    return hvt.VerifyErr.table_oob
+  end
+  insn_off = handler_off + handler_bytes
+  insn_bytes = hdr.insn_count.to_usize * 4
+  if insn_bytes > img.len - insn_off
+    return hvt.VerifyErr.table_oob
+  end
+  str_off = insn_off + insn_bytes
+  if hdr.ro_str_size.to_usize > img.len - str_off
+    return hvt.VerifyErr.table_oob
+  end
+  total_len = str_off + hdr.ro_str_size.to_usize
 
   out_layout.header = hdr
   out_layout.intent_count = intent_count

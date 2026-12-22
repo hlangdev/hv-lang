@@ -19,11 +19,12 @@ test: build
 	$(HLC) test -I . tests/flow_test.hln
 	$(HLC) test -I . tests/runtime_test.hln $(BUILD_DIR)/lib/hv_os.o
 	./tests/e2e_dual_plane.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
+	./tests/adversarial_sandbox.sh "$(BUILD_DIR)/bin/hvc" "$(BUILD_DIR)/lib/hv_os.o"
 
 install: build
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/hv-lang/runtime $(PREFIX)/share/hv-lang/std $(PREFIX)/share/hv-lang/lib
 	cp $(BUILD_DIR)/bin/hvc $(PREFIX)/bin/hvc
-	cp runtime/*.hln runtime/*.c $(PREFIX)/share/hv-lang/runtime/
+	cp runtime/*.hln runtime/*.c runtime/*.h $(PREFIX)/share/hv-lang/runtime/
 	cp std/*.hln $(PREFIX)/share/hv-lang/std/
 	cp $(BUILD_DIR)/lib/hv_os.o $(PREFIX)/share/hv-lang/lib/hv_os.o
 

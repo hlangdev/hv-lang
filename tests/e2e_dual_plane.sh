@@ -316,5 +316,235 @@ done
 rm -f /tmp/hv_gc_e2e.hlv build/gc_e2e
 echo "GC_UNDER_SANDBOX_OK (10/10 runs)"
 
+echo "=== E2E 9: Event.ipc_burst cadence throttling ==="
+cat > /tmp/hv_burst_e2e.hlv <<'EOF'
+import "std/hv" as hv
+
+meta BurstWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.rate_hz > 1
+      return Action.throttle(ms: 25)
+    end
+    Action.allow
+  end
+end
+
+def main() -> I32
+  t0 = brk.hv_os_monotonic_ns()
+  i: I64 = 0
+  while i < 6
+    with_intent(
+      label: "burst_ping",
+      caps: [Cap.env_read],
+      mode: EffectMode.immediate,
+      max_ops: 1,
+      auth: CausalAuth.delegated
+    ) do |ctx|
+      _ = Env.get(ctx, "PATH")
+    end
+    i += 1
+  end
+  elapsed_ms = (brk.hv_os_monotonic_ns() - t0) / 1000000
+  if elapsed_ms < 20
+    puts("FAIL: expected ipc_burst throttle delay >= 20ms, got #{elapsed_ms}ms")
+    return 40
+  end
+  puts("IPC_BURST_THROTTLE_OK (elapsed=#{elapsed_ms}ms)")
+  0
+end
+EOF
+"$HVC" build -O2 /tmp/hv_burst_e2e.hlv -o build/burst_e2e
+./build/burst_e2e | grep -q "IPC_BURST_THROTTLE_OK"
+rm -f /tmp/hv_burst_e2e.hlv build/burst_e2e
+
+echo "=== E2E 10: Transitive .hln FFI guard, -I/-O3 flags, and inspect-bc --verify-note ==="
+rm -rf /tmp/hv_trans_test
+mkdir -p /tmp/hv_trans_test/sub
+cat > /tmp/hv_trans_test/sub/leaf_bad.hln <<'EOF'
+extern "C" def hidden_c_fn(x: I32) -> I32 = "abs"
+EOF
+cat > /tmp/hv_trans_test/mid.hln <<'EOF'
+import "sub/leaf_bad" as leaf
+def helper() -> I32
+  0
+end
+EOF
+cat > /tmp/hv_trans_test/entry.hlv <<'EOF'
+import "mid" as mid
+def main() -> I32
+  mid.helper()
+end
+EOF
+if "$HVC" check -I /tmp/hv_trans_test /tmp/hv_trans_test/entry.hlv 2>/dev/null; then
+  echo "FAIL: transitive unannotated extern C inside imported .hln module was not rejected"
+  rm -rf /tmp/hv_trans_test
+  exit 1
+fi
+"$HVC" build -O3 --attest -I /tmp/hv_trans_test --allow-trusted-ffi /tmp/hv_trans_test/entry.hlv -o /tmp/hv_trans_test/out_bin
+"$HVC" inspect-bc --verify-note /tmp/hv_trans_test/out_bin | grep -q "note_status   : VALID"
+/tmp/hv_trans_test/out_bin
+rm -rf /tmp/hv_trans_test
+echo "TRANSITIVE_FFI_AND_FLAGS_OK"
+
+echo "=== E2E 11: Binary-safe Slice[U8] Fs I/O (embedded NUL bytes) ==="
+rm -rf /tmp/hv_bin_scope
+mkdir -p /tmp/hv_bin_scope
+cat > /tmp/hv_bin_e2e.hlv <<'EOF'
+import "std/hv" as hv
+
+def run_bin_rw() -> Result[Unit, HvErr]
+  payload = Array[U8].new()
+  payload.push(0xDE)
+  payload.push(0x00)
+  payload.push(0xAD)
+  payload.push(0x00)
+  payload.push(0xBE)
+  payload.push(0xEF)
+
+  with_intent(
+    label: "bin_rw",
+    caps: [Cap.fs_write, Cap.fs_read],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_bin_scope/",
+    max_ops: 2,
+    max_entropy_delta: 4.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write_bytes(ctx, "/tmp/hv_bin_scope/data.bin", payload.as_slice)?
+    commit_intent(ctx)?
+    got = Fs.read_bytes(ctx, "/tmp/hv_bin_scope/data.bin")?
+    if got.len != 6 or got[0] != 0xDE or got[1] != 0x00 or got[2] != 0xAD or got[3] != 0x00 or got[4] != 0xBE or got[5] != 0xEF
+      puts("FAIL: binary roundtrip mismatch len=#{got.len}")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = run_bin_rw()
+  match r
+  when .ok(_)
+    puts("BINARY_IO_SLICE_OK")
+    return 0
+  when .err(e)
+    puts("FAIL: binary rw err=#{e.to_u16}")
+    return 50
+  end
+end
+EOF
+"$HVC" build /tmp/hv_bin_e2e.hlv -o build/bin_e2e
+./build/bin_e2e | grep -q "BINARY_IO_SLICE_OK"
+rm -rf /tmp/hv_bin_e2e.hlv build/bin_e2e /tmp/hv_bin_scope
+
+echo "=== E2E 12: Embeddable Host-Broker worker mode (std/hv_host posix_spawn + --worker-entry .so) ==="
+rm -rf /tmp/hv_host_e2e
+mkdir -p /tmp/hv_host_e2e
+cat > /tmp/hv_host_e2e/worker.hlv <<'EOF'
+import "std/hv" as hv
+
+def main() -> I32
+  # Verify Target remains locked down inside the spawned worker.
+  if brk.hv_os_probe_ambient_open("/etc/passwd") == 0
+    return 60
+  end
+  mtype: U32 = 0
+  rr = hv.host_recv(&mtype)
+  match rr
+  when .err(e)
+    return 61
+  when .ok(data)
+    if mtype != 77 or data.len != 5
+      return 62
+    end
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < data.len
+      out.push(data[i] ^ 0x5A)
+      i += 1
+    end
+    sr = hv.host_send(mtype + 1, out.as_slice)
+    match sr
+    when .err(e2)
+      return 63
+    when .ok(_)
+    end
+  end
+  0
+end
+EOF
+
+cat > /tmp/hv_host_e2e/host.hln <<'EOF'
+import "std/hv_host" as host
+
+def main() -> I32
+  wr = host.spawn("/tmp/hv_host_e2e/worker", "")
+  match wr
+  when .err(msg)
+    puts("FAIL: spawn: #{msg}")
+    return 70
+  when .ok(w_init)
+    w = w_init
+    req = Array[U8].new()
+    req.push(0x41)
+    req.push(0x00)
+    req.push(0x42)
+    req.push(0x00)
+    req.push(0xFF)
+    sr = w.send(77, req.as_slice)
+    match sr
+    when .err(sm)
+      puts("FAIL: host send: #{sm}")
+      _ = w.close()
+      return 71
+    when .ok(_)
+    end
+    rr = w.recv()
+    match rr
+    when .err(rm)
+      puts("FAIL: host recv: #{rm}")
+      _ = w.close()
+      return 72
+    when .ok(fr)
+      if fr.msg_type != 78 or fr.data.len != 5
+        puts("FAIL: bad frame type=#{fr.msg_type} len=#{fr.data.len}")
+        _ = w.close()
+        return 73
+      end
+      if fr.data[0] != (0x41 ^ 0x5A) or fr.data[1] != 0x5A or fr.data[2] != (0x42 ^ 0x5A) or fr.data[3] != 0x5A or fr.data[4] != (0xFF ^ 0x5A)
+        puts("FAIL: payload mismatch")
+        _ = w.close()
+        return 74
+      end
+    end
+    ec = w.close()
+    if ec != 0
+      puts("FAIL: worker exit=#{ec}")
+      return 75
+    end
+  end
+  puts("HOST_WORKER_IPC_OK")
+  0
+end
+EOF
+
+"$HVC" build --attest /tmp/hv_host_e2e/worker.hlv -o /tmp/hv_host_e2e/worker
+"$HLC" -O2 -I . /tmp/hv_host_e2e/host.hln build/lib/hv_os.o -o /tmp/hv_host_e2e/host
+/tmp/hv_host_e2e/host | grep -q "HOST_WORKER_IPC_OK"
+
+"$HVC" build --attest --worker-entry osmium_mod /tmp/hv_host_e2e/worker.hlv -o /tmp/hv_host_e2e/libosmium_mod.so
+if command -v nm >/dev/null 2>&1; then
+  NM_OUT="$(nm -D /tmp/hv_host_e2e/libosmium_mod.so)"
+  echo "$NM_OUT" | grep -q " osmium_mod_run$"
+  echo "$NM_OUT" | grep -q " osmium_mod_hv_bc_ptr$"
+  echo "$NM_OUT" | grep -q " osmium_mod_hv_note_ptr$"
+  if echo "$NM_OUT" | grep -q " main$"; then
+    echo "FAIL: --worker-entry shared library unexpectedly exported main"
+    exit 1
+  fi
+fi
+rm -rf /tmp/hv_host_e2e
+echo "WORKER_ENTRY_SHARED_LIB_OK"
+
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

@@ -5,6 +5,7 @@
 
 import "std/fs" as fs
 import "std/process" as proc
+import "std/path" as fpath
 import "compiler/parser" as par
 import "compiler/flow" as flw
 import "compiler/hvbc_gen" as bcg
@@ -13,9 +14,9 @@ import "compiler/emit" as em
 def print_usage() -> Void
   puts("hvc 0.0.1 — HV (\"H Vigil\") Compiler & Policy Inspector")
   puts("Usage:")
-  puts("  hvc build <entry.hlv> [-o <bin>] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest]")
-  puts("  hvc check <entry.hlv> [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]")
-  puts("  hvc inspect-bc <binary>")
+  puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--worker-entry <prefix>]")
+  puts("  hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]")
+  puts("  hvc inspect-bc <binary> [--verify-note]")
 end
 
 def str_starts_with(s: String, prefix: String) -> Bool
@@ -41,6 +42,23 @@ def str_tail(s: String, start: Usize) -> String
   s.slice(start, s.len).to_string
 end
 
+def str_ends_with(s: String, suffix: String) -> Bool
+  if s.len < suffix.len
+    return false
+  end
+  sp = s.cstr
+  xp = suffix.cstr
+  off = s.len - suffix.len
+  i: Usize = 0
+  while i < suffix.len
+    if sp[off + i] != xp[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 def main() -> I32
   argv = proc.args()
   if argv.len < 2
@@ -63,7 +81,26 @@ def main() -> I32
       proc.eputs("hvc inspect-bc: missing <binary> path")
       return 1
     end
-    return bcg.inspect_binary_file(argv[2])
+    require_note = false
+    bc_path = ""
+    bi: Usize = 2
+    while bi < argv.len
+      ba = argv[bi]
+      if ba == "--verify-note"
+        require_note = true
+      elsif !str_starts_with(ba, "-") and bc_path.len == 0
+        bc_path = ba
+      else
+        proc.eputs("hvc inspect-bc: unrecognized argument '#{ba}'")
+        return 1
+      end
+      bi += 1
+    end
+    if bc_path.len == 0
+      proc.eputs("hvc inspect-bc: missing <binary> path")
+      return 1
+    end
+    return bcg.inspect_binary_file_opts(bc_path, require_note)
   end
 
   if cmd != "check" and cmd != "build"
@@ -75,10 +112,16 @@ def main() -> I32
   entry = ""
   out_bin = "a.out"
   backend = "llvm"
+  opt_level = "2"
   policy_strict = true
   allow_trusted_ffi = false
   explain_flow = false
   attested = false
+  worker_prefix = ""
+  include_dirs = Array[String].new()
+  lib_dirs = Array[String].new()
+  link_libs = Array[String].new()
+  extra_objs = Array[String].new()
 
   i: Usize = 2
   while i < argv.len
@@ -86,11 +129,38 @@ def main() -> I32
     if a == "-o" and i + 1 < argv.len
       out_bin = argv[i + 1]
       i += 2
+    elsif a == "-I" and i + 1 < argv.len
+      include_dirs.push(argv[i + 1])
+      i += 2
+    elsif str_starts_with(a, "-I") and a.len > 2
+      include_dirs.push(str_tail(a, 2))
+      i += 1
+    elsif a == "-L" and i + 1 < argv.len
+      lib_dirs.push(argv[i + 1])
+      i += 2
+    elsif str_starts_with(a, "-L") and a.len > 2
+      lib_dirs.push(str_tail(a, 2))
+      i += 1
+    elsif a == "-l" and i + 1 < argv.len
+      link_libs.push(argv[i + 1])
+      i += 2
+    elsif str_starts_with(a, "-l") and a.len > 2
+      link_libs.push(str_tail(a, 2))
+      i += 1
+    elsif a == "-O0" or a == "-O1" or a == "-O2" or a == "-O3"
+      opt_level = str_tail(a, 2)
+      i += 1
     elsif a == "--explain-flow"
       explain_flow = true
       i += 1
     elsif a == "--allow-trusted-ffi"
       allow_trusted_ffi = true
+      i += 1
+    elsif a == "--worker-entry" and i + 1 < argv.len
+      worker_prefix = argv[i + 1]
+      i += 2
+    elsif str_starts_with(a, "--worker-entry=")
+      worker_prefix = str_tail(a, 15)
       i += 1
     elsif a == "--attest"
       attested = true
@@ -111,6 +181,9 @@ def main() -> I32
       i += 1
     elsif !str_starts_with(a, "-") and entry.len == 0
       entry = a
+      i += 1
+    elsif !str_starts_with(a, "-") and (str_ends_with(a, ".o") or str_ends_with(a, ".a") or str_ends_with(a, ".obj") or str_ends_with(a, ".lib"))
+      extra_objs.push(a)
       i += 1
     else
       proc.eputs("hvc: unrecognized flag '#{a}'")
@@ -140,7 +213,12 @@ def main() -> I32
     return 1
   end
 
-  fres = flw.analyze_program(prog, policy_strict, allow_trusted_ffi)
+  entry_dir = fpath.dirname(entry)
+  if entry_dir.len > 0 and entry_dir != "."
+    include_dirs.push(entry_dir)
+  end
+
+  fres = flw.analyze_program_with_paths(prog, policy_strict, allow_trusted_ffi, include_dirs)
   if explain_flow
     flw.print_explain_flow(fres)
   end
@@ -159,5 +237,5 @@ def main() -> I32
     return 0
   end
 
-  em.build_executable(entry, src, prog, fres, out_bin, backend, attested)
+  em.build_executable_opts(entry, src, prog, fres, out_bin, backend, attested, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix)
 end

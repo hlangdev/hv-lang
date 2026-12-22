@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H host API for spawning and communicating with isolated HV worker
+# binaries without calling fork() inside a multi-threaded or GPU host process.
+
+import "std/result" as result
+
+@[repr(C)]
+struct HostConn
+  proc_handle: I64
+  tx_handle: I64
+  rx_handle: I64
+
+  @[nogc]
+  def zero() -> HostConn
+    HostConn.new(-1, -1, -1)
+  end
+end
+
+static_assert(sizeof[HostConn]() == 24, "HostConn must be 24 bytes")
+
+extern "C" def hv_os_host_spawn(worker_path: Ptr[U8], arg1: Ptr[U8], out_conn: Ptr[HostConn]) -> I32 = "hv_os_host_spawn"
+extern "C" def hv_os_host_send(conn: Ptr[HostConn], msg_type: U32, data: Ptr[U8], len: U32) -> I32 = "hv_os_host_send"
+extern "C" def hv_os_host_recv(conn: Ptr[HostConn], out_msg_type: Ptr[U32], out_buf: Ptr[U8], cap: U32) -> I64 = "hv_os_host_recv"
+extern "C" def hv_os_host_close(conn: Ptr[HostConn]) -> I32 = "hv_os_host_close"
+
+struct HostFrame
+  msg_type: U32
+  data: Array[U8]
+end
+
+struct HostWorker
+  conn: HostConn
+  active: Bool
+
+  def send(msg_type: U32, data: Slice[U8]) -> result.Result[Bool, String]
+    if !@active
+      return result.Result[Bool, String].err("worker not active")
+    end
+    if data.len > 65536
+      return result.Result[Bool, String].err("payload exceeds 65536 bytes")
+    end
+    c = @conn
+    if data.len == 0
+      empty = StaticArray[U8, 1].zero()
+      rc0 = hv_os_host_send(&c, msg_type, &empty[0], 0)
+      if rc0 != 0
+        return result.Result[Bool, String].err("hv_os_host_send failed")
+      end
+      return result.Result[Bool, String].ok(true)
+    end
+    rc = hv_os_host_send(&c, msg_type, &data[0], data.len.to_u32)
+    if rc != 0
+      return result.Result[Bool, String].err("hv_os_host_send failed")
+    end
+    result.Result[Bool, String].ok(true)
+  end
+
+  def recv() -> result.Result[HostFrame, String]
+    if !@active
+      return result.Result[HostFrame, String].err("worker not active")
+    end
+    c = @conn
+    buf = StaticArray[U8, 65536].zero()
+    mtype: U32 = 0
+    n = hv_os_host_recv(&c, &mtype, &buf[0], 65536)
+    if n < 0
+      return result.Result[HostFrame, String].err("hv_os_host_recv failed")
+    end
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < n.to_usize
+      out.push(buf[i])
+      i += 1
+    end
+    result.Result[HostFrame, String].ok(HostFrame.new(mtype, out))
+  end
+
+  mut def close() -> I32
+    if !@active
+      return -1
+    end
+    @active = false
+    hv_os_host_close(&@conn)
+  end
+end
+
+def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String]
+  c = HostConn.zero()
+  rc = hv_os_host_spawn(worker_path.cstr, arg1.cstr, &c)
+  if rc != 0
+    return result.Result[HostWorker, String].err("hv_os_host_spawn failed")
+  end
+  result.Result[HostWorker, String].ok(HostWorker.new(c, true))
+end

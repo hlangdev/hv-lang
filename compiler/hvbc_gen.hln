@@ -491,7 +491,7 @@ def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array
   nil
 end
 
-def inspect_binary_file(path: String) -> I32
+def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
   raw_res = fs.read_bytes(path)
   raw = Array[U8].new()
   match raw_res
@@ -608,7 +608,17 @@ def inspect_binary_file(path: String) -> I32
         return 126
       end
       puts("  note_status   : VALID")
+    elsif require_note
+      puts("hvc inspect-bc: invalid .note.hv header in '#{path}'")
+      return 126
     end
+  elsif require_note
+    puts("hvc inspect-bc: required '.note.hv' attestation note not found in '#{path}'")
+    return 126
   end
   0
+end
+
+def inspect_binary_file(path: String) -> I32
+  inspect_binary_file_opts(path, false)
 end

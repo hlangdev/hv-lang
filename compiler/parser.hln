@@ -1038,16 +1038,16 @@ class HvParser
   end
 
   def detect_cap_call(name: String, out_cap: Ptr[hvt.Cap]) -> Bool
-    if name == "Fs.read"
+    if name == "Fs.read" or name == "Fs.read_bytes"
       out_cap.* = hvt.Cap.fs_read
       return true
-    elsif name == "Fs.write"
+    elsif name == "Fs.write" or name == "Fs.write_bytes"
       out_cap.* = hvt.Cap.fs_write
       return true
     elsif name == "Fs.delete"
       out_cap.* = hvt.Cap.fs_delete
       return true
-    elsif name == "Net.dial" or name == "Net.send"
+    elsif name == "Net.dial" or name == "Net.send" or name == "Net.send_bytes"
       out_cap.* = hvt.Cap.net_dial
       return true
     elsif name == "Net.listen"
