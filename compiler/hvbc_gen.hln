@@ -371,6 +371,158 @@ def disasm_insn(img: Slice[U8], layout: Ptr[ver.HvbcLayout], insn: U32) -> Strin
   "UNKNOWN(0x#{op})"
 end
 
+def hvbc_str_starts_with(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  sp = s.cstr
+  pp = prefix.cstr
+  i: Usize = 0
+  while i < prefix.len
+    if sp[i] != pp[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_ctor_section_name(sname: String) -> Bool
+  if sname == ".init_array" or hvbc_str_starts_with(sname, ".init_array.")
+    return true
+  elsif sname == ".preinit_array" or hvbc_str_starts_with(sname, ".preinit_array.")
+    return true
+  elsif sname == ".ctors" or hvbc_str_starts_with(sname, ".ctors.")
+    return true
+  end
+  false
+end
+
+# Return the first non-empty constructor section name found in an ELF64 LE object.
+def find_elf64_init_ctor_section(bin: Slice[U8]) -> String
+  if bin.len < 64
+    return ""
+  end
+  if bin[0] != 0x7F or bin[1] != 69 or bin[2] != 76 or bin[3] != 70
+    return ""
+  end
+  if bin[4] != 2 or bin[5] != 1
+    return ""
+  end
+  e_shoff = binary.get_u64_le(bin, 40).to_usize
+  e_shentsize = binary.get_u16_le(bin, 58).to_usize
+  e_shnum = binary.get_u16_le(bin, 60).to_usize
+  e_shstrndx = binary.get_u16_le(bin, 62).to_usize
+  if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum
+    return ""
+  end
+  if e_shoff > bin.len or e_shnum > (bin.len - e_shoff) / e_shentsize
+    return ""
+  end
+  str_hdr = e_shoff + e_shstrndx * e_shentsize
+  shstr_off = binary.get_u64_le(bin, str_hdr + 24).to_usize
+  shstr_size = binary.get_u64_le(bin, str_hdr + 32).to_usize
+  if shstr_off > bin.len or shstr_size > bin.len - shstr_off
+    return ""
+  end
+
+  i: Usize = 0
+  while i < e_shnum
+    sh = e_shoff + i * e_shentsize
+    sh_type = binary.get_u32_le(bin, sh + 4)
+    sec_size = binary.get_u64_le(bin, sh + 32).to_usize
+    if sec_size > 0
+      name_off = binary.get_u32_le(bin, sh).to_usize
+      sname = ""
+      if name_off < shstr_size
+        ns = shstr_off + name_off
+        ne = ns
+        while ne < shstr_off + shstr_size and bin[ne] != 0
+          ne += 1
+        end
+        sname = bin.slice(ns, ne).to_string
+      end
+      if sh_type == 14 or sh_type == 16 or is_ctor_section_name(sname)
+        if sname.len > 0
+          return sname
+        end
+        return ".init_array"
+      end
+    end
+    i += 1
+  end
+  ""
+end
+
+def parse_ar_decimal_size(hdr: Slice[U8]) -> I64
+  val: I64 = 0
+  seen = false
+  i: Usize = 0
+  while i < 10
+    b = hdr[48 + i]
+    if b >= 48 and b <= 57
+      seen = true
+      val = val * 10 + (b - 48).to_i64
+    elsif b == 32
+      if seen
+        break
+      end
+    else
+      return -1
+    end
+    i += 1
+  end
+  if !seen
+    return -1
+  end
+  val
+end
+
+# Scan an ELF64 object (.o) or Unix static archive (.a) for C static constructors.
+def find_obj_or_archive_init_ctor(path: String) -> String
+  raw_res = fs.read_bytes(path)
+  raw = Array[U8].new()
+  match raw_res
+  when .err(_)
+    return ""
+  when .ok(bytes)
+    raw = bytes
+  end
+  sl = raw.as_slice
+  # Unix ar archive magic: "!<arch>\n"
+  if sl.len >= 8 and sl[0] == 33 and sl[1] == 60 and sl[2] == 97 and sl[3] == 114 and sl[4] == 99 and sl[5] == 104 and sl[6] == 62 and sl[7] == 10
+    off: Usize = 8
+    while off + 60 <= sl.len
+      hdr = sl.slice(off, off + 60)
+      if hdr[58] != 96 or hdr[59] != 10
+        break
+      end
+      msz_i = parse_ar_decimal_size(hdr)
+      if msz_i < 0
+        break
+      end
+      msz = msz_i.to_usize
+      data_off = off + 60
+      if msz > sl.len - data_off
+        break
+      end
+      if msz >= 64
+        found = find_elf64_init_ctor_section(sl.slice(data_off, data_off + msz))
+        if found.len > 0
+          return found
+        end
+      end
+      next_off = data_off + msz
+      if (msz & 1) == 1
+        next_off += 1
+      end
+      off = next_off
+    end
+    return ""
+  end
+  find_elf64_init_ctor_section(sl)
+end
+
 # Extract a named section from a 64-bit little-endian ELF binary.
 def extract_elf64_section(bin: Slice[U8], target_name: String) -> Array[U8]?
   if bin.len < 64
@@ -590,6 +742,11 @@ def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
   if note_opt != nil
     note = note_opt
     if note.len >= 128 and note[0] == 72 and note[1] == 86 and note[2] == 78 and note[3] == 84
+      ver_n = binary.get_u16_le(note.as_slice, 4)
+      if ver_n != hvt.hvbc_version()
+        puts("hvc inspect-bc: unsupported .note.hv version #{ver_n} in '#{path}'")
+        return 126
+      end
       pflags = binary.get_u16_le(note.as_slice, 6)
       ffi_p = binary.get_u16_le(note.as_slice, 8)
       att = binary.get_u16_le(note.as_slice, 10)
@@ -606,6 +763,21 @@ def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
       if bc_hex != actual_bc_hex
         puts("  WARNING: .note.hv hvbc_blake3 mismatch!")
         return 126
+      end
+      if att == 1
+        sig_in = Array[U8].new()
+        si: Usize = 0
+        while si < 64
+          sig_in.push(note[16 + si])
+          si += 1
+        end
+        exp_sig = b3.hash(sig_in.as_slice)
+        exp_sig_hex = hex.encode(exp_sig.as_slice)
+        got_sig_hex = hex.encode(note.as_slice.slice(80, 112))
+        if got_sig_hex != exp_sig_hex
+          puts("  WARNING: .note.hv attestation commitment mismatch!")
+          return 126
+        end
       end
       puts("  note_status   : VALID")
     elsif require_note

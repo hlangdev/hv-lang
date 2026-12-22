@@ -71,3 +71,38 @@ def test_opaque_residual_budget() -> Void
   r_bad = check_src(bad_src, true, false)
   t.assert(r_bad.errors.len > 0, "opaque(4) exceeds max_residual_bits(2)")
 end
+
+def test_ambient_caps_strict_vs_audit() -> Void
+  src = "@[ambient_caps(Cap.fs_read)]\ndef helper(ctx: IntentCtx) -> Result[String, HvErr]\n  return Fs.read(ctx, \"/tmp/a\")\nend\n"
+  r_strict = check_src(src, true, false)
+  t.assert(r_strict.errors.len > 0, "ambient_caps rejected under strict policy")
+
+  r_audit = check_src(src, false, false)
+  t.assert_eq(r_audit.errors.len, 0, "ambient_caps permitted under audit policy")
+end
+
+def test_untrusted_for_loop_rejected() -> Void
+  bad_src = "@[max_branch_bits(2)]\ndef for_launder(items: Array[U8]~ai_output) -> Result[Unit, HvErr]\n  for x in items\n    with_intent(label: \"bad\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/a\")?\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_bad = check_src(bad_src, true, false)
+  t.assert(r_bad.errors.len > 0, "untrusted for loop rejected as unbounded pc_bits")
+end
+
+def test_finite_branch_budget_exceeded() -> Void
+  bad_match = "@[max_branch_bits(1)]\ndef m4(cmd: String~ai_output) -> Result[Unit, HvErr]\n  match cmd\n  when \"a\"\n    with_intent(label: \"a\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/a\")?\n    end\n  when \"b\"\n    with_intent(label: \"b\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/b\")?\n    end\n  when \"c\"\n    with_intent(label: \"c\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/c\")?\n    end\n  else\n    with_intent(label: \"d\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/d\")?\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_match = check_src(bad_match, true, false)
+  t.assert(r_match.errors.len > 0, "4-arm untrusted match exceeds max_branch_bits(1)")
+
+  bad_ifs = "@[max_branch_bits(1)]\ndef nested_if(a: Bool~ai_output, b: Bool~ai_output) -> Result[Unit, HvErr]\n  if a\n    if b\n      with_intent(label: \"r\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n        _ = Fs.read(ctx, \"/tmp/a\")?\n      end\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_ifs = check_src(bad_ifs, true, false)
+  t.assert(r_ifs.errors.len > 0, "nested untrusted if exceeds max_branch_bits(1)")
+end
+
+def test_immediate_default_zero_residual_and_widening() -> Void
+  bad_imm = "@[opaque(bits: 2)]\nextern \"C\" def norm(p: Ptr[U8], n: Usize) -> String~ai_output\ndef imm_sink(raw: String~ai_output) -> Result[Unit, HvErr]\n  c = norm(raw.cstr, raw.len)\n  with_intent(label: \"imm\", caps: [Cap.fs_write], mode: EffectMode.immediate, path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/a\", c)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_imm = check_src(bad_imm, true, false)
+  t.assert(r_imm.errors.len > 0, "EffectMode.immediate defaults to 0 residual bits")
+
+  ok_widen = "def widen(x: String~trusted) -> String~ai_output\n  return x\nend\n"
+  r_widen = check_src(ok_widen, true, false)
+  t.assert_eq(r_widen.errors.len, 0, "implicit widening from trusted to ai_output succeeds")
+end

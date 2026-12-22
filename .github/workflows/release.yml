@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.0.1)"
+        description: "Release version (without leading v, e.g. 0.0.2)"
         required: true
-        default: "0.0.1"
+        default: "0.0.2"
 
 jobs:
   package-linux-x86_64:
@@ -295,7 +295,7 @@ jobs:
 
           Copy-Item build\bin\hvc.exe (Join-Path $pkgDir 'bin\hvc.exe')
           Copy-Item build\lib\hv_os.obj (Join-Path $pkgDir 'share\hv-lang\lib\hv_os.obj')
-          Copy-Item runtime\*.hln, runtime\*.c (Join-Path $pkgDir 'share\hv-lang\runtime\')
+          Copy-Item runtime\*.hln, runtime\*.c, runtime\*.h (Join-Path $pkgDir 'share\hv-lang\runtime\')
           Copy-Item std\*.hln (Join-Path $pkgDir 'share\hv-lang\std\')
           Copy-Item LICENSE, NOTICE, README.md, SPEC.md $pkgDir
 

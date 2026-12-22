@@ -2,7 +2,7 @@
 
 All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
-## [Unreleased]
+## [0.0.2] - 2026-12-21
 
 ### Added
 - Embeddable host-Broker worker mode for multi-threaded and GPU hosts (such as plain-H game engines): pure-C header `runtime/hv_host.h` and pure-H host module `std/hv_host.hln` using `posix_spawn` (Unix) / `CreateProcessA` (Windows) with framed binary IPC (`HvHostMsgHdr`, up to 64 KiB/frame), Broker-only pipe isolation (`IpcOp.host_send` / `IpcOp.host_recv`, closed in Target on fork), Causal Ledger logging, Target helpers `hv.host_send` / `hv.host_recv`, and `hvc build --worker-entry <prefix>` for namespaced shared/static worker libraries without `main()`.
@@ -14,6 +14,10 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 - Added `BENCHMARKS.md` with full 20-benchmark (`hbench` `01_sieve`–`20_mt_binary_trees`) comparison results for HV against C, H, and V plus isolated dual-plane boot overhead measurements.
 
 ### Fixed
+- Reject non-empty ELF64 static constructor sections (`.init_array`, `.preinit_array`, `.ctors`, `SHT_INIT_ARRAY`, `SHT_PREINIT_ARRAY`) in linked `.o` objects and `.a` archives under `--policy=strict` (`compiler/hvbc_gen.hln`, `compiler/emit.hln`).
+- Verify `.note.hv` version and BLAKE3 attestation commitment (`--attest`) in `hvc inspect-bc --verify-note` (`compiler/hvbc_gen.hln`), exiting `126` on tamper.
+- Negative spec regression coverage for `@[ambient_caps]` strict vs audit policy, untrusted `for` loops, finite `match`/`if` branch budgets, default `0` residual bits on `EffectMode.immediate`, implicit provenance widening, standalone `hv.host_send`/`hv.host_recv` fail-closed behavior, tampered `.note.hv` rejection, and `.init_array` rejection (`tests/flow_test.hln`, `tests/e2e_dual_plane.sh`).
+- Include `runtime/*.h` (`runtime/hv_host.h`) in Unix (`scripts/package-unix.sh`) and Windows (`.github/workflows/release.yml`) release archives.
 - Parse bare unquoted H imports (`import codec`, `import foo as f`) in `compiler/flow.hln` (`extract_import_path`) so transitive unannotated `extern "C"` declarations inside imported `.hln` libraries (such as `hl_zip`) cannot bypass `--policy=strict`.
 - Overflow-safe table-size bounds checks in `runtime/hv_verifier.hln` (`compute_layout`) preventing `Usize` wrap-around on malformed `ro_str_size` / table counts.
 - Recursive (cycle-safe) transitive `.hln` import FFI scanning across `.`, entry directory, and `-I` include paths in `compiler/flow.hln`.

@@ -514,6 +514,18 @@ def build_executable_opts(
   extra_objs: Array[String],
   worker_prefix: String
 ) -> I32
+  if fres.policy_strict
+    ci: Usize = 0
+    while ci < extra_objs.len
+      ctor_sec = bcg.find_obj_or_archive_init_ctor(extra_objs[ci])
+      if ctor_sec.len > 0
+        proc.eputs("hvc build: rejected static constructor section '#{ctor_sec}' in '#{extra_objs[ci]}' under --policy=strict")
+        return 1
+      end
+      ci += 1
+    end
+  end
+
   pflags: U16 = 0
   if fres.policy_strict
     pflags = 1

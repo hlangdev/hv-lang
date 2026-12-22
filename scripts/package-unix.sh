@@ -2,7 +2,7 @@
 # Package a standalone Unix (Linux, macOS, or FreeBSD) release tarball of HV.
 set -eu
 
-VERSION="${1:-0.0.1}"
+VERSION="${1:-0.0.2}"
 TARGET="${2:-}"
 OUT_DIR="${3:-dist}"
 
@@ -48,7 +48,7 @@ PKG_DIR="$STAGE_ROOT/$PKG_NAME"
 mkdir -p "$PKG_DIR/bin" "$PKG_DIR/share/hv-lang/runtime" "$PKG_DIR/share/hv-lang/std" "$PKG_DIR/share/hv-lang/lib"
 cp "$BUILD_DIR/bin/hvc" "$PKG_DIR/bin/hvc"
 chmod +x "$PKG_DIR/bin/hvc"
-cp "$REPO_ROOT"/runtime/*.hln "$REPO_ROOT"/runtime/*.c "$PKG_DIR/share/hv-lang/runtime/"
+cp "$REPO_ROOT"/runtime/*.hln "$REPO_ROOT"/runtime/*.c "$REPO_ROOT"/runtime/*.h "$PKG_DIR/share/hv-lang/runtime/"
 cp "$REPO_ROOT"/std/*.hln "$PKG_DIR/share/hv-lang/std/"
 cp "$BUILD_DIR/lib/hv_os.o" "$PKG_DIR/share/hv-lang/lib/hv_os.o"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/SPEC.md" "$PKG_DIR/"

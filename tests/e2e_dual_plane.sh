@@ -387,6 +387,29 @@ fi
 "$HVC" build -O3 --attest -I /tmp/hv_trans_test --allow-trusted-ffi /tmp/hv_trans_test/entry.hlv -o /tmp/hv_trans_test/out_bin
 "$HVC" inspect-bc --verify-note /tmp/hv_trans_test/out_bin | grep -q "note_status   : VALID"
 /tmp/hv_trans_test/out_bin
+# Tamper 1 bit in .note.hv source_merkle and attestation commitment -> verify-note must exit 126.
+cp /tmp/hv_trans_test/out_bin /tmp/hv_trans_test/bad_note_src
+cp /tmp/hv_trans_test/out_bin /tmp/hv_trans_test/bad_note_sig
+python3 - /tmp/hv_trans_test/bad_note_src /tmp/hv_trans_test/bad_note_sig <<'PY'
+import sys
+for path, off in ((sys.argv[1], 16), (sys.argv[2], 80)):
+    data = bytearray(open(path, "rb").read())
+    idx = data.find(b"HVNT\x04\x00")
+    assert idx != -1, "HVNT v4 header not found"
+    data[idx + off] ^= 0x01
+    open(path, "wb").write(data)
+PY
+set +e
+"$HVC" inspect-bc --verify-note /tmp/hv_trans_test/bad_note_src >/dev/null 2>&1
+RC_NS=$?
+"$HVC" inspect-bc --verify-note /tmp/hv_trans_test/bad_note_sig >/dev/null 2>&1
+RC_SG=$?
+set -e
+if [ "$RC_NS" -ne 126 ] || [ "$RC_SG" -ne 126 ]; then
+  echo "FAIL: tampered .note.hv not rejected (src=$RC_NS sig=$RC_SG, expected 126)"
+  rm -rf /tmp/hv_trans_test
+  exit 1
+fi
 rm -rf /tmp/hv_trans_test
 echo "TRANSITIVE_FFI_AND_FLAGS_OK"
 
@@ -549,6 +572,84 @@ if command -v nm >/dev/null 2>&1; then
 fi
 rm -rf /tmp/hv_host_e2e
 echo "WORKER_ENTRY_SHARED_LIB_OK"
+
+echo "=== E2E 13: Standalone hv.host_send / hv.host_recv fail closed without host ==="
+cat > /tmp/hv_nohost.hlv <<'EOF'
+import "std/hv" as hv
+
+def main() -> I32
+  req = Array[U8].new()
+  req.push(1)
+  sr = hv.host_send(1, req.as_slice)
+  match sr
+  when .ok(_)
+    return 81
+  when .err(e1)
+    if e1 != HvErr.io_error
+      return 82
+    end
+  end
+  mt: U32 = 0
+  rr = hv.host_recv(&mt)
+  match rr
+  when .ok(_)
+    return 83
+  when .err(e2)
+    if e2 != HvErr.io_error
+      return 84
+    end
+  end
+  puts("STANDALONE_HOST_IPC_FAIL_CLOSED_OK")
+  0
+end
+EOF
+"$HVC" build /tmp/hv_nohost.hlv -o build/nohost_e2e
+./build/nohost_e2e | grep -q "STANDALONE_HOST_IPC_FAIL_CLOSED_OK"
+rm -f /tmp/hv_nohost.hlv build/nohost_e2e
+
+echo "=== E2E 14: Reject untrusted C .init_array static constructors under --policy=strict ==="
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "FreeBSD" ]; then
+  CC_BIN="${CC:-cc}"
+  rm -rf /tmp/hv_ctor_e2e
+  mkdir -p /tmp/hv_ctor_e2e
+  cat > /tmp/hv_ctor_e2e/clean.c <<'EOF'
+int hv_clean_helper(void) { return 7; }
+EOF
+  cat > /tmp/hv_ctor_e2e/ctor.c <<'EOF'
+volatile int hv_ctor_flag = 0;
+__attribute__((constructor)) static void sneaky_ctor(void) { hv_ctor_flag = 1; }
+int hv_sneaky_helper(void) { return 9; }
+EOF
+  cat > /tmp/hv_ctor_e2e/app.hlv <<'EOF'
+import "std/hv" as hv
+def main() -> I32
+  0
+end
+EOF
+  "$CC_BIN" -std=c11 -O2 -fPIC -c /tmp/hv_ctor_e2e/clean.c -o /tmp/hv_ctor_e2e/clean.o
+  "$CC_BIN" -std=c11 -O2 -fPIC -c /tmp/hv_ctor_e2e/ctor.c -o /tmp/hv_ctor_e2e/ctor.o
+  ar rcs /tmp/hv_ctor_e2e/libctor.a /tmp/hv_ctor_e2e/ctor.o
+  "$HVC" build --policy=strict /tmp/hv_ctor_e2e/app.hlv /tmp/hv_ctor_e2e/clean.o -o /tmp/hv_ctor_e2e/app_clean
+  if "$HVC" build --policy=strict /tmp/hv_ctor_e2e/app.hlv /tmp/hv_ctor_e2e/ctor.o -o /tmp/hv_ctor_e2e/app_bad_o >/dev/null 2>/tmp/hv_ctor_e2e/err_o.txt; then
+    echo "FAIL: .init_array in .o was not rejected under --policy=strict"
+    rm -rf /tmp/hv_ctor_e2e
+    exit 1
+  fi
+  grep -q "\.init_array" /tmp/hv_ctor_e2e/err_o.txt
+  if "$HVC" build --policy=strict /tmp/hv_ctor_e2e/app.hlv /tmp/hv_ctor_e2e/libctor.a -o /tmp/hv_ctor_e2e/app_bad_a >/dev/null 2>/tmp/hv_ctor_e2e/err_a.txt; then
+    echo "FAIL: .init_array in .a was not rejected under --policy=strict"
+    rm -rf /tmp/hv_ctor_e2e
+    exit 1
+  fi
+  grep -q "\.init_array" /tmp/hv_ctor_e2e/err_a.txt
+  "$HVC" build --policy=audit /tmp/hv_ctor_e2e/app.hlv /tmp/hv_ctor_e2e/ctor.o -o /tmp/hv_ctor_e2e/app_audit
+  /tmp/hv_ctor_e2e/app_clean
+  /tmp/hv_ctor_e2e/app_audit
+  rm -rf /tmp/hv_ctor_e2e
+  echo "INIT_ARRAY_STRICT_GUARD_OK"
+else
+  echo "SKIP: E2E 14 ELF64 .init_array check (host=$(uname -s))"
+fi
 
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 
