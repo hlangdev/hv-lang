@@ -83,7 +83,7 @@ end
 Inspect quantitative provenance flow with `hvc check --explain-flow examples/service_guard.hlv`, build a dual-plane binary with `hvc build --attest examples/staged_demo.hlv -o build/staged_demo`, and inspect embedded bytecode with `hvc inspect-bc build/staged_demo`.
 
 > [!NOTE]
-> AI was used throughout this project, but heavily audited, especially in code review.
+> AI was used throughout this project, but audited, especially in code review.
 
 ## Install
 
