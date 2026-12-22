@@ -557,15 +557,21 @@ EOF
 
 "$HVC" build --attest /tmp/hv_host_e2e/worker.hlv -o /tmp/hv_host_e2e/worker
 "$HLC" -O2 -I . /tmp/hv_host_e2e/host.hln build/lib/hv_os.o -o /tmp/hv_host_e2e/host
-/tmp/hv_host_e2e/host | grep -q "HOST_WORKER_IPC_OK"
+if ! /tmp/hv_host_e2e/host > /tmp/hv_host_e2e/host.out; then
+  HOST_RC=$?
+  echo "FAIL: host exited with code $HOST_RC"
+  cat /tmp/hv_host_e2e/host.out || true
+  exit "$HOST_RC"
+fi
+grep -q "HOST_WORKER_IPC_OK" /tmp/hv_host_e2e/host.out
 
 "$HVC" build --attest --worker-entry osmium_mod /tmp/hv_host_e2e/worker.hlv -o /tmp/hv_host_e2e/libosmium_mod.so
 if command -v nm >/dev/null 2>&1; then
-  NM_OUT="$(nm -D /tmp/hv_host_e2e/libosmium_mod.so)"
-  echo "$NM_OUT" | grep -q " osmium_mod_run$"
-  echo "$NM_OUT" | grep -q " osmium_mod_hv_bc_ptr$"
-  echo "$NM_OUT" | grep -q " osmium_mod_hv_note_ptr$"
-  if echo "$NM_OUT" | grep -q " main$"; then
+  nm -D /tmp/hv_host_e2e/libosmium_mod.so > /tmp/hv_host_e2e/nm.txt
+  grep -q " osmium_mod_run$" /tmp/hv_host_e2e/nm.txt
+  grep -q " osmium_mod_hv_bc_ptr$" /tmp/hv_host_e2e/nm.txt
+  grep -q " osmium_mod_hv_note_ptr$" /tmp/hv_host_e2e/nm.txt
+  if grep -q " main$" /tmp/hv_host_e2e/nm.txt; then
     echo "FAIL: --worker-entry shared library unexpectedly exported main"
     exit 1
   fi
