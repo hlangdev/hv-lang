@@ -2,7 +2,7 @@
 
 All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
-## [Unreleased]
+## [0.0.3] - 2026-12-22
 
 ### Added
 - Self-contained `@[nogc]` RFC 8032 Ed25519 (with FIPS 180-4 SHA-512) and RFC 8439 ChaCha20-Poly1305 AEAD module (`runtime/hv_crypto.hln`).
