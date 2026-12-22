@@ -820,7 +820,7 @@ EOF
 
 "$HVC" build --attest --policy=audit -I /tmp/hv_e2e16 /tmp/hv_e2e16/app.hlv -o /tmp/hv_e2e16/app_bin1
 MERKLE1="$("$HVC" inspect-bc --verify-note /tmp/hv_e2e16/app_bin1 | grep 'source_merkle' | awk '{print $3}')"
-setsid /tmp/hv_e2e16/app_bin1 </dev/null | grep -q "E2E_16_ALL_OK"
+python3 -c 'import subprocess, sys; r = subprocess.run(["/tmp/hv_e2e16/app_bin1"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, start_new_session=True); sys.stdout.write(r.stdout); sys.exit(r.returncode)' | grep -q "E2E_16_ALL_OK"
 if [ "$(cat /tmp/hv_e2e16/scope/b.conf)" != "auto=committed" ]; then
   echo "FAIL: clean exit from staged with_intent did not auto-commit b.conf"
   rm -rf /tmp/hv_e2e16
