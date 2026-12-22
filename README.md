@@ -6,6 +6,7 @@
 
 [Spec](SPEC.md)
 | [Examples](examples/)
+| [Benchmarks](BENCHMARKS.md)
 | [Changelog](CHANGELOG.md)
 | [H Language](https://h-lang.dev)
 
@@ -20,7 +21,22 @@
 
 </div>
 
-`hv-lang` is the repository for **HV ("H Vigil")** (`.hlv`), a security-hardened systems dialect of the **H** programming language (`h-lang.dev`).
+`hv-lang` is the repository for **HV ("H Vigil")** (`.hlv`), a security-hardened userspace dialect of the **H** programming language ([h-lang.dev/hv/](https://h-lang.dev/hv/)).
+
+## HV vs H: Choosing the Right Dialect
+
+HV shares H's core syntax, static `nil` safety, native LLVM/C11 codegen, and hybrid GC + `@[nogc]` model, so hot paths inside the Target still drop down to `@[nogc]` and raw pointers just like H. The difference is the execution model and target environment:
+
+| | **H (`.hln`)** | **HV (`.hlv`)** |
+| :--- | :--- | :--- |
+| **Execution model** | Single native process with direct ambient OS access | Dual-plane `@[nogc]` Broker + kernel-sandboxed Target worker |
+| **Memory model** | Default GC + `@[nogc]`, scoped arenas, `--no-gc`, `--freestanding` | Default GC + `@[nogc]` drop-downs in Target; strictly `@[nogc]` static-arena Broker |
+| **Freestanding / bare-metal** | Supported (`--freestanding`, zero libc) | Not freestanding — hosted OS userspace only (depends on host kernel isolation) |
+| **C FFI** | Direct `extern "C"` | Blocked by default unless annotated `@[opaque(bits: N)]` or `--allow-trusted-ffi` |
+| **Provenance & effects** | Static types and compile-time `nil` checks | Five-point `Origin` lattice, `pc_bits`/`res_bits`, `with_intent` DCA, staged CoW commits, Causal Ledger |
+| **Best fit** | General applications, engines, GUIs, drivers, bare-metal / kernels | Sandboxed CLI workers, AI automation, untrusted parsers, high-risk config/secrets daemons |
+
+Use **H** when you need direct OS/hardware access, GPUs, or freestanding bare-metal builds. Use **HV** when you want native H performance with kernel-enforced isolation and provenance tracking around untrusted inputs or FFI.
 
 ## Key Features of HV
 
@@ -128,6 +144,7 @@ hvc inspect-bc <binary>
 ## Documentation
 
 - **Language Specification:** [SPEC.md](SPEC.md)
+- **Benchmarks:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Reference Examples:** [examples/service_guard.hlv](examples/service_guard.hlv) and [examples/staged_demo.hlv](examples/staged_demo.hlv)
 
 ## License

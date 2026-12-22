@@ -4,6 +4,9 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Added `BENCHMARKS.md` with full 20-benchmark (`hbench` `01_sieve`–`20_mt_binary_trees`) comparison results for HV against C, H, and V plus isolated dual-plane boot overhead measurements.
+
 ### Fixed
 - Pre-initialize H GC stack bounds (`hl_gc_init()`) in the Target child immediately after `fork()` and before `hv_os_lockdown_target()` in `runtime/hv_broker.hln`, preventing glibc `pthread_getattr_np()` from failing on `/proc/self/maps` under Linux `seccomp-bpf` during heavy GC workloads.
 - Permit strictly in-process `clone(CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)` worker threads (with zero namespace/ptrace/vfork flags, inheriting Target `seccomp-bpf` + Landlock) on Linux by returning `ENOSYS` for `clone3` and BPF-verifying `clone` flags in `runtime/hv_os.c`, while keeping `fork()`, `vfork()`, and namespace escapes denied.
