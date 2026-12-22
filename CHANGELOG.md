@@ -16,6 +16,9 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 - Compile-time `@[sensitive(Cap, ...)]` and `@[auth(CausalAuth)]` enforcement, branch-aware DCA edge emission across `if`/`else`/`match`, automatic clean-exit staged commit (`Event.pre_commit`), and sanitizer ledger notes (`hv_sanitizer_note`).
 - End-to-end `--backend=c11` verification (`E2E 17`) alongside new tests for Ed25519 attestation, Broker AEAD, UDP/TLS/`Net.listen`, and extent-preserving CoW (`E2E 15`–`E2E 20`).
 
+### Changed
+- Replaced the HV emblem (`logo.png`) and social preview card (`assets/og-preview.png`) with the faceted emerald sentinel crest design.
+
 ### Fixed
 - Eliminated shared-memory TOCTOU windows in `runtime/hv_broker.hln` by snapshotting request paths and payloads into Broker-private `@[nogc]` buffers once before validation, entropy analysis, writes, and ledger hashing.
 - Enforced `Event.branch_budget_exceeded`, `Event.residual_exceeded`, `CausalAuth.live_human`, and `Action.degrade(cap)` uniformly across all Broker capabilities (`fs_*`, `net_*`, `env_get`, `crypto_*`, `process_spawn`), recording denied ops with `CommitStatus.denied`.
