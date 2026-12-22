@@ -305,12 +305,17 @@ def emit_sections_c(hvbc: Slice[U8], note: Slice[U8]) -> String
   s = "#{s}#if defined(__APPLE__)\n"
   s = "#{s}#define HV_SEC_BC __attribute__((section(\"__RODATA,__hv_bc\"), used))\n"
   s = "#{s}#define HV_SEC_NOTE __attribute__((section(\"__RODATA,__hv_note\"), used))\n"
+  s = "#{s}#elif defined(_MSC_VER)\n"
+  s = "#{s}#pragma section(\".hv_bc\", read)\n"
+  s = "#{s}#pragma section(\".hv_note\", read)\n"
+  s = "#{s}#define HV_SEC_BC __declspec(allocate(\".hv_bc\"))\n"
+  s = "#{s}#define HV_SEC_NOTE __declspec(allocate(\".hv_note\"))\n"
   s = "#{s}#else\n"
   s = "#{s}#define HV_SEC_BC __attribute__((section(\".rodata.hv_bc\"), used))\n"
   s = "#{s}#define HV_SEC_NOTE __attribute__((section(\".note.hv\"), used))\n"
   s = "#{s}#endif\n\n"
-  s = "#{s}static const uint8_t hv_bc_data[#{hvbc.len}] HV_SEC_BC = {\n  #{bc_list}\n};\n\n"
-  s = "#{s}static const uint8_t hv_note_data[#{note.len}] HV_SEC_NOTE = {\n  #{nt_list}\n};\n\n"
+  s = "#{s}HV_SEC_BC static const uint8_t hv_bc_data[#{hvbc.len}] = {\n  #{bc_list}\n};\n\n"
+  s = "#{s}HV_SEC_NOTE static const uint8_t hv_note_data[#{note.len}] = {\n  #{nt_list}\n};\n\n"
   s = "#{s}const uint8_t *hv_embedded_bc_ptr(void) { return hv_bc_data; }\n"
   s = "#{s}size_t hv_embedded_bc_len(void) { return sizeof(hv_bc_data); }\n"
   s = "#{s}const uint8_t *hv_embedded_note_ptr(void) { return hv_note_data; }\n"
@@ -359,18 +364,62 @@ def resolve_hv_root() -> String
   "."
 end
 
+def is_windows_host() -> Bool
+  env.os_name() == "windows"
+end
+
+def resolve_tmp_dir() -> String
+  if is_windows_host()
+    t1 = env.get("TEMP")
+    if t1 != nil and t1.len > 0
+      return t1
+    end
+    t2 = env.get("TMP")
+    if t2 != nil and t2.len > 0
+      return t2
+    end
+    return "."
+  end
+  "/tmp"
+end
+
 def resolve_cc_bin() -> String
   c_opt = env.get("CC")
   if c_opt != nil and c_opt.len > 0
     return c_opt
   end
+  if is_windows_host()
+    return "cl.exe"
+  end
   "cc"
+end
+
+def is_msvc_cc(cc_bin: String) -> Bool
+  base = fpath.basename(cc_bin)
+  base == "cl" or base == "cl.exe" or base == "CL.EXE" or base == "CL"
 end
 
 def resolve_hlc_bin() -> String
   h_opt = env.get("HLC")
   if h_opt != nil and h_opt.len > 0
     return h_opt
+  end
+  if is_windows_host()
+    exe = proc.exe_path()
+    if exe.len > 0
+      sib = "#{fpath.dirname(exe)}/hlc.exe"
+      if fs.exists(sib)
+        return sib
+      end
+    end
+    la = env.get("LOCALAPPDATA")
+    if la != nil and la.len > 0
+      cand_w = "#{la}/h/bin/hlc.exe"
+      if fs.exists(cand_w)
+        return cand_w
+      end
+    end
+    return "hlc.exe"
   end
   home_opt = env.get("HOME")
   if home_opt != nil
@@ -431,10 +480,15 @@ def build_executable(
   sec_c = emit_sections_c(fres.hvbc_bytes.as_slice, note.as_slice)
 
   pid = proc.pid()
-  tmp_hln = "/tmp/hvc_gen_#{pid}.hln"
-  tmp_sec_c = "/tmp/hvc_sec_#{pid}.c"
-  tmp_sec_o = "/tmp/hvc_sec_#{pid}.o"
-  tmp_os_o = "/tmp/hvc_os_#{pid}.o"
+  tmp_dir = resolve_tmp_dir()
+  obj_ext = "o"
+  if is_windows_host()
+    obj_ext = "obj"
+  end
+  tmp_hln = "#{tmp_dir}/hvc_gen_#{pid}.hln"
+  tmp_sec_c = "#{tmp_dir}/hvc_sec_#{pid}.c"
+  tmp_sec_o = "#{tmp_dir}/hvc_sec_#{pid}.#{obj_ext}"
+  tmp_os_o = "#{tmp_dir}/hvc_os_#{pid}.#{obj_ext}"
 
   if !fs.write_file(tmp_hln, gen_hln)
     proc.eputs("hvc build: failed to write lowered H source '#{tmp_hln}'")
@@ -449,9 +503,13 @@ def build_executable(
   hv_root = resolve_hv_root()
   cc_bin = resolve_cc_bin()
   hlc = resolve_hlc_bin()
+  msvc = is_msvc_cc(cc_bin)
 
   # Compile section object via direct argv exec (no shell interpolation).
   sec_args = ["-std=c11", "-O2", "-fPIC", "-c", tmp_sec_c, "-o", tmp_sec_o]
+  if msvc
+    sec_args = ["/nologo", "/std:c11", "/O2", "/MT", "/c", tmp_sec_c, "/Fo:#{tmp_sec_o}"]
+  end
   rc1 = run_tool_argv(cc_bin, sec_args)
   if rc1 != 0
     cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)
@@ -459,13 +517,16 @@ def build_executable(
     return rc1
   end
 
-  os_obj = "#{hv_root}/build/lib/hv_os.o"
+  os_obj = "#{hv_root}/build/lib/hv_os.#{obj_ext}"
   if !fs.exists(os_obj)
-    installed_os_obj = "#{hv_root}/lib/hv_os.o"
+    installed_os_obj = "#{hv_root}/lib/hv_os.#{obj_ext}"
     if fs.exists(installed_os_obj)
       os_obj = installed_os_obj
     else
       os_args = ["-std=c11", "-O2", "-fPIC", "-c", "#{hv_root}/runtime/hv_os.c", "-o", tmp_os_o]
+      if msvc
+        os_args = ["/nologo", "/std:c11", "/O2", "/MT", "/c", "#{hv_root}/runtime/hv_os.c", "/Fo:#{tmp_os_o}"]
+      end
       rc_os = run_tool_argv(cc_bin, os_args)
       if rc_os != 0
         cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)

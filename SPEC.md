@@ -1,6 +1,6 @@
 # HV ("H Vigil") Language Specification
 
-**Version:** Draft v0.4.1
+**Version:** Draft v0.0.1
 **Language Name:** HV ("H Vigil")
 **Source File Extension:** `.hlv` (interoperable with standard H `.hln` modules)
 **Compiler Binary:** `hvc` (self-hosted in `.hln`, bootstrapped via `hlc`)

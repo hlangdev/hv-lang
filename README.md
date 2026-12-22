@@ -10,10 +10,12 @@
 | [H Language](https://h-lang.dev)
 
 <p>
+  <a href="https://github.com/hlangdev/hv-lang/actions/workflows/ci.yml"><img src="https://github.com/hlangdev/hv-lang/actions/workflows/ci.yml/badge.svg" alt="CI" height="18" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" height="18" /></a>
   <img alt="OS: FreeBSD" src="assets/badges/os-freebsd.svg" height="18" />
   <img alt="OS: Linux" src="assets/badges/os-linux.svg" height="18" />
   <img alt="OS: macOS" src="assets/badges/os-macos.svg" height="18" />
+  <img alt="OS: Windows" src="assets/badges/os-windows.svg" height="18" />
 </p>
 
 </div>
@@ -22,10 +24,10 @@
 
 ## Key Features of HV
 
-- **Dual-plane Broker / Target isolation:** Single-source `.hlv` programs compile into an OS-sandboxed Target worker (`seccomp-bpf` + Landlock on Linux, Capsicum on FreeBSD, Seatbelt on macOS; Windows Restricted Token + Job Object planned per [SPEC.md](SPEC.md)) supervised by an `@[nogc]` Broker over `AF_UNIX SOCK_SEQPACKET` and shared memory
+- **Dual-plane Broker / Target isolation:** Single-source `.hlv` programs compile into an OS-sandboxed Target worker (`seccomp-bpf` + Landlock on Linux, Capsicum on FreeBSD, Seatbelt on macOS, Restricted Token + Job Object + Win32k lockdown on Windows) supervised by an `@[nogc]` Broker over IPC and shared memory
 - **Quantitative causal provenance:** Five-point origin join-semilattice (`trusted` -> `human_attested` -> `delegated` -> `ai_output` -> `net_untrusted`), Q8.8 Shannon branch-bit accounting (`pc_bits`), and `@[opaque]` residual capacity tracking (`res_bits`)
-- **Scoped capability envelopes:** `with_intent` blocks lower into Deterministic Capability Automata (`DCA`) with path scoping (`openat2` `RESOLVE_BENEATH` / `O_RESOLVE_BENEATH`), `net_allow` host allowlists, `egress_bytes_max` caps, and an append-only 64-byte Causal Ledger
-- **Copy-on-write staged commits:** `EffectMode.staged` filesystem writes stage into shadow descriptors (`FICLONE` on Linux, `clonefileat` on macOS, or scoped shadow siblings) with in-flight Shannon entropy-delta inspection before atomic `renameat` promotion, discarding staged files on revocation or Target crash
+- **Scoped capability envelopes:** `with_intent` blocks lower into Deterministic Capability Automata (`DCA`) with path scoping (`openat2` `RESOLVE_BENEATH` / `O_RESOLVE_BENEATH` / Win32 canonical + reparse-point checks), `net_allow` host allowlists, `egress_bytes_max` caps, and an append-only 64-byte Causal Ledger
+- **Copy-on-write staged commits:** `EffectMode.staged` filesystem writes stage into shadow descriptors (`FICLONE` on Linux, `clonefileat` on macOS, or scoped shadow siblings with atomic `renameat` / `MoveFileExA`) with in-flight Shannon entropy-delta inspection, discarding staged files on revocation or Target crash
 - **Out-of-band human presence:** `CausalAuth.live_human` gates high-impact operations behind a Broker-exclusive pre-fork `/dev/tty` handle (failing closed when headless; hardware FIDO2/CTAP2 planned)
 - **Verified HVBC policy engine:** Top-level `meta` blocks compile into loop-free 32-bit register bytecode (`.rodata.hv_bc`) verified in linear time at `_hv_entry`, paired with `.note.hv` BLAKE3 build lineage metadata
 - **H ecosystem interoperability:** Self-hosted compiler (`hvc`) written in `.hln` and built with `hlc` (LLVM or C11 backend), compatible with pure `.hln` modules and Broker-backed capability interfaces
@@ -80,6 +82,29 @@ end
 
 Inspect quantitative provenance flow with `hvc check --explain-flow examples/service_guard.hlv`, build a dual-plane binary with `hvc build --attest examples/staged_demo.hlv -o build/staged_demo`, and inspect embedded bytecode with `hvc inspect-bc build/staged_demo`.
 
+> [!NOTE]
+> AI was used throughout this project, but heavily audited, especially in code review.
+
+## Install
+
+Linux (`x86_64`, `aarch64`), macOS (`arm64`), and FreeBSD (`x86_64`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.sh | sh
+```
+
+Windows (`x86_64`) via PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.ps1 | iex
+```
+
+Homebrew (macOS and Linux):
+
+```sh
+brew install hlangdev/hlang/hv-lang
+```
+
 ## Building from Source
 
 Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` with LLVM 19+ recommended) and a C11 compiler (`cc`).
@@ -111,4 +136,4 @@ Copyright 2026 buntatoes. The compiler, runtime, standard library, and tools are
 
 The **HV** logo (`logo.png`) and marks are trademarks of **buntatoes** (`All rights reserved`).
 
-Apple® and macOS® are registered trademarks of Apple Inc. Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries (Tux penguin originally created by Larry Ewing). FreeBSD® and the FreeBSD Logo are registered trademarks of The FreeBSD Foundation. Platform badges indicate OS target support; HV is an independent open-source project and is not affiliated with or endorsed by Apple Inc., The Linux Foundation, or The FreeBSD Foundation.
+Windows® is a registered trademark of Microsoft Corporation. Apple® and macOS® are registered trademarks of Apple Inc. Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries (Tux penguin originally created by Larry Ewing). FreeBSD® and the FreeBSD Logo are registered trademarks of The FreeBSD Foundation. Platform badges indicate OS target support; HV is an independent open-source project and is not affiliated with or endorsed by Microsoft Corporation, Apple Inc., The Linux Foundation, or The FreeBSD Foundation.

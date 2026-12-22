@@ -253,7 +253,8 @@ rm -rf /tmp/hv_imp_test
 
 echo "=== E2E 7: Installed hvc works outside repo without HV_HOME (and with space in output path) ==="
 rm -rf /tmp/hv_e2e_install "/tmp/hv out bin"
-make install PREFIX=/tmp/hv_e2e_install HLC="$HLC" >/dev/null
+MAKE_BIN="$(command -v gmake 2>/dev/null || echo make)"
+"$MAKE_BIN" install PREFIX=/tmp/hv_e2e_install HLC="$HLC" >/dev/null
 (
   cd /tmp
   env -u HV_HOME /tmp/hv_e2e_install/bin/hvc check "$OLDPWD/examples/service_guard.hlv" >/dev/null

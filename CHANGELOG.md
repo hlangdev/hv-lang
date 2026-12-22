@@ -7,8 +7,10 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 ### Added
 - Self-hosted `hvc` compiler (`compiler/`), `@[nogc]` HVBC verifier/VM (`runtime/hv_verifier.hln`, `runtime/hv_vm.hln`), BLAKE3 (`runtime/hv_blake3.hln`), Dual-Plane Broker/Target runtime (`runtime/hv_broker.hln`, `runtime/hv_os.c`), and capability stdlib (`std/hv.hln`).
 - Quantitative provenance analysis (`pc_bits` and `@[opaque]` `res_bits`), Deterministic Capability Automata (`DCA`), 64-byte Causal Ledger, CoW staged commits with Shannon entropy-delta inspection, and Broker-exclusive `/dev/tty` `CausalAuth.live_human` channel.
-- Language specification (`SPEC.md` Draft v0.4.1), reference examples (`examples/service_guard.hlv`, `examples/staged_demo.hlv`), unit suites, and live dual-plane E2E test suite (`tests/e2e_dual_plane.sh`).
-- GitHub Actions CI workflow (`.github/workflows/ci.yml`) covering Linux `x86_64` and macOS `arm64`.
+- Language specification (`SPEC.md` Draft v0.0.1), reference examples (`examples/service_guard.hlv`, `examples/staged_demo.hlv`), unit suites, and live dual-plane E2E test suite (`tests/e2e_dual_plane.sh`).
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) covering Linux `x86_64`, macOS `arm64`, and Windows `x86_64`, plus 5-target release packaging workflow (`.github/workflows/release.yml` for Linux `x86_64`/`aarch64`, macOS `arm64`, FreeBSD `x86_64`, and Windows `x86_64`).
+- Prebuilt release installers (`scripts/install.sh` for Unix and `scripts/install.ps1` for Windows PowerShell) with `SHA256SUMS.txt` verification and Unix packager (`scripts/package-unix.sh`).
+- Windows `x86_64` dual-plane Broker/Target runtime in `runtime/hv_os.c` (Job Object `ActiveProcessLimit=1` + `UILIMIT_ALL`, Restricted Token, `SetProcessMitigationPolicy` Win32k lockdown, anonymous pipes + shared memory, reparse-point-safe scoped filesystem, `MoveFileExA` staged commits, Winsock2 `Net.send`, `BCryptGenRandom`) and MSVC section/compiler support in `compiler/emit.hln`.
 - Mach-O / generic binary fallback in `hvc inspect-bc` (`compiler/hvbc_gen.hln`) alongside ELF64 section inspection.
 - APFS `clonefileat` copy-on-write staging support and `SO_NOSIGPIPE` socket handling on macOS in `runtime/hv_os.c`.
 - Additional Target kernel sandbox enforcement probes (`io_uring_setup`, `memfd_create`, `fork`) and standalone installed `hvc` E2E verification.

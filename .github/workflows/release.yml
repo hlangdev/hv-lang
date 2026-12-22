@@ -1,0 +1,333 @@
+name: Release Archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.0.1)"
+        required: true
+        default: "0.0.1"
+
+jobs:
+  package-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc)
+        run: |
+          H_VER="0.5.1"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and package Linux x86_64 archive
+        run: |
+          make build
+          make test
+          chmod +x scripts/package-unix.sh
+          ./scripts/package-unix.sh "${{ inputs.version }}" linux-x86_64 dist
+
+      - name: Scan Linux x86_64 archive
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+          dist = pathlib.Path("dist")
+          tarballs = list(dist.glob("hv-*-linux-x86_64.tar.gz"))
+          assert len(tarballs) == 1, f"Expected 1 tarball, found {tarballs}"
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          hits = []
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  if p.parent.name in ("bin", "lib"):
+                      out = subprocess.check_output(["strings", str(p)], text=True, errors="replace")
+                  else:
+                      out = p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      if m:
+                          hits.append((str(p.relative_to(td)), name, m.group(0)))
+          assert len(hits) == 0, f"Scan failed: {hits}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hv-${{ inputs.version }}-linux-x86_64
+          path: |
+            dist/hv-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux-x86_64.txt
+
+  package-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc)
+        run: |
+          H_VER="0.5.1"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-aarch64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-linux-aarch64/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and package Linux aarch64 archive
+        run: |
+          make build
+          make test
+          chmod +x scripts/package-unix.sh
+          ./scripts/package-unix.sh "${{ inputs.version }}" linux-aarch64 dist
+
+      - name: Scan Linux aarch64 archive
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+          dist = pathlib.Path("dist")
+          tarballs = list(dist.glob("hv-*-linux-aarch64.tar.gz"))
+          assert len(tarballs) == 1, f"Expected 1 tarball, found {tarballs}"
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          hits = []
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  if p.parent.name in ("bin", "lib"):
+                      out = subprocess.check_output(["strings", str(p)], text=True, errors="replace")
+                  else:
+                      out = p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      if m:
+                          hits.append((str(p.relative_to(td)), name, m.group(0)))
+          assert len(hits) == 0, f"Scan failed: {hits}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hv-${{ inputs.version }}-linux-aarch64
+          path: |
+            dist/hv-*-linux-aarch64.tar.gz
+            dist/SHA256SUMS-linux-aarch64.txt
+
+  package-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc)
+        run: |
+          H_VER="0.5.1"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-macos-arm64/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and package macOS arm64 archive
+        run: |
+          make build
+          hlc test -I . tests/hvbc_test.hln build/lib/hv_os.o
+          hlc test -I . tests/flow_test.hln
+          hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
+          chmod +x scripts/package-unix.sh
+          ./scripts/package-unix.sh "${{ inputs.version }}" macos-arm64 dist
+
+      - name: Scan macOS arm64 archive
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+          dist = pathlib.Path("dist")
+          tarballs = list(dist.glob("hv-*-macos-arm64.tar.gz"))
+          assert len(tarballs) == 1, f"Expected 1 tarball, found {tarballs}"
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          hits = []
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  if p.parent.name in ("bin", "lib"):
+                      out = subprocess.check_output(["strings", str(p)], text=True, errors="replace")
+                  else:
+                      out = p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      if m:
+                          hits.append((str(p.relative_to(td)), name, m.group(0)))
+          assert len(hits) == 0, f"Scan failed: {hits}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hv-${{ inputs.version }}-macos-arm64
+          path: |
+            dist/hv-*-macos-arm64.tar.gz
+            dist/SHA256SUMS-macos-arm64.txt
+
+  package-freebsd-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, test, and package FreeBSD x86_64 archive in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.2"
+          mem: 4G
+          cpu: 4
+          prepare: |
+            pkg install -y curl gmake bash python3
+          run: |
+            set -eu
+            H_VER="0.5.1"
+            curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-freebsd-x86_64.tar.gz" -o /tmp/h.tar.gz
+            tar -xzf /tmp/h.tar.gz -C /tmp
+            export PATH="/tmp/h-${H_VER}-freebsd-x86_64/bin:$PATH"
+            hlc --version
+            gmake build HLC="/tmp/h-${H_VER}-freebsd-x86_64/bin/hlc"
+            hlc test -I . tests/hvbc_test.hln build/lib/hv_os.o
+            hlc test -I . tests/flow_test.hln
+            hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
+            ./tests/e2e_dual_plane.sh "build/bin/hvc" "/tmp/h-${H_VER}-freebsd-x86_64/bin/hlc"
+            chmod +x scripts/package-unix.sh
+            ./scripts/package-unix.sh "${{ inputs.version }}" freebsd-x86_64 dist
+
+      - name: Scan FreeBSD x86_64 archive
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+          dist = pathlib.Path("dist")
+          tarballs = list(dist.glob("hv-*-freebsd-x86_64.tar.gz"))
+          assert len(tarballs) == 1, f"Expected 1 tarball, found {tarballs}"
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          hits = []
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  if p.parent.name in ("bin", "lib"):
+                      out = subprocess.check_output(["strings", str(p)], text=True, errors="replace")
+                  else:
+                      out = p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      if m:
+                          hits.append((str(p.relative_to(td)), name, m.group(0)))
+          assert len(hits) == 0, f"Scan failed: {hits}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hv-${{ inputs.version }}-freebsd-x86_64
+          path: |
+            dist/hv-*-freebsd-x86_64.tar.gz
+            dist/SHA256SUMS-freebsd-x86_64.txt
+
+  package-windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install H toolchain (hlc.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hVer = '0.5.1'
+          $zip = Join-Path $env:TEMP "h-$hVer-windows-x86_64.zip"
+          $dest = Join-Path $env:TEMP 'h-toolchain'
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hlangdev/h-lang/releases/download/v$hVer/h-$hVer-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $hBin = Join-Path $dest "h-$hVer-windows-x86_64\bin"
+          "$hBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $hBin 'hlc.exe') --version
+
+      - name: Build, test, and package Windows x86_64 archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ inputs.version }}'
+          $pkgName = "hv-$ver-windows-x86_64"
+          $pkgDir = Join-Path (Join-Path $PWD 'dist') $pkgName
+          New-Item -ItemType Directory -Force -Path build\bin, build\lib | Out-Null
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $pkgDir 'bin'), `
+            (Join-Path $pkgDir 'share\hv-lang\runtime'), `
+            (Join-Path $pkgDir 'share\hv-lang\std'), `
+            (Join-Path $pkgDir 'share\hv-lang\lib') | Out-Null
+
+          & cl.exe /nologo /std:c11 /O2 /MT /W3 /c runtime\hv_os.c /Fo:build\lib\hv_os.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & hlc.exe -O2 -I . compiler\main.hln -o build\bin\hvc.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & hlc.exe test -I . tests\hvbc_test.hln build\lib\hv_os.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & hlc.exe test -I . tests\flow_test.hln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & hlc.exe test -I . tests\runtime_test.hln build\lib\hv_os.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item build\bin\hvc.exe (Join-Path $pkgDir 'bin\hvc.exe')
+          Copy-Item build\lib\hv_os.obj (Join-Path $pkgDir 'share\hv-lang\lib\hv_os.obj')
+          Copy-Item runtime\*.hln, runtime\*.c (Join-Path $pkgDir 'share\hv-lang\runtime\')
+          Copy-Item std\*.hln (Join-Path $pkgDir 'share\hv-lang\std\')
+          Copy-Item LICENSE, NOTICE, README.md, SPEC.md $pkgDir
+
+          $zipPath = Join-Path $PWD "dist\$pkgName.zip"
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
+
+          # Smoke-test unpacked archive outside repo checkout
+          $smokeRoot = Join-Path $env:TEMP "hv-win-smoke-$ver"
+          if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
+          Expand-Archive -Path $zipPath -DestinationPath $smokeRoot -Force
+          Push-Location $smokeRoot
+          try {
+            $env:HV_HOME = ''
+            & ".\$pkgName\bin\hvc.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "FAIL hvc.exe --version" }
+            & ".\$pkgName\bin\hvc.exe" check (Join-Path $env:GITHUB_WORKSPACE 'examples\service_guard.hlv')
+            if ($LASTEXITCODE -ne 0) { throw "FAIL hvc.exe check" }
+            & ".\$pkgName\bin\hvc.exe" build --attest (Join-Path $env:GITHUB_WORKSPACE 'examples\staged_demo.hlv') -o (Join-Path $smokeRoot 'staged_demo.exe')
+            if ($LASTEXITCODE -ne 0) { throw "FAIL hvc.exe build" }
+            & ".\$pkgName\bin\hvc.exe" inspect-bc (Join-Path $smokeRoot 'staged_demo.exe')
+            if ($LASTEXITCODE -ne 0) { throw "FAIL hvc.exe inspect-bc" }
+          } finally {
+            Pop-Location
+          }
+
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  $pkgName.zip" | Set-Content -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS-windows-x86_64.txt')
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hv-${{ inputs.version }}-windows-x86_64
+          path: |
+            dist/hv-*-windows-x86_64.zip
+            dist/SHA256SUMS-windows-x86_64.txt
