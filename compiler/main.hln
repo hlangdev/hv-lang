@@ -11,7 +11,7 @@ import "compiler/hvbc_gen" as bcg
 import "compiler/emit" as em
 
 def print_usage() -> Void
-  puts("hvc 0.4.1 — HV (\"H Vigil\") Compiler & Policy Inspector")
+  puts("hvc 0.0.1 — HV (\"H Vigil\") Compiler & Policy Inspector")
   puts("Usage:")
   puts("  hvc build <entry.hlv> [-o <bin>] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest]")
   puts("  hvc check <entry.hlv> [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]")
@@ -54,7 +54,7 @@ def main() -> I32
     return 0
   end
   if cmd == "--version" or cmd == "-V"
-    puts("hvc 0.4.1")
+    puts("hvc 0.0.1")
     return 0
   end
 

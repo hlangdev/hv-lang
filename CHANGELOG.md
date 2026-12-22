@@ -2,7 +2,7 @@
 
 All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
-## [0.4.1] - 2026-12-21
+## [0.0.1] - 2026-12-21
 
 ### Added
 - Self-hosted `hvc` compiler (`compiler/`), `@[nogc]` HVBC verifier/VM (`runtime/hv_verifier.hln`, `runtime/hv_vm.hln`), BLAKE3 (`runtime/hv_blake3.hln`), Dual-Plane Broker/Target runtime (`runtime/hv_broker.hln`, `runtime/hv_os.c`), and capability stdlib (`std/hv.hln`).
