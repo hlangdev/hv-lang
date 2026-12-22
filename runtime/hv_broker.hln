@@ -55,6 +55,7 @@ extern "C" def hv_os_net_dial_send(allow_csv: Ptr[U8], host_port: Ptr[U8], data:
 extern "C" def hv_os_env_get(name: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_env_get"
 extern "C" def hv_os_spawn_exec(prog: Ptr[U8], arg1: Ptr[U8]) -> I32 = "hv_os_spawn_exec"
 extern "C" def hv_os_random_bytes(out_buf: Ptr[U8], len: U32) -> I32 = "hv_os_random_bytes"
+extern "C" def hl_gc_init() -> Void = "hl_gc_init"
 
 @[repr(U16)]
 enum IpcOp
@@ -884,7 +885,10 @@ def hv_boot_and_run(hvbc_ptr: Ptr[U8], hvbc_len: Usize, target_main: @[nogc] Fn(
   end
 
   if pid == 0
-    # 4. Target kernel lockdown before jumping into Base-Level main().
+    # 4. Pre-initialize H GC stack bounds before kernel lockdown (seccomp denies
+    #    /proc/self/maps openat() used by pthread_getattr_np on Linux), then
+    #    apply OS kernel lockdown before jumping into Base-Level main().
+    hl_gc_init()
     if hv_os_lockdown_target() != 0
       hv_os_exit(126)
     end

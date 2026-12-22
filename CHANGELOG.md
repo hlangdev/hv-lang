@@ -2,6 +2,13 @@
 
 All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Pre-initialize H GC stack bounds (`hl_gc_init()`) in the Target child immediately after `fork()` and before `hv_os_lockdown_target()` in `runtime/hv_broker.hln`, preventing glibc `pthread_getattr_np()` from failing on `/proc/self/maps` under Linux `seccomp-bpf` during heavy GC workloads.
+- Permit strictly in-process `clone(CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)` worker threads (with zero namespace/ptrace/vfork flags, inheriting Target `seccomp-bpf` + Landlock) on Linux by returning `ENOSYS` for `clone3` and BPF-verifying `clone` flags in `runtime/hv_os.c`, while keeping `fork()`, `vfork()`, and namespace escapes denied.
+- Added E2E 8 regression test in `tests/e2e_dual_plane.sh` exercising repeated GC tree allocations inside the locked-down Target sandbox.
+
 ## [0.0.1] - 2026-12-21
 
 ### Added

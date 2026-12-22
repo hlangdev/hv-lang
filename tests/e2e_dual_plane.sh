@@ -264,5 +264,57 @@ MAKE_BIN="$(command -v gmake 2>/dev/null || echo make)"
 rm -rf /tmp/hv_e2e_install "/tmp/hv out bin"
 echo "INSTALLED_HVC_OK"
 
+echo "=== E2E 8: Heavy GC allocation inside locked-down Target (stack-bounds pre-init before seccomp) ==="
+cat > /tmp/hv_gc_e2e.hlv <<'EOF'
+import "std/hv" as hv
+
+class TreeNode
+  left: TreeNode?
+  right: TreeNode?
+  def initialize(@left: TreeNode?, @right: TreeNode?)
+  end
+end
+
+def make_tree(depth: I64) -> TreeNode
+  if depth <= 0
+    return TreeNode.new(nil, nil)
+  end
+  TreeNode.new(make_tree(depth - 1), make_tree(depth - 1))
+end
+
+def check_tree(n: TreeNode) -> I64
+  l = n.left
+  r = n.right
+  if l == nil or r == nil
+    return 1
+  end
+  1 + check_tree(l) + check_tree(r)
+end
+
+def main() -> I32
+  long_lived = make_tree(15)
+  total: I64 = 0
+  i: I64 = 0
+  while i < 8
+    tmp = make_tree(14)
+    total += check_tree(tmp)
+    i += 1
+  end
+  ll = check_tree(long_lived)
+  if ll != 65535 or total != 262136
+    puts("FAIL: gc tree mismatch ll=#{ll} total=#{total}")
+    return 30
+  end
+  puts("GC_UNDER_SANDBOX_OK")
+  0
+end
+EOF
+"$HVC" build /tmp/hv_gc_e2e.hlv -o build/gc_e2e
+for run_i in $(seq 1 10); do
+  ./build/gc_e2e | grep -q "GC_UNDER_SANDBOX_OK"
+done
+rm -f /tmp/hv_gc_e2e.hlv build/gc_e2e
+echo "GC_UNDER_SANDBOX_OK (10/10 runs)"
+
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

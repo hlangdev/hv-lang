@@ -674,6 +674,7 @@ int32_t hv_os_random_bytes(uint8_t *out_buf, uint32_t len) {
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/fs.h>
+#include <linux/sched.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -1097,11 +1098,23 @@ static int hv_apply_linux_seccomp(void) {
 #ifdef __NR_vfork
         HV_DENY_SYSCALL(__NR_vfork),
 #endif
-#ifdef __NR_clone
-        HV_DENY_SYSCALL(__NR_clone),
-#endif
 #ifdef __NR_clone3
-        HV_DENY_SYSCALL(__NR_clone3),
+        /* Force glibc/musl pthread_create() to fall back to clone() so clone flags are BPF-verified. */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
+#endif
+#ifdef __NR_clone
+        /* Permit in-process threads (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND) that inherit
+         * Target seccomp + Landlock; deny fork-style clone() and all namespace/ptrace flags. */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 8),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND), 0, 4),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_PTRACE | CLONE_UNTRACED | CLONE_VFORK)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
 #ifdef __NR_ptrace
         HV_DENY_SYSCALL(__NR_ptrace),
