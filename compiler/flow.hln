@@ -274,6 +274,24 @@ class FlowChecker
     if q1 < n and q2 < n and q2 > q1 + 1
       return imp_line.slice(q1 + 1, q2).to_string
     end
+    # Handle bare unquoted H imports: `import codec` or `import foo/bar as b`.
+    k: Usize = 0
+    while k < n and (p[k] == 32 or p[k] == 9)
+      k += 1
+    end
+    if k + 7 <= n and imp_line.slice(k, k + 7).to_string == "import "
+      k += 7
+      while k < n and (p[k] == 32 or p[k] == 9)
+        k += 1
+      end
+      s = k
+      while k < n and p[k] != 32 and p[k] != 9 and p[k] != 10 and p[k] != 13 and p[k] != 35
+        k += 1
+      end
+      if k > s
+        return imp_line.slice(s, k).to_string
+      end
+    end
     ""
   end
 

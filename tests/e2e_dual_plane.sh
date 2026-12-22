@@ -363,8 +363,12 @@ mkdir -p /tmp/hv_trans_test/sub
 cat > /tmp/hv_trans_test/sub/leaf_bad.hln <<'EOF'
 extern "C" def hidden_c_fn(x: I32) -> I32 = "abs"
 EOF
+cat > /tmp/hv_trans_test/leaf_bare.hln <<'EOF'
+extern "C" def hidden_bare_c_fn(x: I32) -> I32 = "abs"
+EOF
 cat > /tmp/hv_trans_test/mid.hln <<'EOF'
 import "sub/leaf_bad" as leaf
+import leaf_bare
 def helper() -> I32
   0
 end

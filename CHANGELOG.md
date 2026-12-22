@@ -14,6 +14,7 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 - Added `BENCHMARKS.md` with full 20-benchmark (`hbench` `01_sieve`–`20_mt_binary_trees`) comparison results for HV against C, H, and V plus isolated dual-plane boot overhead measurements.
 
 ### Fixed
+- Parse bare unquoted H imports (`import codec`, `import foo as f`) in `compiler/flow.hln` (`extract_import_path`) so transitive unannotated `extern "C"` declarations inside imported `.hln` libraries (such as `hl_zip`) cannot bypass `--policy=strict`.
 - Overflow-safe table-size bounds checks in `runtime/hv_verifier.hln` (`compute_layout`) preventing `Usize` wrap-around on malformed `ro_str_size` / table counts.
 - Recursive (cycle-safe) transitive `.hln` import FFI scanning across `.`, entry directory, and `-I` include paths in `compiler/flow.hln`.
 - Pre-initialize H GC stack bounds (`hl_gc_init()`) in the Target child immediately after `fork()` and before `hv_os_lockdown_target()` in `runtime/hv_broker.hln`, preventing glibc `pthread_getattr_np()` from failing on `/proc/self/maps` under Linux `seccomp-bpf` during heavy GC workloads.
