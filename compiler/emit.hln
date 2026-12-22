@@ -7,6 +7,7 @@
 import "std/fs" as fs
 import "std/process" as proc
 import "std/env" as env
+import "std/path" as fpath
 import "runtime/hv_types" as hvt
 import "compiler/parser" as par
 import "compiler/flow" as flw
@@ -317,15 +318,53 @@ def emit_sections_c(hvbc: Slice[U8], note: Slice[U8]) -> String
   s
 end
 
+def has_hv_runtime_root(dir: String) -> Bool
+  if dir.len == 0
+    return false
+  end
+  fs.exists("#{dir}/runtime/hv_os.c") and fs.exists("#{dir}/std/hv.hln")
+end
+
 def resolve_hv_root() -> String
   r_opt = env.get("HV_HOME")
-  if r_opt != nil and r_opt.len > 0
+  if r_opt != nil and r_opt.len > 0 and has_hv_runtime_root(r_opt)
     return r_opt
   end
-  if fs.exists("runtime/hv_os.c") and fs.exists("std/hv.hln")
+  if has_hv_runtime_root(".")
     return "."
   end
+  exe = proc.exe_path()
+  if exe.len > 0
+    bin_dir = fpath.dirname(exe)
+    parent = fpath.dirname(bin_dir)
+    installed_share = "#{parent}/share/hv-lang"
+    if has_hv_runtime_root(installed_share)
+      return installed_share
+    end
+    if has_hv_runtime_root(parent)
+      return parent
+    end
+    grandparent = fpath.dirname(parent)
+    if has_hv_runtime_root(grandparent)
+      return grandparent
+    end
+  end
+  home_opt = env.get("HOME")
+  if home_opt != nil and home_opt.len > 0
+    user_share = "#{home_opt}/.local/share/hv-lang"
+    if has_hv_runtime_root(user_share)
+      return user_share
+    end
+  end
   "."
+end
+
+def resolve_cc_bin() -> String
+  c_opt = env.get("CC")
+  if c_opt != nil and c_opt.len > 0
+    return c_opt
+  end
+  "cc"
 end
 
 def resolve_hlc_bin() -> String
@@ -341,6 +380,32 @@ def resolve_hlc_bin() -> String
     end
   end
   "hlc"
+end
+
+def run_tool_argv(prog: String, args: Array[String]) -> I32
+  r = proc.run_argv(prog, args)
+  match r
+  when .ok(code)
+    return code
+  when .err(msg)
+    proc.eputs("hvc build: #{msg}")
+    return 1
+  end
+end
+
+def cleanup_build_temps(tmp_hln: String, tmp_sec_c: String, tmp_sec_o: String, tmp_os_o: String) -> Void
+  if fs.exists(tmp_hln)
+    _ = fs.remove(tmp_hln)
+  end
+  if fs.exists(tmp_sec_c)
+    _ = fs.remove(tmp_sec_c)
+  end
+  if fs.exists(tmp_sec_o)
+    _ = fs.remove(tmp_sec_o)
+  end
+  if fs.exists(tmp_os_o)
+    _ = fs.remove(tmp_os_o)
+  end
 end
 
 def build_executable(
@@ -376,43 +441,49 @@ def build_executable(
     return 1
   end
   if !fs.write_file(tmp_sec_c, sec_c)
+    cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)
     proc.eputs("hvc build: failed to write section C source '#{tmp_sec_c}'")
     return 1
   end
 
   hv_root = resolve_hv_root()
+  cc_bin = resolve_cc_bin()
   hlc = resolve_hlc_bin()
 
-  # Compile section object and runtime OS shim object.
-  rc1 = proc.run("cc -std=c11 -O2 -fPIC -c #{tmp_sec_c} -o #{tmp_sec_o}")
+  # Compile section object via direct argv exec (no shell interpolation).
+  sec_args = ["-std=c11", "-O2", "-fPIC", "-c", tmp_sec_c, "-o", tmp_sec_o]
+  rc1 = run_tool_argv(cc_bin, sec_args)
   if rc1 != 0
+    cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)
     proc.eputs("hvc build: failed to compile .rodata.hv_bc / .note.hv sections")
     return rc1
   end
 
   os_obj = "#{hv_root}/build/lib/hv_os.o"
   if !fs.exists(os_obj)
-    rc_os = proc.run("cc -std=c11 -O2 -fPIC -c #{hv_root}/runtime/hv_os.c -o #{tmp_os_o}")
-    if rc_os != 0
-      proc.eputs("hvc build: failed to compile runtime/hv_os.c")
-      return rc_os
+    installed_os_obj = "#{hv_root}/lib/hv_os.o"
+    if fs.exists(installed_os_obj)
+      os_obj = installed_os_obj
+    else
+      os_args = ["-std=c11", "-O2", "-fPIC", "-c", "#{hv_root}/runtime/hv_os.c", "-o", tmp_os_o]
+      rc_os = run_tool_argv(cc_bin, os_args)
+      if rc_os != 0
+        cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)
+        proc.eputs("hvc build: failed to compile runtime/hv_os.c")
+        return rc_os
+      end
+      os_obj = tmp_os_o
     end
-    os_obj = tmp_os_o
   end
 
-  be_flag = "--backend llvm"
+  be_name = "llvm"
   if backend == "c11" or backend == "c"
-    be_flag = "--backend c"
+    be_name = "c"
   end
 
-  cmd = "#{hlc} #{be_flag} -O2 -I #{hv_root} #{tmp_hln} #{os_obj} #{tmp_sec_o} -o #{out_bin}"
-  rc2 = proc.run(cmd)
-  _ = fs.remove(tmp_hln)
-  _ = fs.remove(tmp_sec_c)
-  _ = fs.remove(tmp_sec_o)
-  if fs.exists(tmp_os_o)
-    _ = fs.remove(tmp_os_o)
-  end
+  hlc_args = ["--backend", be_name, "-O2", "-I", hv_root, tmp_hln, os_obj, tmp_sec_o, "-o", out_bin]
+  rc2 = run_tool_argv(hlc, hlc_args)
+  cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)
   if rc2 != 0
     proc.eputs("hvc build: hlc compilation failed (entry='#{entry_path}')")
     return rc2

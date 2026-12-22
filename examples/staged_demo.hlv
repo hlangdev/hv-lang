@@ -84,7 +84,7 @@ def run_escape_attempt() -> Result[Unit, HvErr]
 end
 
 def main() -> I32
-  # 1. Verify Target kernel sandbox blocks ambient filesystem & network syscalls.
+  # 1. Verify Target kernel sandbox blocks ambient filesystem, network, io_uring, memfd, and fork syscalls.
   open_rc = brk.hv_os_probe_ambient_open("/etc/passwd")
   if open_rc == 0
     puts("FAIL: ambient open() succeeded inside Target sandbox")
@@ -94,6 +94,21 @@ def main() -> I32
   if sock_rc == 0
     puts("FAIL: ambient socket() succeeded inside Target sandbox")
     return 11
+  end
+  uring_rc = brk.hv_os_probe_ambient_io_uring()
+  if uring_rc == 0
+    puts("FAIL: ambient io_uring_setup() succeeded inside Target sandbox")
+    return 16
+  end
+  memfd_rc = brk.hv_os_probe_ambient_memfd()
+  if memfd_rc == 0
+    puts("FAIL: ambient memfd_create() succeeded inside Target sandbox")
+    return 17
+  end
+  fork_rc = brk.hv_os_probe_ambient_fork()
+  if fork_rc == 0
+    puts("FAIL: ambient fork() succeeded inside Target sandbox")
+    return 18
   end
   puts("SANDBOX_OK")
 

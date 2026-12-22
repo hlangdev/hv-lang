@@ -21,10 +21,11 @@ test: build
 	./tests/e2e_dual_plane.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
 
 install: build
-	mkdir -p $(PREFIX)/bin $(PREFIX)/share/hlvigil/runtime $(PREFIX)/share/hlvigil/std
+	mkdir -p $(PREFIX)/bin $(PREFIX)/share/hv-lang/runtime $(PREFIX)/share/hv-lang/std $(PREFIX)/share/hv-lang/lib
 	cp $(BUILD_DIR)/bin/hvc $(PREFIX)/bin/hvc
-	cp runtime/*.hln runtime/*.c $(PREFIX)/share/hlvigil/runtime/
-	cp std/*.hln $(PREFIX)/share/hlvigil/std/
+	cp runtime/*.hln runtime/*.c $(PREFIX)/share/hv-lang/runtime/
+	cp std/*.hln $(PREFIX)/share/hv-lang/std/
+	cp $(BUILD_DIR)/lib/hv_os.o $(PREFIX)/share/hv-lang/lib/hv_os.o
 
 clean:
 	rm -rf $(BUILD_DIR)

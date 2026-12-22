@@ -1,4 +1,4 @@
-name = "hlvigil"
+name = "hv-lang"
 version = "0.4.1"
 entry = "compiler/main.hln"
 opt = 2

@@ -456,6 +456,41 @@ def find_hvbc_in_rodata(rodata: Slice[U8]) -> Array[U8]?
   nil
 end
 
+def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array[U8]?
+  if bin.len < 128 or expected_bc_hash.len < 32
+    return nil
+  end
+  i: Usize = 0
+  limit = bin.len - 128
+  while i <= limit
+    if bin[i] == 72 and bin[i + 1] == 86 and bin[i + 2] == 78 and bin[i + 3] == 84
+      ver_n = binary.get_u16_le(bin, i + 4)
+      if ver_n == 4
+        matches = true
+        k: Usize = 0
+        while k < 32
+          if bin[i + 48 + k] != expected_bc_hash[k]
+            matches = false
+            break
+          end
+          k += 1
+        end
+        if matches
+          out = Array[U8].new()
+          j: Usize = 0
+          while j < 128
+            out.push(bin[i + j])
+            j += 1
+          end
+          return out
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
 def inspect_binary_file(path: String) -> I32
   raw_res = fs.read_bytes(path)
   raw = Array[U8].new()
@@ -472,6 +507,10 @@ def inspect_binary_file(path: String) -> I32
     if ro_opt != nil
       bc_opt = find_hvbc_in_rodata(ro_opt.as_slice)
     end
+  end
+  if bc_opt == nil
+    # Mach-O (__RODATA,__hv_bc) and generic binary fallback using verified HVBC magic + BLAKE3 check.
+    bc_opt = find_hvbc_in_rodata(raw.as_slice)
   end
   if bc_opt == nil
     puts("hvc inspect-bc: section '.rodata.hv_bc' not found in '#{path}'")
@@ -544,6 +583,10 @@ def inspect_binary_file(path: String) -> I32
   end
 
   note_opt = extract_elf64_section(raw.as_slice, ".note.hv")
+  if note_opt == nil
+    actual_bc_h_scan = b3.hash(bc.as_slice)
+    note_opt = find_note_hv_in_binary(raw.as_slice, actual_bc_h_scan.as_slice)
+  end
   if note_opt != nil
     note = note_opt
     if note.len >= 128 and note[0] == 72 and note[1] == 86 and note[2] == 78 and note[3] == 84

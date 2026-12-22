@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc)
+        run: |
+          H_VER="0.5.1"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-linux-x86_64/bin" >> "$GITHUB_PATH"
+          "/tmp/h-${H_VER}-linux-x86_64/bin/hlc" --version
+
+      - name: Build hvc and OS runtime shim
+        run: make build
+
+      - name: Run unit and dual-plane E2E test suites
+        run: make test
+
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc)
+        run: |
+          H_VER="0.5.1"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-macos-arm64/bin" >> "$GITHUB_PATH"
+          "/tmp/h-${H_VER}-macos-arm64/bin/hlc" --version
+
+      - name: Build hvc and OS runtime shim
+        run: make build
+
+      - name: Run unit tests and check examples
+        run: |
+          hlc test -I . tests/hvbc_test.hln build/lib/hv_os.o
+          hlc test -I . tests/flow_test.hln
+          hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
+          ./build/bin/hvc check --explain-flow examples/service_guard.hlv
+          ./build/bin/hvc build --attest examples/staged_demo.hlv -o build/staged_demo
+          ./build/bin/hvc inspect-bc build/staged_demo

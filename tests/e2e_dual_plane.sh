@@ -106,6 +106,11 @@ for _ in $(seq 1 50); do
 done
 ECHO_PORT="$(cat /tmp/hv_echo_port)"
 
+if [ -x /usr/bin/true ]; then
+  TRUE_BIN="/usr/bin/true"
+else
+  TRUE_BIN="/bin/true"
+fi
 cat > /tmp/hv_caps_e2e.hlv <<EOF
 import "std/hv" as hv
 
@@ -181,7 +186,7 @@ def run_env_crypto_proc() -> Result[Unit, HvErr]
     if sig.len != 64
       return Result[Unit, HvErr].err(HvErr.io_error)
     end
-    ec = Process.spawn(ctx, "/bin/true", "")?
+    ec = Process.spawn(ctx, "${TRUE_BIN}", "")?
     if ec != 0
       return Result[Unit, HvErr].err(HvErr.exec_failed)
     end
@@ -245,6 +250,18 @@ if "$HVC" check /tmp/hv_imp_test/entry.hlv 2>/dev/null; then
 fi
 echo "HLN_IMPORT_FFI_GUARD_OK"
 rm -rf /tmp/hv_imp_test
+
+echo "=== E2E 7: Installed hvc works outside repo without HV_HOME (and with space in output path) ==="
+rm -rf /tmp/hv_e2e_install "/tmp/hv out bin"
+make install PREFIX=/tmp/hv_e2e_install HLC="$HLC" >/dev/null
+(
+  cd /tmp
+  env -u HV_HOME /tmp/hv_e2e_install/bin/hvc check "$OLDPWD/examples/service_guard.hlv" >/dev/null
+  env -u HV_HOME /tmp/hv_e2e_install/bin/hvc build --attest "$OLDPWD/examples/staged_demo.hlv" -o "/tmp/hv out bin"
+  env -u HV_HOME /tmp/hv_e2e_install/bin/hvc inspect-bc "/tmp/hv out bin" | grep -q "VERIFIED OK"
+)
+rm -rf /tmp/hv_e2e_install "/tmp/hv out bin"
+echo "INSTALLED_HVC_OK"
 
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

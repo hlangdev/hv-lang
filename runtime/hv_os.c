@@ -52,7 +52,23 @@
 #elif defined(__APPLE__)
 #include <sys/clonefile.h>
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
+extern void sandbox_free_error(char *errorbuf);
 #endif
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+static void hv_set_nosigpipe(int fd) {
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+    if (fd >= 0) {
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#else
+    (void)fd;
+#endif
+}
 
 #define HV_SHM_RING_BYTES (128 * 1024)
 #define HV_MAX_PATH_LEN 1024
@@ -100,6 +116,8 @@ int32_t hv_os_ipc_init(void) {
             return -1;
         }
     }
+    hv_set_nosigpipe(fds[0]);
+    hv_set_nosigpipe(fds[1]);
     void *mem = mmap(NULL, HV_SHM_RING_BYTES, PROT_READ | PROT_WRITE,
                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
@@ -172,6 +190,14 @@ int32_t hv_os_fork_target(void) {
 
 static int hv_apply_linux_landlock(void) {
 #if defined(__linux__) && defined(HV_HAVE_LANDLOCK) && defined(__NR_landlock_create_ruleset)
+    int abi = (int)syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 1) {
+        if (errno == ENOSYS || errno == EOPNOTSUPP) {
+            return 0; /* Kernel without Landlock; seccomp still enforces syscall denial. */
+        }
+        return -1;
+    }
+
     struct landlock_ruleset_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.handled_access_fs =
@@ -188,21 +214,34 @@ static int hv_apply_linux_landlock(void) {
         LANDLOCK_ACCESS_FS_MAKE_FIFO |
         LANDLOCK_ACCESS_FS_MAKE_BLOCK |
         LANDLOCK_ACCESS_FS_MAKE_SYM;
-
-    int abi = (int)syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-    if (abi < 1) {
-        return 0; /* Kernel without Landlock; seccomp still enforces syscall denial. */
+#ifdef LANDLOCK_ACCESS_FS_REFER
+    if (abi >= 2) {
+        attr.handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
     }
+#endif
+#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
+    if (abi >= 3) {
+        attr.handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+#endif
+
     int ruleset_fd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
     if (ruleset_fd < 0) {
-        return 0;
+        return -1;
     }
-    /* Add zero rules -> zero ambient filesystem authority. */
-    (void)syscall(__NR_landlock_restrict_self, ruleset_fd, 0);
+    /* Add zero rules -> zero ambient filesystem authority; fail closed on error. */
+    int rc = (int)syscall(__NR_landlock_restrict_self, ruleset_fd, 0);
     close(ruleset_fd);
+    if (rc != 0) {
+        return -1;
+    }
 #endif
     return 0;
 }
+
+#define HV_DENY_SYSCALL(nr_const) \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr_const), 0, 1), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA))
 
 static int hv_apply_linux_seccomp(void) {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -211,7 +250,8 @@ static int hv_apply_linux_seccomp(void) {
 #else
     const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
 #endif
-    /* Deny ambient filesystem, network, process-spawn, and ptrace syscalls with EPERM. */
+    /* Deny ambient filesystem, network, io_uring, process-spawn, namespace,
+     * cross-process memory, kernel-module, and ptrace syscalls with EPERM. */
     struct sock_filter filter[] = {
         /* Load architecture */
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),
@@ -219,68 +259,251 @@ static int hv_apply_linux_seccomp(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         /* Load syscall nr */
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),
+        /* Ambient filesystem open / create / mutate / mount */
 #ifdef __NR_open
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_open, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_open),
 #endif
 #ifdef __NR_openat
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_openat),
 #endif
 #ifdef __NR_openat2
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_openat2),
 #endif
 #ifdef __NR_creat
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_creat, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_creat),
 #endif
 #ifdef __NR_unlink
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_unlink, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_unlink),
 #endif
 #ifdef __NR_unlinkat
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_unlinkat, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_unlinkat),
 #endif
 #ifdef __NR_rename
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rename, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_rename),
 #endif
 #ifdef __NR_renameat
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_renameat, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_renameat),
 #endif
 #ifdef __NR_renameat2
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_renameat2, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_renameat2),
 #endif
+#ifdef __NR_link
+        HV_DENY_SYSCALL(__NR_link),
+#endif
+#ifdef __NR_linkat
+        HV_DENY_SYSCALL(__NR_linkat),
+#endif
+#ifdef __NR_symlink
+        HV_DENY_SYSCALL(__NR_symlink),
+#endif
+#ifdef __NR_symlinkat
+        HV_DENY_SYSCALL(__NR_symlinkat),
+#endif
+#ifdef __NR_mkdir
+        HV_DENY_SYSCALL(__NR_mkdir),
+#endif
+#ifdef __NR_mkdirat
+        HV_DENY_SYSCALL(__NR_mkdirat),
+#endif
+#ifdef __NR_rmdir
+        HV_DENY_SYSCALL(__NR_rmdir),
+#endif
+#ifdef __NR_chmod
+        HV_DENY_SYSCALL(__NR_chmod),
+#endif
+#ifdef __NR_fchmod
+        HV_DENY_SYSCALL(__NR_fchmod),
+#endif
+#ifdef __NR_fchmodat
+        HV_DENY_SYSCALL(__NR_fchmodat),
+#endif
+#ifdef __NR_fchmodat2
+        HV_DENY_SYSCALL(__NR_fchmodat2),
+#endif
+#ifdef __NR_chown
+        HV_DENY_SYSCALL(__NR_chown),
+#endif
+#ifdef __NR_fchown
+        HV_DENY_SYSCALL(__NR_fchown),
+#endif
+#ifdef __NR_lchown
+        HV_DENY_SYSCALL(__NR_lchown),
+#endif
+#ifdef __NR_fchownat
+        HV_DENY_SYSCALL(__NR_fchownat),
+#endif
+#ifdef __NR_truncate
+        HV_DENY_SYSCALL(__NR_truncate),
+#endif
+#ifdef __NR_mknod
+        HV_DENY_SYSCALL(__NR_mknod),
+#endif
+#ifdef __NR_mknodat
+        HV_DENY_SYSCALL(__NR_mknodat),
+#endif
+#ifdef __NR_mount
+        HV_DENY_SYSCALL(__NR_mount),
+#endif
+#ifdef __NR_umount2
+        HV_DENY_SYSCALL(__NR_umount2),
+#endif
+#ifdef __NR_pivot_root
+        HV_DENY_SYSCALL(__NR_pivot_root),
+#endif
+#ifdef __NR_chroot
+        HV_DENY_SYSCALL(__NR_chroot),
+#endif
+#ifdef __NR_chdir
+        HV_DENY_SYSCALL(__NR_chdir),
+#endif
+#ifdef __NR_fchdir
+        HV_DENY_SYSCALL(__NR_fchdir),
+#endif
+#ifdef __NR_open_by_handle_at
+        HV_DENY_SYSCALL(__NR_open_by_handle_at),
+#endif
+#ifdef __NR_name_to_handle_at
+        HV_DENY_SYSCALL(__NR_name_to_handle_at),
+#endif
+#ifdef __NR_memfd_create
+        HV_DENY_SYSCALL(__NR_memfd_create),
+#endif
+#ifdef __NR_memfd_secret
+        HV_DENY_SYSCALL(__NR_memfd_secret),
+#endif
+        /* Ambient network creation & connection */
 #ifdef __NR_socket
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_socket),
+#endif
+#ifdef __NR_socketpair
+        HV_DENY_SYSCALL(__NR_socketpair),
 #endif
 #ifdef __NR_connect
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_connect, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_connect),
 #endif
 #ifdef __NR_bind
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_bind, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_bind),
 #endif
 #ifdef __NR_listen
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_listen, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_listen),
 #endif
+#ifdef __NR_accept
+        HV_DENY_SYSCALL(__NR_accept),
+#endif
+#ifdef __NR_accept4
+        HV_DENY_SYSCALL(__NR_accept4),
+#endif
+#ifdef __NR_setsockopt
+        HV_DENY_SYSCALL(__NR_setsockopt),
+#endif
+#ifdef __NR_sendmsg
+        HV_DENY_SYSCALL(__NR_sendmsg),
+#endif
+#ifdef __NR_sendmmsg
+        HV_DENY_SYSCALL(__NR_sendmmsg),
+#endif
+        /* Async I/O & kernel escape primitives */
+#ifdef __NR_io_uring_setup
+        HV_DENY_SYSCALL(__NR_io_uring_setup),
+#endif
+#ifdef __NR_io_uring_enter
+        HV_DENY_SYSCALL(__NR_io_uring_enter),
+#endif
+#ifdef __NR_io_uring_register
+        HV_DENY_SYSCALL(__NR_io_uring_register),
+#endif
+#ifdef __NR_bpf
+        HV_DENY_SYSCALL(__NR_bpf),
+#endif
+#ifdef __NR_userfaultfd
+        HV_DENY_SYSCALL(__NR_userfaultfd),
+#endif
+#ifdef __NR_perf_event_open
+        HV_DENY_SYSCALL(__NR_perf_event_open),
+#endif
+#ifdef __NR_kexec_load
+        HV_DENY_SYSCALL(__NR_kexec_load),
+#endif
+#ifdef __NR_kexec_file_load
+        HV_DENY_SYSCALL(__NR_kexec_file_load),
+#endif
+#ifdef __NR_init_module
+        HV_DENY_SYSCALL(__NR_init_module),
+#endif
+#ifdef __NR_finit_module
+        HV_DENY_SYSCALL(__NR_finit_module),
+#endif
+#ifdef __NR_delete_module
+        HV_DENY_SYSCALL(__NR_delete_module),
+#endif
+#ifdef __NR_add_key
+        HV_DENY_SYSCALL(__NR_add_key),
+#endif
+#ifdef __NR_request_key
+        HV_DENY_SYSCALL(__NR_request_key),
+#endif
+#ifdef __NR_keyctl
+        HV_DENY_SYSCALL(__NR_keyctl),
+#endif
+        /* Process spawn, namespace, cross-process memory, signals, ptrace */
 #ifdef __NR_execve
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execve, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_execve),
 #endif
 #ifdef __NR_execveat
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execveat, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        HV_DENY_SYSCALL(__NR_execveat),
+#endif
+#ifdef __NR_fork
+        HV_DENY_SYSCALL(__NR_fork),
+#endif
+#ifdef __NR_vfork
+        HV_DENY_SYSCALL(__NR_vfork),
+#endif
+#ifdef __NR_clone
+        HV_DENY_SYSCALL(__NR_clone),
+#endif
+#ifdef __NR_clone3
+        HV_DENY_SYSCALL(__NR_clone3),
 #endif
 #ifdef __NR_ptrace
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 0, 1),
+        HV_DENY_SYSCALL(__NR_ptrace),
+#endif
+#ifdef __NR_process_vm_readv
+        HV_DENY_SYSCALL(__NR_process_vm_readv),
+#endif
+#ifdef __NR_process_vm_writev
+        HV_DENY_SYSCALL(__NR_process_vm_writev),
+#endif
+#ifdef __NR_unshare
+        HV_DENY_SYSCALL(__NR_unshare),
+#endif
+#ifdef __NR_setns
+        HV_DENY_SYSCALL(__NR_setns),
+#endif
+#ifdef __NR_pidfd_open
+        HV_DENY_SYSCALL(__NR_pidfd_open),
+#endif
+#ifdef __NR_pidfd_getfd
+        HV_DENY_SYSCALL(__NR_pidfd_getfd),
+#endif
+#ifdef __NR_pidfd_send_signal
+        HV_DENY_SYSCALL(__NR_pidfd_send_signal),
+#endif
+#ifdef __NR_kill
+        HV_DENY_SYSCALL(__NR_kill),
+#endif
+#ifdef __NR_prctl
+        HV_DENY_SYSCALL(__NR_prctl),
+#endif
+#ifdef __NR_seccomp
+        HV_DENY_SYSCALL(__NR_seccomp),
+#endif
+#ifdef __NR_sendto
+        /* Permit sendto() only with dest_addr == NULL (connected Broker IPC fd). */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[4]))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[4]) + 4)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -300,7 +523,9 @@ int32_t hv_os_lockdown_target(void) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return -1;
     }
-    (void)hv_apply_linux_landlock();
+    if (hv_apply_linux_landlock() != 0) {
+        return -1;
+    }
     if (hv_apply_linux_seccomp() != 0) {
         return -1;
     }
@@ -309,7 +534,9 @@ int32_t hv_os_lockdown_target(void) {
     cap_rights_t ipc_rights;
     cap_rights_init(&ipc_rights, CAP_READ, CAP_WRITE, CAP_EVENT, CAP_FSTAT);
     if (g_hv_ipc.target_fd >= 0) {
-        (void)cap_rights_limit(g_hv_ipc.target_fd, &ipc_rights);
+        if (cap_rights_limit(g_hv_ipc.target_fd, &ipc_rights) != 0) {
+            return -1;
+        }
     }
     if (cap_enter() != 0) {
         return -1;
@@ -318,16 +545,28 @@ int32_t hv_os_lockdown_target(void) {
 #elif defined(__APPLE__)
     char *errbuf = NULL;
     const char *profile = "(version 1)(deny default)(allow process-info-pidinfo)(allow mach-lookup)";
-    if (sandbox_init(profile, 0, &errbuf) != 0) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    int rc = sandbox_init(profile, 0, &errbuf);
+    if (errbuf != NULL) {
+        sandbox_free_error(errbuf);
+    }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+    if (rc != 0) {
         return -1;
     }
     return 0;
 #else
-    return 0;
+    /* Fail closed on platforms without Target kernel lockdown implementation. */
+    return -1;
 #endif
 }
 
-/* Direct probe helper for testing Target kernel sandbox enforcement. */
+/* Direct probe helpers for testing Target kernel sandbox enforcement. */
 int32_t hv_os_probe_ambient_open(const char *path) {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
     int fd = open(path, O_RDONLY);
@@ -347,6 +586,51 @@ int32_t hv_os_probe_ambient_socket(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
         close(fd);
+        return 0;
+    }
+    return -errno;
+#else
+    return -1;
+#endif
+}
+
+int32_t hv_os_probe_ambient_io_uring(void) {
+#if defined(__linux__) && defined(__NR_io_uring_setup)
+    uint8_t params[128];
+    memset(params, 0, sizeof(params));
+    long fd = syscall(__NR_io_uring_setup, 1, params);
+    if (fd >= 0) {
+        close((int)fd);
+        return 0;
+    }
+    return -errno;
+#else
+    return -EPERM;
+#endif
+}
+
+int32_t hv_os_probe_ambient_memfd(void) {
+#if defined(__linux__) && defined(__NR_memfd_create)
+    long fd = syscall(__NR_memfd_create, "hv_probe", 0);
+    if (fd >= 0) {
+        close((int)fd);
+        return 0;
+    }
+    return -errno;
+#else
+    return -EPERM;
+#endif
+}
+
+int32_t hv_os_probe_ambient_fork(void) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
         return 0;
     }
     return -errno;
@@ -524,7 +808,26 @@ int32_t hv_os_stage_write(
     if (sn <= 0 || (uint32_t)sn >= stage_cap) {
         return -1;
     }
-    int sfd = hv_open_beneath(dir_fd, out_stage, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int sfd = -1;
+#if defined(__APPLE__)
+    /* Attempt APFS copy-on-write clone before overwriting, ignoring errors on non-APFS. */
+    if (clonefileat(dir_fd, out_rel, dir_fd, out_stage, CLONE_NOFOLLOW) == 0) {
+        sfd = hv_open_beneath(dir_fd, out_stage, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (sfd >= 0) {
+            if (ftruncate(sfd, 0) != 0) {
+                close(sfd);
+                (void)unlinkat(dir_fd, out_stage, 0);
+                return -1;
+            }
+            (void)lseek(sfd, 0, SEEK_SET);
+        } else {
+            (void)unlinkat(dir_fd, out_stage, 0);
+        }
+    }
+#endif
+    if (sfd < 0) {
+        sfd = hv_open_beneath(dir_fd, out_stage, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    }
     if (sfd < 0) {
         return -1;
     }
@@ -689,6 +992,7 @@ int64_t hv_os_net_dial_send(
     for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
         fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (fd < 0) continue;
+        hv_set_nosigpipe(fd);
         struct timeval tv;
         tv.tv_sec = 2;
         tv.tv_usec = 0;
