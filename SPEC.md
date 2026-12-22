@@ -314,9 +314,10 @@ The Broker maintains an exponentially weighted moving estimator over inter-reque
 ### 9.1 `hvc` Command-Line Interface
 
 ```text
-hvc build <entry.hlv> [-o <bin>] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest]
+hvc build <entry.hlv> [-o <bin>] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]
 hvc check <entry.hlv> [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]
-hvc inspect-bc <binary>
+hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]
+hvc keygen [-o <keyfile>]
 ```
 
 ### 9.2 Platform Isolation & Staging Matrix
