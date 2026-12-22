@@ -2280,7 +2280,9 @@ int32_t hv_os_stage_write(
                     cloned = 1;
                     orig_size = st.st_size;
                 } else {
-                    (void)ftruncate(sfd, 0);
+                    if (ftruncate(sfd, 0) != 0) {
+                        /* best-effort reset before full fallback write */
+                    }
                     (void)lseek(sfd, 0, SEEK_SET);
                 }
             }
@@ -2429,7 +2431,10 @@ int32_t hv_os_request_live_human(uint64_t causal_id, const char *intent_label) {
             int nn = snprintf(note, sizeof(note),
                               "\n[HV BROKER] Touch FIDO2 security key for CausalAuth.live_human (cid=%llu intent=%s)...\n",
                               (unsigned long long)causal_id, intent_label ? intent_label : "");
-            if (nn > 0) (void)write(g_hv_ipc.tty_fd, note, (size_t)nn);
+            if (nn > 0) {
+                ssize_t wr = write(g_hv_ipc.tty_fd, note, (size_t)nn);
+                (void)wr;
+            }
         }
         int frc = hv_fido_hid_request_presence(g_hv_ipc.hid_fd, causal_id);
         if (frc == 0 || frc == -2) {

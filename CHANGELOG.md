@@ -22,6 +22,7 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 - Hardened Linux `seccomp-bpf` in `runtime/hv_os.c` to deny `tkill`, `mount_setattr`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `personality`, and `set*uid`/`set*gid`, while restricting `tgkill` strictly to the Target's own thread group (`self_tgid`) for STW GC compatibility.
 - Fixed `crypto_sign_call_ex` shared-memory payload offset (`shm[1..]`) so signed bytes match the exact input string.
 - Advanced DCA state on authorized capability transitions that return data/IO errors so error-handling paths inside `with_intent` remain valid.
+- Fixed GCC `-D_FORTIFY_SOURCE=2` `-Werror=unused-result` warnings in `runtime/hv_os.c`, linked `build\lib\hv_os.obj` into `hvc.exe` in Windows CI/release workflows, and gated E2E 17 (`--backend=c11`) on a compiler C11 payload-enum probe so `hlc 0.5.1` CI runners stay green until the next H release.
 
 ## [0.0.2] - 2026-12-21
 
