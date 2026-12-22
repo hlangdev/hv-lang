@@ -1,0 +1,28 @@
+# HV ("H Vigil") Wiki
+
+HV (`.hlv`) is a security-hardened userspace dialect of the **H** programming language. It keeps H's syntax, compile-time `nil` safety, LLVM and C11 backends, and `@[nogc]` memory model, then wraps application code in a kernel-partitioned Broker and Target runtime.
+
+The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the H toolchain (`hlc`). The current specification and compiler version is `0.0.1`.
+
+## Documentation Map
+
+| Page | What it covers |
+| :--- | :--- |
+| [Getting Started](Getting-Started.md) | Installing `hvc`, building from source, CLI commands, and build flags |
+| [HV vs H](HV-vs-H.md) | Differences between `.hln` and `.hlv` and when to use each |
+| [Dual-Plane and Sandbox](Dual-Plane-and-Sandbox.md) | `_hv_entry` boot steps, OS isolation matrix, and binary-safe I/O helpers |
+| [Provenance and Intents](Provenance-and-Intents.md) | `Origin` lattice, `pc_bits`, `res_bits`, `with_intent`, DCA, staged commits, and transitive FFI checks |
+| [HVBC and Policy Engine](HVBC-and-Policy-Engine.md) | `meta` blocks, loop-free bytecode, `@[nogc]` verifier rules, ABI layouts, cadence telemetry, and `CausalAuth` |
+| [Host-Worker Mode](Host-Worker-Mode.md) | Spawning isolated HV workers from plain-H multi-threaded or GPU hosts and building `--worker-entry` libraries |
+| [Using hllibs](Using-hllibs.md) | Importing `hllibs` packages with `-I`, pure-H vs ambient I/O vs `extern "C"`, and `--allow-trusted-ffi` |
+| [Benchmarks](Benchmarks.md) | Synthetic 20-benchmark comparison against C, H, and V, plus dual-plane boot latency |
+
+## Project Links
+
+- [Language Specification (`SPEC.md`)](https://github.com/hlangdev/hv-lang/blob/main/SPEC.md)
+- [Benchmarks (`BENCHMARKS.md`)](https://github.com/hlangdev/hv-lang/blob/main/BENCHMARKS.md)
+- [Changelog (`CHANGELOG.md`)](https://github.com/hlangdev/hv-lang/blob/main/CHANGELOG.md)
+- [Reference Examples (`examples/`)](https://github.com/hlangdev/hv-lang/tree/main/examples)
+- [HV Overview (`h-lang.dev/hv/`)](https://h-lang.dev/hv/)
+- [Browser Playground (`h-lang.dev/playground/?lang=hv`)](https://h-lang.dev/playground/?lang=hv)
+- [H Repository](https://github.com/hlangdev/h-lang)
