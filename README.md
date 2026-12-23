@@ -23,6 +23,9 @@
 
 `hv-lang` is the repository for **HV ("H Vigil")** (`.hlv`), a security-hardened userspace dialect of the **H** programming language ([h-lang.dev/hv/](https://h-lang.dev/hv/)).
 
+> [!NOTE]
+> AI has been used for codegen/docs throughout the project, but it is routinely audited by humans.
+
 ## HV vs H: Choosing the Right Dialect
 
 HV shares H's core syntax, static `nil` safety, native LLVM/C11 codegen, and hybrid GC + `@[nogc]` model, so hot paths inside the Target still drop down to `@[nogc]` and raw pointers just like H. The difference is the execution model and target environment:
@@ -97,9 +100,6 @@ end
 ```
 
 Inspect quantitative provenance flow with `hvc check --explain-flow examples/service_guard.hlv`, build a dual-plane binary with `hvc build --attest examples/staged_demo.hlv -o build/staged_demo`, and inspect embedded bytecode with `hvc inspect-bc build/staged_demo`.
-
-> [!NOTE]
-> AI was used throughout this project, but audited, especially in code review.
 
 ## Install
 
