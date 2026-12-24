@@ -21,6 +21,7 @@ def test_abi_struct_sizes() -> Void
   t.assert_eq(sizeof[hvt.DcaEdge](), 16, "DcaEdge size")
   t.assert_eq(sizeof[hvt.HandlerEntry](), 16, "HandlerEntry size")
   t.assert_eq(sizeof[hvt.NoteHv](), 192, "NoteHv size")
+  t.assert_eq(sizeof[hvt.FsStatInfo](), 24, "FsStatInfo size")
   t.assert_eq(sizeof[brk.IpcReq](), 48, "IpcReq size")
   t.assert_eq(sizeof[brk.IpcResp](), 32, "IpcResp size")
 end
@@ -290,4 +291,95 @@ def test_ed25519_rfc8032_and_aead_roundtrip() -> Void
   t.assert(out_pt.as_slice.to_string == pt, "AEAD plaintext matches")
   tag[15] = tag[15] ^ 0x80
   t.assert(!cry.aead_open_raw(seed.as_slice, nonce.as_slice, aad, ct.as_slice, tag.as_slice, out_pt.as_slice), "tampered AEAD tag rejected")
+end
+
+def test_dca_edge_flags_and_step_dca_ex() -> Void
+  fl = hvt.pack_dca_edge_flags(true, false, true, hvt.Origin.ai_output, 768, 1024)
+  t.assert_eq(hvt.dca_flags_origin(fl).to_u8, hvt.Origin.ai_output.to_u8, "unpacked origin")
+  t.assert_eq(hvt.dca_flags_pc_floor_q8(fl), 768, "unpacked pc_bits floor")
+  t.assert_eq(hvt.dca_flags_res_floor_q8(fl), 1024, "unpacked res_bits floor")
+  t.assert((fl & hvt.dca_edge_flag_pc_exceeded()) != 0, "pc_exceeded flag set")
+  t.assert((fl & hvt.dca_edge_flag_res_exceeded()) == 0, "res_exceeded flag clear")
+  t.assert((fl & hvt.dca_edge_flag_live_human()) != 0, "live_human flag set")
+
+  b = bcg.HvbcBuilder.new(1)
+  e = hvt.DcaEdge.zero()
+  e.intent_id = 1
+  e.state_current = 0
+  e.call_site_id = 42
+  e.cap_kind = hvt.Cap.fs_write.to_u16
+  e.state_next = 1
+  e.flags = fl
+  b.add_edge(e)
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img.as_slice, &layout).to_u16, hvt.VerifyErr.ok.to_u16, "DCA image verifies")
+
+  nxt: U16 = 0
+  got_flags: U32 = 0
+  ok1 = brk.step_dca_ex(img.as_slice, &layout, 1, 0, 42, hvt.Cap.fs_write.to_u16, &nxt, &got_flags)
+  t.assert(ok1, "step_dca_ex matches edge")
+  t.assert_eq(nxt, 1, "step_dca_ex advances state")
+  t.assert_eq(got_flags, fl, "step_dca_ex returns exact packed DcaEdge.flags")
+
+  nxt2: U16 = 0
+  bad_flags: U32 = 999
+  ok2 = brk.step_dca_ex(img.as_slice, &layout, 1, 0, 99, hvt.Cap.fs_write.to_u16, &nxt2, &bad_flags)
+  t.assert(!ok2, "step_dca_ex rejects wrong site_id")
+end
+
+def test_macho_and_coff_init_ctor_scanners() -> Void
+  # Minimal 64-bit LE Mach-O object with 1 LC_SEGMENT_64 (0x19) and 1 __mod_init_func section
+  macho = Array[U8].new()
+  i: Usize = 0
+  while i < 32 + 72 + 80
+    macho.push(0)
+    i += 1
+  end
+  # Magic 0xFEEDFACF (LE: CF FA ED FE), ncmds=1 at +16, sizeofcmds=152 at +20
+  macho[0] = 0xCF
+  macho[1] = 0xFA
+  macho[2] = 0xED
+  macho[3] = 0xFE
+  macho[16] = 1
+  macho[20] = 152
+  # LC_SEGMENT_64 at offset 32: cmd=0x19, cmdsize=152 (72+80), nsects=1 at +64 (offset 32+64=96)
+  macho[32] = 0x19
+  macho[36] = 152
+  macho[96] = 1
+  # Section_64 header at offset 104: sectname="__mod_init_func", size=8 at +40 (144)
+  sname = "__mod_init_func"
+  sp = sname.cstr
+  j: Usize = 0
+  while j < sname.len
+    macho[104 + j] = sp[j]
+    j += 1
+  end
+  macho[144] = 8
+  t.assert_eq(bcg.find_obj_init_ctor_any(macho.as_slice), "__mod_init_func", "Mach-O __mod_init_func detected")
+  macho[144] = 0
+  t.assert_eq(bcg.find_obj_init_ctor_any(macho.as_slice), "", "zero-size Mach-O __mod_init_func ignored")
+
+  # Minimal x86_64 COFF object (machine=0x8664, nsects=1) with non-empty .CRT$XCU section
+  coff = Array[U8].new()
+  i = 0
+  while i < 20 + 40
+    coff.push(0)
+    i += 1
+  end
+  coff[0] = 0x64
+  coff[1] = 0x86
+  coff[2] = 1
+  cname = ".CRT$XCU"
+  cp = cname.cstr
+  j = 0
+  while j < cname.len
+    coff[20 + j] = cp[j]
+    j += 1
+  end
+  # SizeOfRawData at section +16 (offset 36)
+  coff[36] = 8
+  t.assert_eq(bcg.find_obj_init_ctor_any(coff.as_slice), ".CRT$XCU", "COFF .CRT$XCU detected")
+  coff[36] = 0
+  t.assert_eq(bcg.find_obj_init_ctor_any(coff.as_slice), "", "zero-size COFF .CRT$XCU ignored")
 end

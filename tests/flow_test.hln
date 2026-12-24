@@ -5,6 +5,10 @@
 # Q8.8 pc_bits, opaque res_bits, @[sanitizer], and ambient capability rules).
 
 import "std/test" as t
+import "std/binary" as binary
+import "runtime/hv_types" as hvt
+import "runtime/hv_verifier" as ver
+import "runtime/hv_vm" as vm
 import "compiler/parser" as par
 import "compiler/flow" as flw
 
@@ -148,4 +152,123 @@ def test_nested_call_provenance_and_ambient_caps() -> Void
   ok_nested_san = "@[sanitizer]\ndef clean(raw: String~ai_output) -> String~trusted\n  raw.declassify_trusted\nend\ndef ok_nest(raw: String~ai_output) -> Result[Unit, HvErr]\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.immediate, path_prefix: \"/tmp/\") do |ctx|\n    Fs.write(ctx, \"/tmp/a\", clean(raw))?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
   r_ok = check_src(ok_nested_san, true, false)
   t.assert_eq(r_ok.errors.len, 0, "nested sanitizer call inside Fs.write succeeds")
+end
+
+def test_branch_cloned_env_and_match_arm_provenance() -> Void
+  # Else branch assigning a trusted literal must NOT erase ai_output taint from then branch.
+  if_join_bad = "@[max_branch_bits(2)]\ndef branch_leak(cond: Bool, ai: String~ai_output) -> String~trusted\n  out = \"safe\"\n  if cond\n    out = ai\n  else\n    out = \"still_safe\"\n  end\n  return out\nend\n"
+  r_if = check_src(if_join_bad, true, false)
+  t.assert(r_if.errors.len > 0, "branch-cloned env join preserves taint across if/else")
+
+  # x = match ... must join arm tail provenance into x.
+  match_assign_bad = "@[max_branch_bits(2)]\ndef match_leak(k: I32, ai: String~ai_output) -> String~trusted\n  out = match k\n  when 1\n    ai\n  else\n    \"safe\"\n  end\n  return out\nend\n"
+  r_ma = check_src(match_assign_bad, true, false)
+  t.assert(r_ma.errors.len > 0, "match-expression assignment propagates arm taint")
+
+  # Trusted match arm assignment with no taint succeeds.
+  match_assign_ok = "def match_ok(k: I32) -> String~trusted\n  out = match k\n  when 1\n    \"a\"\n  else\n    \"b\"\n  end\n  return out\nend\n"
+  r_mok = check_src(match_assign_ok, true, false)
+  t.assert_eq(r_mok.errors.len, 0, "trusted match-expression assignment succeeds")
+end
+
+def test_interp_compound_unless_and_per_arg_narrowing() -> Void
+  # String interpolation "#{ai}" propagates taint into result variable.
+  interp_bad = "def interp_leak(ai: String~ai_output) -> String~trusted\n  s = \"prefix=\#{ai}\"\n  return s\nend\n"
+  r_in = check_src(interp_bad, true, false)
+  t.assert(r_in.errors.len > 0, "string interpolation propagates taint")
+
+  # Compound assignment += propagates taint into lhs.
+  comp_bad = "def comp_leak(ai: String~ai_output) -> String~trusted\n  s = \"ok\"\n  s += ai\n  return s\nend\n"
+  r_ca = check_src(comp_bad, true, false)
+  t.assert(r_ca.errors.len > 0, "compound assignment propagates taint")
+
+  # Untrusted unless condition charges 1.0 branch bit.
+  unless_bad = "@[max_branch_bits(0)]\ndef unless_leak(flag: Bool~ai_output) -> Result[Unit, HvErr]\n  unless flag\n    with_intent(label: \"r\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |ctx|\n      _ = Fs.read(ctx, \"/tmp/a\")?\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_un = check_src(unless_bad, true, false)
+  t.assert(r_un.errors.len > 0, "untrusted unless charges 1.0 branch bit")
+
+  # Per-argument implicit narrowing rejected (passing ~ai_output to ~trusted param).
+  arg_bad = "def sink_trusted(s: String~trusted) -> I32\n  s.len.to_i32\nend\ndef caller_bad(ai: String~ai_output) -> I32\n  sink_trusted(ai)\nend\n"
+  r_ab = check_src(arg_bad, true, false)
+  t.assert(r_ab.errors.len > 0, "per-argument implicit narrowing rejected")
+
+  # Typed local implicit narrowing rejected (x: String~trusted = ai).
+  loc_bad = "def local_bad(ai: String~ai_output) -> I32\n  clean: String~trusted = ai\n  clean.len.to_i32\nend\n"
+  r_lb = check_src(loc_bad, true, false)
+  t.assert(r_lb.errors.len > 0, "typed-local implicit narrowing rejected")
+
+  # Hex/bin/oct/char literals and with_arena parse and typecheck cleanly.
+  lit_ok = "def lit_fn() -> I64\n  a = 0xFF_00\n  b = 0b1010_0101\n  c = 0o755\n  d = 'A'\n  with_arena(4096) do |ar|\n    a += 1\n  end\n  a + b + c + d\nend\n"
+  r_lit = check_src(lit_ok, true, false)
+  t.assert_eq(r_lit.errors.len, 0, "hex/bin/oct/char literals and with_arena succeed")
+end
+
+def test_loop_fixed_point_and_dca_loop_edge() -> Void
+  # Multi-step taint transfer across loop iterations (a -> b -> c) must reach fixed point.
+  loop_fp_bad = "def fp_leak(ai: String~ai_output) -> String~trusted\n  a = \"safe\"\n  b = \"safe\"\n  c = \"safe\"\n  i: I64 = 0\n  while i < 4\n    c = b\n    b = a\n    a = ai\n    i += 1\n  end\n  return c\nend\n"
+  r_fp = check_src(loop_fp_bad, true, false)
+  t.assert(r_fp.errors.len > 0, "loop fixed-point propagates taint across multiple iterations")
+
+  # Trusted loop inside with_intent emits loop-back DCA edges so Broker accepts repeated calls.
+  loop_dca = "def multi_read() -> Result[Unit, HvErr]\n  with_intent(label: \"loop_r\", caps: [Cap.fs_read], path_prefix: \"/tmp/\", max_ops: 3) do |ctx|\n    i: I64 = 0\n    while i < 3\n      _ = Fs.read(ctx, \"/tmp/a\")?\n      i += 1\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_ld = check_src(loop_dca, true, false)
+  t.assert_eq(r_ld.errors.len, 0, "trusted loop inside with_intent checks cleanly")
+  layout = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(r_ld.hvbc_bytes.as_slice, &layout).to_u16, hvt.VerifyErr.ok.to_u16, "loop DCA HVBC verifies")
+  # Verify both forward (state 0 -> 1) and loop-back (state 1 -> 1) edges exist in DCA table.
+  saw_fwd = false
+  saw_back = false
+  ei: Usize = 0
+  while ei < layout.header.dca_count.to_usize
+    base = layout.dca_off + ei * 16
+    st = binary.get_u16_le(r_ld.hvbc_bytes.as_slice, base + 4)
+    nx = binary.get_u16_le(r_ld.hvbc_bytes.as_slice, base + 10)
+    if st == 0 and nx > 0
+      saw_fwd = true
+    end
+    if st > 0 and nx == st
+      saw_back = true
+    end
+    ei += 1
+  end
+  t.assert(saw_fwd, "first loop iteration DCA edge exists")
+  t.assert(saw_back, "loop-back DCA edge exists for repeated iterations")
+end
+
+def test_meta_compiler_hardening() -> Void
+  # Unknown event field must fail compilation (never silently load r0).
+  bad_field = "meta BadField\n  on Event.pre_commit(cid, bytes) do |ev|\n    if ev.nonexistent > 0\n      return Action.revoke(ev.cid, reason: \"bad\")\n    end\n  end\nend\n"
+  r_bf = check_src(bad_field, true, false)
+  t.assert(r_bf.errors.len > 0, "unknown meta event field rejected")
+
+  # Duplicate event handler for the same EventKind must fail compilation.
+  dup_ev = "meta DupEv\n  on Event.pre_commit(cid) do |ev|\n    return Action.allow()\n  end\n  on Event.pre_commit(cid) do |ev|\n    return Action.abort(\"dup\")\n  end\nend\n"
+  r_de = check_src(dup_ev, true, false)
+  t.assert(r_de.errors.len > 0, "duplicate meta event handler rejected")
+
+  # Complex meta handler using elsif, parens, unary not, and +, -, * arithmetic compiles and runs accurately.
+  rich_meta = "meta RichWarden\n  on Event.ipc_burst(cid, jitter_ms, rate_hz) do |ev|\n    if not (ev.rate_hz < 100) and (ev.rate_hz + 20) >= 200\n      return Action.revoke(ev.cid, reason: \"too fast\")\n    elsif (ev.rate_hz - 10) >= 90\n      return Action.throttle(50)\n    else\n      return Action.allow()\n    end\n  end\nend\n"
+  r_rm = check_src(rich_meta, true, false)
+  t.assert_eq(r_rm.errors.len, 0, "rich meta handler compiles cleanly")
+  layout = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(r_rm.hvbc_bytes.as_slice, &layout).to_u16, hvt.VerifyErr.ok.to_u16, "rich meta HVBC verifies")
+
+  ev_big = vm.VmEventRegs.zero()
+  ev_big.regs[0] = 7
+  ev_big.regs[2] = 180
+  a_big = vm.dispatch_event(r_rm.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_big)
+  t.assert_eq(a_big.kind.to_u8, hvt.ActionKind.revoke.to_u8, "ev.rate_hz=180 triggers revoke branch")
+
+  ev_mid = vm.VmEventRegs.zero()
+  ev_mid.regs[0] = 7
+  ev_mid.regs[2] = 120
+  a_mid = vm.dispatch_event(r_rm.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_mid)
+  t.assert_eq(a_mid.kind.to_u8, hvt.ActionKind.throttle.to_u8, "ev.rate_hz=120 triggers elsif throttle branch")
+  t.assert_eq(a_mid.param_u64, 50, "throttle param is 50")
+
+  ev_sm = vm.VmEventRegs.zero()
+  ev_sm.regs[0] = 7
+  ev_sm.regs[2] = 40
+  a_sm = vm.dispatch_event(r_rm.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_sm)
+  t.assert_eq(a_sm.kind.to_u8, hvt.ActionKind.allow.to_u8, "ev.rate_hz=40 triggers else allow branch")
 end

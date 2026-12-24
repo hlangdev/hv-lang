@@ -57,6 +57,10 @@ def emit_cap_call_expr(cs: par.FlowCallSite) -> String
     return "hv.fs_read_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.read_bytes" and cs.args_raw.len >= 2
     return "hv.fs_read_bytes_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Fs.stat" and cs.args_raw.len >= 2
+    return "hv.fs_stat_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Fs.list_dir" and cs.args_raw.len >= 2
+    return "hv.fs_list_dir_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.write" and cs.args_raw.len >= 3
     return "hv.fs_write_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.write_bytes" and cs.args_raw.len >= 3
@@ -85,6 +89,53 @@ def emit_cap_call_expr(cs: par.FlowCallSite) -> String
     return "hv.process_spawn_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   end
   ""
+end
+
+def replace_first_substr(hay: String, needle: String, repl: String) -> String
+  if needle.len == 0 or needle.len > hay.len
+    return hay
+  end
+  hp = hay.cstr
+  np = needle.cstr
+  limit = hay.len - needle.len
+  i: Usize = 0
+  while i <= limit
+    matched = true
+    j: Usize = 0
+    while j < needle.len
+      if hp[i + j] != np[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      pre = hay.slice(0, i).to_string
+      post = hay.slice(i + needle.len, hay.len).to_string
+      return "#{pre}#{repl}#{post}"
+    end
+    i += 1
+  end
+  hay
+end
+
+def rewrite_nested_cap_calls(raw_expr: String, calls: Array[par.FlowCallSite]) -> String
+  out = raw_expr
+  ci: Usize = 0
+  while ci < calls.len
+    c = calls[ci]
+    if c.nested_calls.len > 0
+      out = rewrite_nested_cap_calls(out, c.nested_calls)
+    end
+    if c.is_cap and c.raw_text.len > 0
+      rew = emit_cap_call_expr(c)
+      if rew.len > 0
+        out = replace_first_substr(out, c.raw_text, rew)
+      end
+    end
+    ci += 1
+  end
+  out
 end
 
 def emit_stmts(
@@ -119,8 +170,18 @@ def emit_stmts(
         if rewritten.len > 0
           rhs = rewritten
         end
+      elsif cs != nil and cs.callee == "commit_intent" and cs.args_raw.len >= 1
+        qm_c = ""
+        if cs.has_qmark
+          qm_c = "?"
+        end
+        rhs = "hv.hv_commit_intent(#{cs.args_raw[0]})#{qm_c}"
+      elsif st.nested_calls.len > 0
+        rhs = rewrite_nested_cap_calls(rhs, st.nested_calls)
       end
-      if st.target_type.len > 0
+      if st.is_compound_assign
+        out.push("#{ind}#{st.target_var} #{st.compound_op} #{rhs}\n")
+      elsif st.target_type.len > 0
         out.push("#{ind}#{st.target_var}: #{st.target_type} = #{rhs}\n")
       else
         out.push("#{ind}#{st.target_var} = #{rhs}\n")
@@ -140,6 +201,8 @@ def emit_stmts(
           if rewritten2.len > 0
             rhs = rewritten2
           end
+        elsif st.nested_calls.len > 0
+          rhs = rewrite_nested_cap_calls(rhs, st.nested_calls)
         end
         out.push("#{ind}#{rhs}\n")
       end
@@ -151,29 +214,48 @@ def emit_stmts(
         if rewritten3.len > 0
           rhs = rewritten3
         end
+      elsif st.nested_calls.len > 0
+        rhs = rewrite_nested_cap_calls(rhs, st.nested_calls)
       end
       out.push("#{ind}return #{rhs}\n")
     elsif st.kind == par.FlowStmtKind.if_stmt
-      out.push("#{ind}if #{st.cond_raw}\n")
+      cond = rewrite_nested_cap_calls(st.cond_raw, st.nested_calls)
+      out.push("#{ind}if #{cond}\n")
       emit_stmts(out, st.body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
       if st.else_body.len > 0
         out.push("#{ind}else\n")
         emit_stmts(out, st.else_body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
       end
       out.push("#{ind}end\n")
+    elsif st.kind == par.FlowStmtKind.unless_stmt
+      cond_u = rewrite_nested_cap_calls(st.cond_raw, st.nested_calls)
+      out.push("#{ind}unless #{cond_u}\n")
+      emit_stmts(out, st.body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
+      if st.else_body.len > 0
+        out.push("#{ind}else\n")
+        emit_stmts(out, st.else_body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
+      end
+      out.push("#{ind}end\n")
+    elsif st.kind == par.FlowStmtKind.arena_stmt
+      out.push("#{ind}with_arena(#{st.cond_raw}) do |#{st.for_var}|\n")
+      emit_stmts(out, st.body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
+      out.push("#{ind}end\n")
     elsif st.kind == par.FlowStmtKind.while_stmt
-      out.push("#{ind}while #{st.cond_raw}\n")
+      cond_w = rewrite_nested_cap_calls(st.cond_raw, st.nested_calls)
+      out.push("#{ind}while #{cond_w}\n")
       emit_stmts(out, st.body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
       out.push("#{ind}end\n")
     elsif st.kind == par.FlowStmtKind.for_stmt
-      out.push("#{ind}for #{st.for_var} in #{st.cond_raw}\n")
+      cond_f = rewrite_nested_cap_calls(st.cond_raw, st.nested_calls)
+      out.push("#{ind}for #{st.for_var} in #{cond_f}\n")
       emit_stmts(out, st.body, depth + 1, in_sanitizer, func_name, active_ctx_var, ret_type)
       out.push("#{ind}end\n")
     elsif st.kind == par.FlowStmtKind.match_stmt
+      scr = rewrite_nested_cap_calls(st.scrutinee_raw, st.nested_calls)
       if st.target_var.len > 0
-        out.push("#{ind}#{st.target_var} = match #{st.scrutinee_raw}\n")
+        out.push("#{ind}#{st.target_var} = match #{scr}\n")
       else
-        out.push("#{ind}match #{st.scrutinee_raw}\n")
+        out.push("#{ind}match #{scr}\n")
       end
       ai: Usize = 0
       while ai < st.arms.len
@@ -213,16 +295,20 @@ def emit_stmts(
   end
 end
 
-def emit_target_hln_opts(prog: par.HvProgram, worker_prefix: String) -> String
+def emit_target_hln_opts_ex(prog: par.HvProgram, worker_prefix: String, use_precompiled_rt: Bool) -> String
   out = Array[String].new()
   out.push("# Generated by hvc (HV -> Target .hln)\n")
   out.push("import \"std/result\" as result\n")
   out.push("import \"runtime/hv_types\" as hvt\n")
-  out.push("import \"runtime/hv_broker\" as brk\n")
+  out.push("import \"runtime/hv_ipc\" as brk\n")
+  if !use_precompiled_rt
+    out.push("import \"runtime/hv_broker\" as _hv_brk_full\n")
+  end
   out.push("import \"std/hv\" as hv\n")
   out.push("type Result[T, E] = result.Result[T, E]\n")
   out.push("type HvErr = hvt.HvErr\n")
   out.push("type Unit = hvt.Unit\n")
+  out.push("type FsStatInfo = hvt.FsStatInfo\n")
   out.push("type Origin = hvt.Origin\n")
   out.push("type Cap = hvt.Cap\n")
   out.push("type EffectMode = hvt.EffectMode\n")
@@ -303,17 +389,21 @@ def emit_target_hln_opts(prog: par.HvProgram, worker_prefix: String) -> String
   end
 
   if has_main
+    boot_mod = "brk"
+    if !use_precompiled_rt
+      boot_mod = "_hv_brk_full"
+    end
     out.push("\nextern \"C\" def __hv_target_main_c() -> I32 = \"#{tmain_sym}\"\n")
     if worker_prefix.len > 0
       out.push("\n@[export(\"#{worker_prefix}_run\")]\n")
       out.push("@[nogc]\n")
       out.push("def #{worker_prefix}_run() -> I32\n")
-      out.push("  brk.hv_boot_and_run_with_note(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), &__hv_target_main_c)\n")
+      out.push("  #{boot_mod}.hv_boot_and_run_with_note(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), &__hv_target_main_c)\n")
       out.push("end\n")
     else
       out.push("\n@[nogc]\n")
       out.push("def main() -> I32\n")
-      out.push("  brk.hv_boot_and_run_with_note(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), &__hv_target_main_c)\n")
+      out.push("  #{boot_mod}.hv_boot_and_run_with_note(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), &__hv_target_main_c)\n")
       out.push("end\n")
     end
   end
@@ -337,6 +427,10 @@ def emit_target_hln_opts(prog: par.HvProgram, worker_prefix: String) -> String
     oi += 1
   end
   buf.as_slice.to_string
+end
+
+def emit_target_hln_opts(prog: par.HvProgram, worker_prefix: String) -> String
+  emit_target_hln_opts_ex(prog, worker_prefix, false)
 end
 
 def emit_target_hln(prog: par.HvProgram) -> String
@@ -670,7 +764,35 @@ def build_executable_full(
   end
   note = bcg.build_note_hv_signed(src.slice(0, src.len), fres.imported_files, fres.hvbc_bytes.as_slice, pflags, ffi_p, attested, seed)
 
-  gen_hln = emit_target_hln_opts(prog, worker_prefix)
+  hv_root = resolve_hv_root()
+  cc_bin = resolve_cc_bin()
+  hlc = resolve_hlc_bin()
+  msvc = is_msvc_cc(cc_bin)
+
+  be_name = "llvm"
+  if backend == "c11" or backend == "c"
+    be_name = "c"
+  end
+
+  # Locate precompiled @[nogc] HV runtime static archive (libhv_runtime.a / hv_runtime.lib)
+  # to avoid recompiling Broker/verifier/VM/BLAKE3/Ed25519 on every LLVM build.
+  rt_lib = ""
+  if be_name == "llvm"
+    rt_name = "libhv_runtime.a"
+    if is_windows_host()
+      rt_name = "hv_runtime.lib"
+    end
+    rt_cand1 = "#{hv_root}/build/lib/#{rt_name}"
+    rt_cand2 = "#{hv_root}/lib/#{rt_name}"
+    if fs.exists(rt_cand1)
+      rt_lib = rt_cand1
+    elsif fs.exists(rt_cand2)
+      rt_lib = rt_cand2
+    end
+  end
+  use_precompiled_rt = (rt_lib.len > 0)
+
+  gen_hln = emit_target_hln_opts_ex(prog, worker_prefix, use_precompiled_rt)
   sec_c = emit_sections_c_opts(fres.hvbc_bytes.as_slice, note.as_slice, worker_prefix)
 
   pid = proc.pid()
@@ -693,11 +815,6 @@ def build_executable_full(
     proc.eputs("hvc build: failed to write section C source '#{tmp_sec_c}'")
     return 1
   end
-
-  hv_root = resolve_hv_root()
-  cc_bin = resolve_cc_bin()
-  hlc = resolve_hlc_bin()
-  msvc = is_msvc_cc(cc_bin)
 
   # Compile section object via direct argv exec (no shell interpolation).
   sec_args = ["-std=c11", "-O2", "-fPIC", "-c", tmp_sec_c, "-o", tmp_sec_o]
@@ -731,11 +848,6 @@ def build_executable_full(
     end
   end
 
-  be_name = "llvm"
-  if backend == "c11" or backend == "c"
-    be_name = "c"
-  end
-
   opt_flag = "-O2"
   if opt_level == "0" or opt_level == "1" or opt_level == "2" or opt_level == "3"
     opt_flag = "-O#{opt_level}"
@@ -761,6 +873,9 @@ def build_executable_full(
     ii += 1
   end
   hlc_args.push(tmp_hln)
+  if use_precompiled_rt
+    hlc_args.push(rt_lib)
+  end
   hlc_args.push(os_obj)
   hlc_args.push(tmp_sec_o)
   oi: Usize = 0

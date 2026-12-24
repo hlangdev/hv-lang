@@ -142,6 +142,19 @@ struct Unit
   tag: U8
 end
 
+# 24-byte stat metadata returned by Broker-scoped Fs.stat (Cap.fs_read).
+@[repr(C)]
+struct FsStatInfo
+  size: U64
+  mtime_sec: I64
+  mode: U32
+  is_dir: U8
+  is_file: U8
+  pad0: U16
+end
+
+static_assert(sizeof[FsStatInfo]() == 24, "FsStatInfo must be 24 bytes")
+
 # 64-byte aligned, exact 64-byte Causal Ledger record.
 @[repr(C)]
 @[align(64)]
@@ -280,4 +293,84 @@ end
 @[nogc]
 def encode_ri16(op: HvbcOp, dst: U8, imm16: U16) -> U32
   (op.to_u8.to_u32 << 24) | (dst.to_u32 << 16) | imm16.to_u32
+end
+
+# Compiler-verified DcaEdge.flags (U32) layout:
+#   bit  0      : pc_bits exceeds sink budget (force Event.branch_budget_exceeded)
+#   bit  1      : res_bits exceeds sink budget (force Event.residual_exceeded)
+#   bit  2      : enclosing @[auth(CausalAuth.live_human)] requirement
+#   bits 3..5   : static minimum Origin floor (0..4)
+#   bits 8..19  : static pc_bits floor (saturating pc_q8 >> 4, 0xFFF = unbounded)
+#   bits 20..31 : static res_bits floor (saturating res_q8 >> 4, 0xFFF = unbounded)
+@[nogc]
+def dca_edge_flag_pc_exceeded() -> U32
+  1
+end
+
+@[nogc]
+def dca_edge_flag_res_exceeded() -> U32
+  2
+end
+
+@[nogc]
+def dca_edge_flag_live_human() -> U32
+  4
+end
+
+@[nogc]
+def pack_dca_edge_flags(
+  pc_exceeded: Bool,
+  res_exceeded: Bool,
+  live_human: Bool,
+  orig: Origin,
+  pc_q8: U16,
+  res_q8: U16
+) -> U32
+  f: U32 = 0
+  if pc_exceeded
+    f = f | 1
+  end
+  if res_exceeded
+    f = f | 2
+  end
+  if live_human
+    f = f | 4
+  end
+  f = f | ((orig.to_u8.to_u32 & 0x7) << 3)
+  pc4: U32 = (pc_q8.to_u32 >> 4) & 0xFFF
+  if pc_q8 == 0xFFFF
+    pc4 = 0xFFF
+  end
+  res4: U32 = (res_q8.to_u32 >> 4) & 0xFFF
+  if res_q8 == 0xFFFF
+    res4 = 0xFFF
+  end
+  f | (pc4 << 8) | (res4 << 20)
+end
+
+@[nogc]
+def dca_flags_origin(flags: U32) -> Origin
+  raw = ((flags >> 3) & 0x7).to_u8
+  if raw > Origin.net_untrusted.to_u8
+    return Origin.net_untrusted
+  end
+  Origin.from_raw(raw)
+end
+
+@[nogc]
+def dca_flags_pc_floor_q8(flags: U32) -> U16
+  raw = (flags >> 8) & 0xFFF
+  if raw == 0xFFF
+    return 0xFFFF
+  end
+  (raw << 4).to_u16
+end
+
+@[nogc]
+def dca_flags_res_floor_q8(flags: U32) -> U16
+  raw = (flags >> 20) & 0xFFF
+  if raw == 0xFFF
+    return 0xFFFF
+  end
+  (raw << 4).to_u16
 end

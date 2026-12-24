@@ -4,8 +4,24 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Precompiled `@[nogc]` runtime static archive (`libhv_runtime.a` on Unix, `hv_runtime.lib` on Windows) built with `--symbol-prefix _hvrt_` and linked automatically by `hvc build` on `--backend=llvm` (falling back to source compilation for `--backend=c11` or when the archive is absent), avoiding recompilation of the Broker, HVBC verifier/VM, BLAKE3, and Ed25519/AEAD on every build.
+- Optional Broker-only causal ledger audit streaming via `HV_LEDGER_OUT=<path>` (`HVLG\x04\x00\x00\x00` header followed by exact 64-byte `LedgerEntry` records), flushing on ring buffer fill (256 entries) and Broker exit so long-running intents never silently drop records.
+- Broker-scoped `Fs.stat` (returning 24-byte `@[repr(C)] FsStatInfo`) and `Fs.list_dir` (returning `Array[String]`) under `Cap.fs_read` (`runtime/hv_types.hln`, `runtime/hv_ipc.hln`, `runtime/hv_os.c`, `runtime/hv_broker.hln`, `std/hv.hln`, `compiler/`).
+- Machine-readable diagnostics and provenance flow reporting via `hvc check --format=json` (`compiler/main.hln`, `compiler/flow.hln`).
+- Mach-O 64-bit (`__mod_init_func`, `__mod_term_func`) and COFF (`.CRT$XC*`) static-constructor scanners under `--policy=strict` alongside ELF64 `.init_array` checks, plus non-ELF tampered `.note.hv` fallback detection in `hvc inspect-bc` (`compiler/hvbc_gen.hln`).
+- Expanded unit, dual-plane E2E (`E2E 21`–`E2E 25`), and Linux adversarial security (`[8/10]`–`[10/10]`) test coverage across `tests/hvbc_test.hln`, `tests/flow_test.hln`, `tests/e2e_dual_plane.sh`, and `tests/adversarial_sandbox.sh`.
+
 ### Changed
+- Replaced the Linux Target `seccomp-bpf` denylist with a default-deny syscall allowlist (mirroring FreeBSD Capsicum semantics while preserving in-process `clone(CLONE_VM|CLONE_THREAD|CLONE_SIGHAND)`, self-thread-group `tgkill`, and connected-socket `sendto` for H's STW GC and IPC), tightened macOS Seatbelt `(target self)` rules without blanket `mach-lookup`, and switched Windows `CreateRestrictedToken` to fail closed on error (`runtime/hv_os.c`).
 - Replaced the HV logo (`logo.png`) and social preview card (`assets/og-preview.png`) with the transparent blue geometric `HV` monogram and matching cobalt-navy palette.
+
+### Fixed
+- Eliminated the Target confused-deputy trust boundary on provenance metadata by packing compiler-verified `Origin` floors, `pc_bits`/`res_bits` floors, budget-exceeded bits, and `live_human` requirements into `DcaEdge.flags` and enforcing them authoritatively in the Broker (`runtime/hv_types.hln`, `compiler/flow.hln`, `runtime/hv_broker.hln`).
+- Implemented deferred staged `Fs.delete`, read-your-own-writes inside `EffectMode.staged` (`Fs.read` sees staged writes and errors on staged deletes before commit), expanded staged slots from 16 to 32 per intent (`448 KiB` static Broker arena), and ensured DCA state advances uniformly on `path_escape`/`io_error` across all `fs_*` handlers (`runtime/hv_broker.hln`, `runtime/hv_os.c`).
+- Hardened POSIX path traversal across Linux, FreeBSD, and macOS with component-by-component `O_NOFOLLOW | O_DIRECTORY` parent-FD walks (`hv_resolve_parent_beneath`) and added intermediate reparse-point checks on Windows (`runtime/hv_os.c`), plus set `FD_CLOEXEC` on Broker IPC descriptors and explicit FD closing in `hv_os_spawn_exec` so `Process.spawn` children cannot inherit the Broker socket.
+- Fixed provenance soundness and HV syntax coverage in `compiler/lexer.hln`, `compiler/parser.hln`, `compiler/flow.hln`, and `compiler/emit.hln`: branch-cloned environment lattice joins across `if`/`unless`/`match`, `x = match ...` arm tail provenance propagation, 4-pass loop fixed-point taint stabilization with loop-back DCA edges, `"#{...}"` string interpolation taint/call tracking, compound assignments (`+=`, etc.), `unless`, `with_arena`, hex/binary/octal/char literals, per-argument and typed-local implicit narrowing rejection, nested capability call lowering, and `commit_intent(ctx)` assignment lowering.
+- Hardened the `meta` policy compiler in `compiler/parser.hln` and `compiler/flow.hln` to reject unknown event fields and duplicate handlers, support `elsif`, parentheses, unary `not`/`!`, and `+`/`-`/`*` arithmetic, and prevent scratch register clobbering across nested expressions.
 
 ## [0.0.3] - 2026-12-22
 

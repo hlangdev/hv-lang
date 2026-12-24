@@ -34,7 +34,7 @@ case "$OUT_DIR" in
   *) OUT_DIR="$REPO_ROOT/$OUT_DIR" ;;
 esac
 
-if [ ! -x "$BUILD_DIR/bin/hvc" ] || [ ! -f "$BUILD_DIR/lib/hv_os.o" ]; then
+if [ ! -x "$BUILD_DIR/bin/hvc" ] || [ ! -f "$BUILD_DIR/lib/hv_os.o" ] || [ ! -f "$BUILD_DIR/lib/libhv_runtime.a" ]; then
   echo "error: build artifacts missing in $BUILD_DIR (run 'make build' first)" >&2
   exit 1
 fi
@@ -51,6 +51,7 @@ chmod +x "$PKG_DIR/bin/hvc"
 cp "$REPO_ROOT"/runtime/*.hln "$REPO_ROOT"/runtime/*.c "$REPO_ROOT"/runtime/*.h "$PKG_DIR/share/hv-lang/runtime/"
 cp "$REPO_ROOT"/std/*.hln "$PKG_DIR/share/hv-lang/std/"
 cp "$BUILD_DIR/lib/hv_os.o" "$PKG_DIR/share/hv-lang/lib/hv_os.o"
+cp "$BUILD_DIR/lib/libhv_runtime.a" "$PKG_DIR/share/hv-lang/lib/libhv_runtime.a"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/SPEC.md" "$PKG_DIR/"
 
 mkdir -p "$OUT_DIR"

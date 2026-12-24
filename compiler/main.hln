@@ -15,7 +15,7 @@ def print_usage() -> Void
   puts("hvc 0.0.3 — HV (\"H Vigil\") Compiler & Policy Inspector")
   puts("Usage:")
   puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]")
-  puts("  hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]")
+  puts("  hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]")
   puts("  hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]")
   puts("  hvc keygen [-o <keyfile>]")
 end
@@ -143,6 +143,7 @@ def main() -> I32
   policy_strict = true
   allow_trusted_ffi = false
   explain_flow = false
+  json_format = false
   attested = false
   attest_key_path = ""
   worker_prefix = ""
@@ -180,6 +181,9 @@ def main() -> I32
       i += 1
     elsif a == "--explain-flow"
       explain_flow = true
+      i += 1
+    elsif a == "--format=json"
+      json_format = true
       i += 1
     elsif a == "--allow-trusted-ffi"
       allow_trusted_ffi = true
@@ -241,6 +245,10 @@ def main() -> I32
 
   prog = par.parse_source(src)
   if prog.errors.len > 0
+    if cmd == "check" and json_format
+      flw.print_check_json(entry, prog.errors, nil)
+      return 1
+    end
     ei: Usize = 0
     while ei < prog.errors.len
       proc.eputs("#{entry}: parse error: #{prog.errors[ei]}")
@@ -255,6 +263,13 @@ def main() -> I32
   end
 
   fres = flw.analyze_program_with_paths(prog, policy_strict, allow_trusted_ffi, include_dirs)
+  if cmd == "check" and json_format
+    flw.print_check_json(entry, prog.errors, fres)
+    if fres.errors.len > 0
+      return 1
+    end
+    return 0
+  end
   if explain_flow
     flw.print_explain_flow(fres)
   end

@@ -1153,5 +1153,327 @@ assert d[4096:] == b"D" * 2048
 rm -rf /tmp/hv_e2e20
 echo "COW_DELTA_AND_SHRINK_VERIFIED_OK"
 
+echo "=== E2E 21: Staged Fs.delete (commit, crash rollback, revoke) & read-your-own-writes ==="
+rm -rf /tmp/hv_e2e21
+mkdir -p /tmp/hv_e2e21/scope
+printf "keep_me\n" > /tmp/hv_e2e21/scope/a.txt
+printf "delete_me\n" > /tmp/hv_e2e21/scope/b.txt
+printf "revoke_me\n" > /tmp/hv_e2e21/scope/c.txt
+cat > /tmp/hv_e2e21/stage_ops.hlv <<'EOF'
+import "std/hv" as hv
+
+meta StageWarden
+  on Event.pre_commit(cid, intent_id) do |ev|
+    if ev.intent_id == 2
+      return Action.revoke(ev.cid, reason: "staged revoke test")
+    end
+    return Action.allow()
+  end
+end
+
+def run_stage_ops() -> Result[Unit, HvErr]
+  # 1. Read-your-own-writes in staged mode + staged Fs.delete committed
+  with_intent(
+    label: "ryow_and_del",
+    caps: [Cap.fs_read, Cap.fs_write, Cap.fs_delete],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e21/scope/",
+    max_ops: 6,
+    max_entropy_delta: 4.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write(ctx, "/tmp/hv_e2e21/scope/a.txt", "updated_in_stage")?
+    seen = Fs.read(ctx, "/tmp/hv_e2e21/scope/a.txt")?
+    if seen != "updated_in_stage"
+      puts("FAIL: RYOW read saw '#{seen}'")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    Fs.delete(ctx, "/tmp/hv_e2e21/scope/b.txt")?
+    r_del = Fs.read(ctx, "/tmp/hv_e2e21/scope/b.txt")
+    match r_del
+    when .ok(_)
+      puts("FAIL: read of staged-deleted file unexpectedly succeeded")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    when .err(_)
+    end
+    commit_intent(ctx)?
+  end
+
+  # 2. Revoked staged Fs.delete must NOT delete c.txt
+  big = Array[U8].new()
+  i: Usize = 0
+  while i < 1200
+    big.push(65)
+    i += 1
+  end
+  with_intent(
+    label: "revoked_del",
+    caps: [Cap.fs_write, Cap.fs_delete],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e21/scope/",
+    max_ops: 3,
+    max_entropy_delta: 4.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    _ = Fs.write_bytes(ctx, "/tmp/hv_e2e21/scope/a.txt", big.as_slice)
+    _ = Fs.delete(ctx, "/tmp/hv_e2e21/scope/c.txt")
+    cr = commit_intent(ctx)
+    match cr
+    when .ok(_)
+      puts("FAIL: expected pre_commit revocation")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    when .err(e)
+      if e != HvErr.revoked
+        puts("FAIL: expected HvErr.revoked, got #{e.to_u16}")
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = run_stage_ops()
+  match r
+  when .ok(_)
+    puts("STAGED_DELETE_AND_RYOW_OK")
+    0
+  when .err(e)
+    puts("FAIL: run_stage_ops err=#{e.to_u16}")
+    140
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e21/stage_ops.hlv -o /tmp/hv_e2e21/stage_ops
+/tmp/hv_e2e21/stage_ops | grep -q "STAGED_DELETE_AND_RYOW_OK"
+if [ "$(cat /tmp/hv_e2e21/scope/a.txt)" != "updated_in_stage" ]; then
+  echo "FAIL: a.txt content mismatch after staged commit/revoke"
+  exit 1
+fi
+if [ -e /tmp/hv_e2e21/scope/b.txt ]; then
+  echo "FAIL: b.txt was NOT deleted after staged commit"
+  exit 1
+fi
+if [ ! -f /tmp/hv_e2e21/scope/c.txt ]; then
+  echo "FAIL: c.txt was deleted despite pre_commit revocation!"
+  exit 1
+fi
+rm -rf /tmp/hv_e2e21
+
+echo "=== E2E 22: Fs.stat and Fs.list_dir under Cap.fs_read (including symlink block) ==="
+rm -rf /tmp/hv_e2e22
+mkdir -p /tmp/hv_e2e22/scope/subdir
+printf "hello_stat!" > /tmp/hv_e2e22/scope/alpha.txt
+printf "outside" > /tmp/hv_e2e22/secret.txt
+ln -s /tmp/hv_e2e22/secret.txt /tmp/hv_e2e22/scope/link_out
+cat > /tmp/hv_e2e22/stat_list.hlv <<'EOF'
+import "std/hv" as hv
+
+def run_stat_list() -> Result[Unit, HvErr]
+  with_intent(
+    label: "inspect_fs",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e22/scope/",
+    max_ops: 5,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    st_f = Fs.stat(ctx, "/tmp/hv_e2e22/scope/alpha.txt")?
+    if st_f.size != 11 or st_f.is_dir != 0 or st_f.mtime_sec <= 0
+      puts("FAIL: bad file stat size=#{st_f.size} dir=#{st_f.is_dir} mtime=#{st_f.mtime_sec}")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    st_d = Fs.stat(ctx, "/tmp/hv_e2e22/scope/subdir")?
+    if st_d.is_dir != 1
+      puts("FAIL: expected subdir is_dir=1")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    names = Fs.list_dir(ctx, "/tmp/hv_e2e22/scope")?
+    saw_alpha = false
+    saw_sub = false
+    i: Usize = 0
+    while i < names.len
+      if names[i] == "alpha.txt"
+        saw_alpha = true
+      elsif names[i] == "subdir"
+        saw_sub = true
+      end
+      i += 1
+    end
+    if !saw_alpha or !saw_sub
+      puts("FAIL: list_dir missing entries (len=#{names.len})")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    r_sym = Fs.stat(ctx, "/tmp/hv_e2e22/scope/link_out")
+    match r_sym
+    when .ok(_)
+      puts("FAIL: Fs.stat followed symlink outside scope")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    when .err(e)
+      if e != HvErr.path_escape
+        puts("FAIL: expected HvErr.path_escape for symlink stat, got #{e.to_u16}")
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = run_stat_list()
+  match r
+  when .ok(_)
+    puts("FS_STAT_AND_LIST_DIR_OK")
+    0
+  when .err(e)
+    puts("FAIL: run_stat_list err=#{e.to_u16}")
+    150
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e22/stat_list.hlv -o /tmp/hv_e2e22/stat_list
+/tmp/hv_e2e22/stat_list | grep -q "FS_STAT_AND_LIST_DIR_OK"
+rm -rf /tmp/hv_e2e22
+
+echo "=== E2E 23: Nested cap call lowering, unless, compound assign, and loop DCA ==="
+rm -rf /tmp/hv_e2e23
+mkdir -p /tmp/hv_e2e23/scope
+printf "line" > /tmp/hv_e2e23/scope/item.txt
+cat > /tmp/hv_e2e23/loop_nest.hlv <<'EOF'
+import "std/hv" as hv
+
+def run_loop_nest() -> Result[Unit, HvErr]
+  total = ""
+  flag = false
+  with_intent(
+    label: "loop_nest",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e23/scope/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    unless flag
+      i: I64 = 0
+      while i < 3
+        total += Fs.read(ctx, "/tmp/hv_e2e23/scope/item.txt")? + ":"
+        i += 1
+      end
+    end
+  end
+  if total != "line:line:line:"
+    puts("FAIL: unexpected total='#{total}'")
+    return Result[Unit, HvErr].err(HvErr.io_error)
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = run_loop_nest()
+  match r
+  when .ok(_)
+    puts("NESTED_CAP_AND_LOOP_DCA_OK")
+    0
+  when .err(e)
+    puts("FAIL: run_loop_nest err=#{e.to_u16}")
+    160
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e23/loop_nest.hlv -o /tmp/hv_e2e23/loop_nest
+/tmp/hv_e2e23/loop_nest | grep -q "NESTED_CAP_AND_LOOP_DCA_OK"
+rm -rf /tmp/hv_e2e23
+
+echo "=== E2E 24: HV_LEDGER_OUT streaming causal ledger audit file ==="
+rm -rf /tmp/hv_e2e24
+mkdir -p /tmp/hv_e2e24/scope
+printf "ok" > /tmp/hv_e2e24/scope/f.txt
+cat > /tmp/hv_e2e24/ledger_e2e.hlv <<'EOF'
+import "std/hv" as hv
+
+def run_ledger_loop() -> Result[Unit, HvErr]
+  with_intent(
+    label: "ledger_loop",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e24/scope/",
+    max_ops: 265,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    i: I64 = 0
+    while i < 260
+      _ = Fs.read(ctx, "/tmp/hv_e2e24/scope/f.txt")?
+      i += 1
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = run_ledger_loop()
+  match r
+  when .ok(_)
+    puts("LEDGER_STREAM_OK")
+    0
+  when .err(e)
+    puts("FAIL: run_ledger_loop err=#{e.to_u16}")
+    170
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e24/ledger_e2e.hlv -o /tmp/hv_e2e24/ledger_e2e
+HV_LEDGER_OUT=/tmp/hv_e2e24/audit.hvlg /tmp/hv_e2e24/ledger_e2e | grep -q "LEDGER_STREAM_OK"
+python3 - <<'PY'
+import struct
+data = open("/tmp/hv_e2e24/audit.hvlg", "rb").read()
+assert data[:8] == b"HVLG\x04\x00\x00\x00", f"bad header {data[:8]!r}"
+body = data[8:]
+assert len(body) % 64 == 0, f"unaligned body {len(body)}"
+count = len(body) // 64
+assert count >= 260, f"expected >=260 flushed LedgerEntry records (past 256 cap), got {count}"
+cid0 = struct.unpack_from("<Q", body, 0)[0]
+cid_last = struct.unpack_from("<Q", body, (count - 1) * 64)[0]
+h0 = body[32:64]
+h_last = body[(count - 1) * 64 + 32 : count * 64]
+assert cid_last > cid0 and cid_last >= 260, f"bad causal_id chain {cid0} -> {cid_last}"
+assert h0 != b"\x00" * 32 and h_last != b"\x00" * 32, "expected non-zero BLAKE3 payload hashes"
+PY
+rm -rf /tmp/hv_e2e24
+echo "HV_LEDGER_OUT_VERIFIED_OK"
+
+echo "=== E2E 25: hvc check --format=json ==="
+rm -rf /tmp/hv_e2e25
+mkdir -p /tmp/hv_e2e25
+"$HVC" check --format=json examples/service_guard.hlv > /tmp/hv_e2e25/ok.json
+python3 - <<'PY'
+import json
+obj = json.load(open("/tmp/hv_e2e25/ok.json"))
+assert obj["ok"] is True, obj
+assert obj["hvbc_bytes"] > 0, obj
+assert isinstance(obj["sinks"], list) and len(obj["sinks"]) >= 2, obj
+assert obj["diagnostics"] == [], obj
+PY
+cat > /tmp/hv_e2e25/bad.hlv <<'EOF'
+def leak(x: String~ai_output) -> String~trusted
+  return x
+end
+EOF
+set +e
+"$HVC" check --format=json /tmp/hv_e2e25/bad.hlv > /tmp/hv_e2e25/bad.json
+BAD_RC=$?
+set -e
+if [ "$BAD_RC" -eq 0 ]; then
+  echo "FAIL: expected non-zero exit from hvc check --format=json on invalid file"
+  exit 1
+fi
+python3 - <<'PY'
+import json
+obj = json.load(open("/tmp/hv_e2e25/bad.json"))
+assert obj["ok"] is False, obj
+assert len(obj["diagnostics"]) >= 1, obj
+PY
+rm -rf /tmp/hv_e2e25
+echo "CHECK_JSON_OK"
+
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

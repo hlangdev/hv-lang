@@ -283,6 +283,9 @@ jobs:
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /c runtime\hv_os.c /Fo:build\lib\hv_os.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          & hlc.exe --static-lib --no-gc --symbol-prefix _hvrt_ -O2 -I . runtime\hv_broker.hln -o build\lib\hv_runtime.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           & hlc.exe -O2 -I . compiler\main.hln build\lib\hv_os.obj -o build\bin\hvc.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -295,6 +298,7 @@ jobs:
 
           Copy-Item build\bin\hvc.exe (Join-Path $pkgDir 'bin\hvc.exe')
           Copy-Item build\lib\hv_os.obj (Join-Path $pkgDir 'share\hv-lang\lib\hv_os.obj')
+          Copy-Item build\lib\hv_runtime.lib (Join-Path $pkgDir 'share\hv-lang\lib\hv_runtime.lib')
           Copy-Item runtime\*.hln, runtime\*.c, runtime\*.h (Join-Path $pkgDir 'share\hv-lang\runtime\')
           Copy-Item std\*.hln (Join-Path $pkgDir 'share\hv-lang\std\')
           Copy-Item LICENSE, NOTICE, README.md, SPEC.md $pkgDir

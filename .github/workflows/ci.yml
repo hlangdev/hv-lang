@@ -85,6 +85,9 @@ jobs:
           & cl.exe /nologo /std:c11 /O2 /MT /W3 /c runtime\hv_os.c /Fo:build\lib\hv_os.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          & hlc.exe --static-lib --no-gc --symbol-prefix _hvrt_ -O2 -I . runtime\hv_broker.hln -o build\lib\hv_runtime.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           & hlc.exe -O2 -I . compiler\main.hln build\lib\hv_os.obj -o build\bin\hvc.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -83,11 +83,23 @@ int main(void) {
         if (syscall(__NR_tgkill, getpid(), syscall(__NR_gettid), 0) != 0) escaped |= (1 << 9);
 #endif
 
+#ifdef __NR_shmget
+        if (syscall(__NR_shmget, 0x1337, 4096, 0600 | 01000) >= 0) escaped |= (1 << 10);
+#endif
+#ifdef __NR_inotify_init1
+        long ifd = syscall(__NR_inotify_init1, 0);
+        if (ifd >= 0) { close((int)ifd); escaped |= (1 << 11); }
+#endif
+#ifdef __NR_readlinkat
+        char rlbuf[64];
+        if (syscall(__NR_readlinkat, AT_FDCWD, "/proc/self/exe", rlbuf, sizeof(rlbuf)) >= 0) escaped |= (1 << 12);
+#endif
+
         if (escaped != 0) {
             fprintf(stderr, "FAIL: hostile C escaped! mask=0x%x\n", escaped);
             _exit(50);
         }
-        printf("PASS [1/7] Hostile C inside Target: open, socket, io_uring, memfd, fork, execve, kill, cross-tgkill, ptrace ALL BLOCKED (self-tgkill OK)\n");
+        printf("PASS [1/10] Hostile C inside Target: default-deny seccomp allowlist blocked open, socket, io_uring, memfd, fork, execve, kill, cross-tgkill, ptrace, shmget, inotify, readlinkat (self-tgkill OK)\n");
         fflush(stdout);
         _exit(0);
     }
@@ -176,7 +188,7 @@ def main() -> I32
   match r_sym
   when .err(e)
     if e == HvErr.path_escape
-      puts("PASS [2/7] Symlink escape inside path_prefix BLOCKED (HvErr.path_escape)")
+      puts("PASS [2/10] Symlink escape inside path_prefix BLOCKED (HvErr.path_escape)")
     else
       puts("FAIL: symlink escape err=#{e.to_u16}")
       return 11
@@ -190,7 +202,7 @@ def main() -> I32
   match r_ran
   when .err(e)
     if e == HvErr.revoked
-      puts("PASS [3/7] High-entropy write REVOKED in-flight (HvErr.revoked)")
+      puts("PASS [3/10] High-entropy write REVOKED in-flight (HvErr.revoked)")
     else
       puts("FAIL: ransomware err=#{e.to_u16}")
       return 13
@@ -204,7 +216,7 @@ def main() -> I32
   match r_hum
   when .err(e)
     if e == HvErr.auth_unavailable
-      puts("PASS [4/7] Headless CausalAuth.live_human FAILED CLOSED (HvErr.auth_unavailable)")
+      puts("PASS [4/10] Headless CausalAuth.live_human FAILED CLOSED (HvErr.auth_unavailable)")
     else
       puts("FAIL: live_human err=#{e.to_u16}")
       return 15
@@ -267,7 +279,7 @@ if ls -A "$WORK/scope" | grep -q '^\.hv_stage\.'; then
   echo "FAIL: shadow file was NOT cleaned up after Target crash!"
   exit 1
 fi
-echo "PASS [5/7] Target crash mid-staged-write AUTO-ROLLED BACK"
+echo "PASS [5/10] Target crash mid-staged-write AUTO-ROLLED BACK"
 
 # 6. Tamper 1 bit in .rodata.hv_bc -> _hv_entry aborts with exit 126
 cp "$WORK/redteam_bin" "$WORK/tampered_bin"
@@ -289,7 +301,7 @@ if [ "$TAMP_RC" -ne 126 ]; then
   echo "FAIL: tampered .rodata.hv_bc binary exited with $TAMP_RC (expected 126)"
   exit 1
 fi
-echo "PASS [6/7] 1-bit tamper in .rodata.hv_bc CAUGHT AT BOOT (exit=126)"
+echo "PASS [6/10] 1-bit tamper in .rodata.hv_bc CAUGHT AT BOOT (exit=126)"
 
 # 7. Compile-time provenance / laundering / FFI guard checks
 cat > "$WORK/bad_loop.hlv" <<'EOF'
@@ -345,5 +357,215 @@ for f in bad_loop.hlv bad_opaque.hlv bad_ambient.hlv; do
     exit 1
   fi
 done
-echo "PASS [7/7] Compile-time attacks REJECTED (untrusted loop, opaque overflow, ambient cap)"
-echo "ALL 7/7 ADVERSARIAL SECURITY TESTS PASSED"
+echo "PASS [7/10] Compile-time attacks REJECTED (untrusted loop, opaque overflow, ambient cap)"
+
+# 8. Confused-deputy forged IpcReq attack: hostile Target sends zeroed pc_bits/flags/max_pc
+#    on an edge whose compiler-embedded DcaEdge.flags records pc_exceeded -> Broker enforces HVBC flags!
+cat > "$WORK/forged_ipc.hlv" <<EOF
+import "std/hv" as hv
+
+meta ForgeWarden
+  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|
+    return Action.revoke(ev.cid, reason: "broker enforced DcaEdge.flags")
+  end
+end
+
+@[max_branch_bits(0)]
+def forged_sink(flag: Bool~ai_output) -> Result[Unit, HvErr]
+  if flag
+    with_intent(
+      label: "forge_test",
+      caps: [Cap.fs_read],
+      mode: EffectMode.immediate,
+      path_prefix: "$WORK/scope/",
+      max_ops: 2,
+      auth: CausalAuth.delegated
+    ) do |ctx|
+      # Legitimate lowered call is site_id=1 inside intent_id=1.
+      # Send a forged raw IPC request lying that pc_bits=0, max_pc=65535, flags=0!
+      req = brk.IpcReq.zero()
+      req.op = brk.IpcOp.fs_read.to_u16
+      req.call_site_id = 1
+      req.intent_id = ctx.intent_id
+      req.origin = 0
+      req.pc_bits_q8 = 0
+      req.res_bits_q8 = 0
+      req.max_res_q8 = 65535
+      req.max_pc_q8 = 65535
+      req.flags = 0
+      path_s = "$WORK/scope/config.ini"
+      shm = brk.hv_os_shm_ptr()
+      pp = path_s.cstr
+      pi: Usize = 0
+      while pi < path_s.len
+        shm[pi] = pp[pi]
+        pi += 1
+      end
+      shm[path_s.len] = 0
+      req.path_len = path_s.len.to_u32
+      resp = brk.IpcResp.zero()
+      if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
+        return Result[Unit, HvErr].err(HvErr.ipc_error)
+      end
+      if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+        return Result[Unit, HvErr].err(HvErr.ipc_error)
+      end
+      if resp.err_code != HvErr.revoked.to_u16
+        puts("FAIL: forged IpcReq bypassed Broker! err_code=#{resp.err_code}")
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Keep real site_id=1 in AST so compiler emits DcaEdge with pc_exceeded flag.
+      if false
+        _ = Fs.read(ctx, "$WORK/scope/config.ini")?
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = forged_sink(true)
+  match r
+  when .ok(_)
+    puts("PASS [8/10] Forged IpcReq (zeroed pc_bits/flags) CAUGHT BY BROKER DcaEdge.flags")
+    0
+  when .err(e)
+    puts("FAIL: forged_sink err=#{e.to_u16}")
+    21
+  end
+end
+EOF
+"$HVC" build --policy=audit "$WORK/forged_ipc.hlv" -o "$WORK/forged_ipc_bin"
+"$WORK/forged_ipc_bin" | grep -q "PASS \[8/10\]"
+echo "PASS [8/10] Forged IpcReq (zeroed pc_bits/flags) CAUGHT BY BROKER DcaEdge.flags"
+
+# 9. Broker IPC socket FD must NOT leak into subprocesses spawned via Cap.process_spawn
+cat > "$WORK/check_fds.sh" <<'EOF'
+#!/bin/sh
+for fd in /proc/self/fd/*; do
+  n="${fd##*/}"
+  case "$n" in
+    0|1|2) ;;
+    *)
+      t="$(readlink "$fd" 2>/dev/null || true)"
+      case "$t" in
+        socket:*)
+          echo "LEAKED_SOCKET_FD=$n ($t)"
+          exit 99
+          ;;
+      esac
+      ;;
+  esac
+done
+echo "NO_BROKER_FD_LEAK"
+EOF
+chmod +x "$WORK/check_fds.sh"
+cat > "$WORK/fd_leak.hlv" <<EOF
+import "std/hv" as hv
+
+def run_fd_leak() -> Result[Unit, HvErr]
+  with_intent(
+    label: "spawn_fd_check",
+    caps: [Cap.process_spawn],
+    mode: EffectMode.immediate,
+    max_ops: 1,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    rc = Process.spawn(ctx, "/bin/sh", "$WORK/check_fds.sh")?
+    if rc != 0
+      puts("FAIL: child exited #{rc} (leaked Broker socket FD)")
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  r = run_fd_leak()
+  match r
+  when .ok(_)
+    0
+  when .err(e)
+    puts("FAIL: fd_leak err=#{e.to_u16}")
+    31
+  end
+end
+EOF
+"$HVC" build "$WORK/fd_leak.hlv" -o "$WORK/fd_leak_bin"
+"$WORK/fd_leak_bin"
+echo "PASS [9/10] Process.spawn child inherits ZERO Broker socket FDs (FD_CLOEXEC)"
+
+# 10. Intermediate subdirectory symlink escape blocked across read/write/stat/list_dir/delete
+mkdir -p "$WORK/outside"
+printf "TOP_SECRET\n" > "$WORK/outside/secret.txt"
+ln -s "$WORK/outside" "$WORK/scope/sub_link"
+cat > "$WORK/sub_symlink.hlv" <<EOF
+import "std/hv" as hv
+
+def main() -> I32
+  with_intent(
+    label: "sub_sym_test",
+    caps: [Cap.fs_read, Cap.fs_write, Cap.fs_delete],
+    mode: EffectMode.staged,
+    path_prefix: "$WORK/scope/",
+    max_ops: 6,
+    max_entropy_delta: 4.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    r1 = Fs.read(ctx, "$WORK/scope/sub_link/secret.txt")
+    match r1
+    when .ok(_)
+      return 41
+    when .err(e)
+      if e != HvErr.path_escape
+        return 42
+      end
+    end
+    r2 = Fs.write(ctx, "$WORK/scope/sub_link/pwn.txt", "pwned")
+    match r2
+    when .ok(_)
+      return 43
+    when .err(e)
+      if e != HvErr.path_escape
+        return 44
+      end
+    end
+    r3 = Fs.stat(ctx, "$WORK/scope/sub_link/secret.txt")
+    match r3
+    when .ok(_)
+      return 45
+    when .err(e)
+      if e != HvErr.path_escape
+        return 46
+      end
+    end
+    r4 = Fs.list_dir(ctx, "$WORK/scope/sub_link")
+    match r4
+    when .ok(_)
+      return 47
+    when .err(e)
+      if e != HvErr.path_escape
+        return 48
+      end
+    end
+    r5 = Fs.delete(ctx, "$WORK/scope/sub_link/secret.txt")
+    match r5
+    when .ok(_)
+      return 49
+    when .err(e)
+      if e != HvErr.path_escape
+        return 50
+      end
+    end
+  end
+  0
+end
+EOF
+"$HVC" build "$WORK/sub_symlink.hlv" -o "$WORK/sub_symlink_bin"
+"$WORK/sub_symlink_bin"
+if [ -e "$WORK/outside/pwn.txt" ] || [ ! -f "$WORK/outside/secret.txt" ]; then
+  echo "FAIL: intermediate symlink modified outside directory!"
+  exit 1
+fi
+echo "PASS [10/10] Intermediate directory symlink escape BLOCKED across read/write/stat/list_dir/delete"
+echo "ALL 10/10 ADVERSARIAL SECURITY TESTS PASSED"

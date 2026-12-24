@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Lightweight Target-side IPC types and C-ABI runtime declarations.
+# Separating these from runtime/hv_broker.hln allows Target binaries to link
+# against the precompiled @[nogc] libhv_runtime.a without recompiling the
+# Broker supervisor, HVBC verifier/VM, BLAKE3, or Ed25519/AEAD modules.
+
+extern "C" def hv_os_monotonic_ns() -> U64 = "hv_os_monotonic_ns"
+extern "C" def hv_os_sleep_ms(ms: U32) -> Void = "hv_os_sleep_ms"
+extern "C" def hv_os_ipc_init() -> I32 = "hv_os_ipc_init"
+extern "C" def hv_os_shm_ptr() -> Ptr[U8] = "hv_os_shm_ptr"
+extern "C" def hv_os_shm_size() -> U64 = "hv_os_shm_size"
+extern "C" def hv_os_fork_target() -> I32 = "hv_os_fork_target"
+extern "C" def hv_os_lockdown_target() -> I32 = "hv_os_lockdown_target"
+extern "C" def hv_os_target_send(buf: Ptr[U8], len: U32) -> I32 = "hv_os_target_send"
+extern "C" def hv_os_target_recv(buf: Ptr[U8], len: U32) -> I32 = "hv_os_target_recv"
+extern "C" def hv_os_broker_recv(buf: Ptr[U8], len: U32) -> I32 = "hv_os_broker_recv"
+extern "C" def hv_os_broker_send(buf: Ptr[U8], len: U32) -> I32 = "hv_os_broker_send"
+extern "C" def hv_os_kill_target() -> Void = "hv_os_kill_target"
+extern "C" def hv_os_wait_target() -> I32 = "hv_os_wait_target"
+extern "C" def hv_os_exit(code: I32) -> Void = "hv_os_exit"
+extern "C" def hv_os_open_dir_scope(prefix: Ptr[U8]) -> I32 = "hv_os_open_dir_scope"
+extern "C" def hv_os_close_fd(fd: I32) -> Void = "hv_os_close_fd"
+extern "C" def hv_os_read_scoped(dir_fd: I32, prefix: Ptr[U8], full_path: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_read_scoped"
+extern "C" def hv_os_read_raw_at(dir_fd: I32, rel_path: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_read_raw_at"
+extern "C" def hv_os_validate_scoped_path(dir_fd: I32, prefix: Ptr[U8], full_path: Ptr[U8], out_rel: Ptr[U8], rel_cap: U32) -> I32 = "hv_os_validate_scoped_path"
+extern "C" def hv_os_stat_scoped(dir_fd: I32, prefix: Ptr[U8], full_path: Ptr[U8], out_stat24: Ptr[U8]) -> I32 = "hv_os_stat_scoped"
+extern "C" def hv_os_list_dir_scoped(dir_fd: I32, prefix: Ptr[U8], full_path: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_list_dir_scoped"
+extern "C" def hv_os_stage_write(
+  dir_fd: I32,
+  prefix: Ptr[U8],
+  full_path: Ptr[U8],
+  causal_id: U64,
+  data: Ptr[U8],
+  data_len: U32,
+  out_rel: Ptr[U8],
+  rel_cap: U32,
+  out_stage: Ptr[U8],
+  stage_cap: U32
+) -> I32 = "hv_os_stage_write"
+extern "C" def hv_os_promote_staged(dir_fd: I32, stage_name: Ptr[U8], target_rel: Ptr[U8]) -> I32 = "hv_os_promote_staged"
+extern "C" def hv_os_discard_staged(dir_fd: I32, stage_name: Ptr[U8]) -> I32 = "hv_os_discard_staged"
+extern "C" def hv_os_delete_scoped(dir_fd: I32, prefix: Ptr[U8], full_path: Ptr[U8]) -> I32 = "hv_os_delete_scoped"
+extern "C" def hv_os_delete_rel(dir_fd: I32, rel_path: Ptr[U8]) -> I32 = "hv_os_delete_rel"
+extern "C" def hv_os_request_live_human(causal_id: U64, intent_label: Ptr[U8]) -> I32 = "hv_os_request_live_human"
+extern "C" def hv_os_probe_ambient_open(path: Ptr[U8]) -> I32 = "hv_os_probe_ambient_open"
+extern "C" def hv_os_probe_ambient_socket() -> I32 = "hv_os_probe_ambient_socket"
+extern "C" def hv_os_probe_ambient_io_uring() -> I32 = "hv_os_probe_ambient_io_uring"
+extern "C" def hv_os_probe_ambient_memfd() -> I32 = "hv_os_probe_ambient_memfd"
+extern "C" def hv_os_probe_ambient_fork() -> I32 = "hv_os_probe_ambient_fork"
+extern "C" def hv_os_make_slice_u8(ptr: Ptr[U8], len: Usize) -> Slice[U8] = "hv_os_make_slice_u8"
+extern "C" def hv_os_net_dial_send(allow_csv: Ptr[U8], host_port: Ptr[U8], data: Ptr[U8], data_len: U32, out_resp: Ptr[U8], resp_cap: U32) -> I64 = "hv_os_net_dial_send"
+extern "C" def hv_os_net_listen_once(allow_csv: Ptr[U8], bind_host_port: Ptr[U8], reply_data: Ptr[U8], reply_len: U32, out_req: Ptr[U8], req_cap: U32) -> I64 = "hv_os_net_listen_once"
+extern "C" def hv_os_env_get(name: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_env_get"
+extern "C" def hv_os_spawn_exec(prog: Ptr[U8], arg1: Ptr[U8]) -> I32 = "hv_os_spawn_exec"
+extern "C" def hv_os_random_bytes(out_buf: Ptr[U8], len: U32) -> I32 = "hv_os_random_bytes"
+extern "C" def hv_os_load_broker_key(out_seed: Ptr[U8]) -> I32 = "hv_os_load_broker_key"
+extern "C" def hv_os_ledger_write(entries_ptr: Ptr[U8], byte_len: U32) -> I32 = "hv_os_ledger_write"
+extern "C" def hv_os_broker_has_host() -> I32 = "hv_os_broker_has_host"
+extern "C" def hv_os_broker_host_send(msg_type: U32, data: Ptr[U8], len: U32) -> I32 = "hv_os_broker_host_send"
+extern "C" def hv_os_broker_host_recv(out_msg_type: Ptr[U32], out_buf: Ptr[U8], cap: U32) -> I64 = "hv_os_broker_host_recv"
+extern "C" def hl_gc_init() -> Void = "hl_gc_init"
+
+# Exported by precompiled libhv_runtime.a (runtime/hv_broker.hln).
+extern "C" def hv_boot_and_run_with_note(
+  hvbc_ptr: Ptr[U8],
+  hvbc_len: Usize,
+  note_ptr: Ptr[U8],
+  note_len: Usize,
+  target_main: @[nogc] Fn() -> I32
+) -> I32 = "hv_rt_boot_and_run_with_note"
+
+@[repr(U16)]
+enum IpcOp
+  enter_intent = 1
+  fs_read = 2
+  fs_write = 3
+  fs_delete = 4
+  commit_intent = 5
+  exit_intent = 6
+  sanitizer_note = 7
+  shutdown = 8
+  net_send = 9
+  env_get = 10
+  crypto_sign = 11
+  process_spawn = 12
+  host_send = 13
+  host_recv = 14
+  crypto_pubkey = 15
+  crypto_seal = 16
+  crypto_unseal = 17
+  net_listen = 18
+  fs_stat = 19
+  fs_list_dir = 20
+end
+
+# Fixed 48-byte IPC request header over SOCK_SEQPACKET (payload lives in shared-memory SPSC buffer).
+@[repr(C)]
+struct IpcReq
+  op: U16
+  call_site_id: U16
+  intent_id: U32
+  origin: U8
+  reserved0: U8
+  pc_bits_q8: U16
+  res_bits_q8: U16
+  max_res_q8: U16
+  path_len: U32
+  data_len: U32
+  flags: U32
+  max_pc_q8: U16
+  pad0: U16
+  aux0: U64
+  aux1: U64
+end
+
+static_assert(sizeof[IpcReq]() == 48, "IpcReq must be 48 bytes")
+
+# Fixed 32-byte IPC response header over SOCK_SEQPACKET.
+@[repr(C)]
+struct IpcResp
+  err_code: U16
+  action_kind: U8
+  reserved0: U8
+  data_len: U32
+  causal_id: U64
+  entropy_delta_q8: I16
+  dca_state: U16
+  reserved1: U32
+  aux0: U64
+end
+
+static_assert(sizeof[IpcResp]() == 32, "IpcResp must be 32 bytes")

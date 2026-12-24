@@ -34,10 +34,19 @@ enum TokKind
   minus
   star
   slash
+  caret
+  plus_eq
+  minus_eq
+  star_eq
+  slash_eq
+  pipe_eq
+  amp_eq
+  caret_eq
   and_and
   or_or
   bang
   amp
+  char_lit
   other
 end
 
@@ -63,6 +72,10 @@ end
 
 def is_digit(c: U8) -> Bool
   c >= 48 and c <= 57
+end
+
+def is_hex_digit(c: U8) -> Bool
+  is_digit(c) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
 end
 
 def is_ident_cont(c: U8) -> Bool
@@ -135,21 +148,66 @@ def lex_source(src: String) -> Array[Tok]
       end
       val = buf.as_slice.to_string
       toks.push(Tok.new(TokKind.string_lit, val, line, scol, st, i))
+    elsif c == 39
+      # Char literal '...'
+      st = i
+      scol = col
+      i += 1
+      col += 1
+      if i < n and p[i] == 92 and i + 1 < n
+        i += 2
+        col += 2
+      elsif i < n
+        i += 1
+        col += 1
+      end
+      if i < n and p[i] == 39
+        i += 1
+        col += 1
+      end
+      lex = src.slice(st, i).to_string
+      toks.push(Tok.new(TokKind.char_lit, lex, line, scol, st, i))
     elsif is_digit(c)
       st = i
       scol = col
       is_fl = false
-      while i < n and is_digit(p[i])
-        i += 1
-        col += 1
-      end
-      if i + 1 < n and p[i] == 46 and is_digit(p[i + 1])
-        is_fl = true
-        i += 1
-        col += 1
-        while i < n and is_digit(p[i])
+      if c == 48 and i + 1 < n and (p[i + 1] == 120 or p[i + 1] == 88)
+        # Hex literal 0x...
+        i += 2
+        col += 2
+        while i < n and (is_hex_digit(p[i]) or p[i] == 95)
           i += 1
           col += 1
+        end
+      elsif c == 48 and i + 1 < n and (p[i + 1] == 98 or p[i + 1] == 66)
+        # Binary literal 0b...
+        i += 2
+        col += 2
+        while i < n and (p[i] == 48 or p[i] == 49 or p[i] == 95)
+          i += 1
+          col += 1
+        end
+      elsif c == 48 and i + 1 < n and (p[i + 1] == 111 or p[i + 1] == 79)
+        # Octal literal 0o...
+        i += 2
+        col += 2
+        while i < n and ((p[i] >= 48 and p[i] <= 55) or p[i] == 95)
+          i += 1
+          col += 1
+        end
+      else
+        while i < n and (is_digit(p[i]) or p[i] == 95)
+          i += 1
+          col += 1
+        end
+        if i + 1 < n and p[i] == 46 and is_digit(p[i + 1])
+          is_fl = true
+          i += 1
+          col += 1
+          while i < n and (is_digit(p[i]) or p[i] == 95)
+            i += 1
+            col += 1
+          end
         end
       end
       lex = src.slice(st, i).to_string
@@ -195,6 +253,34 @@ def lex_source(src: String) -> Array[Tok]
       col += 2
     elsif c == 62 and i + 1 < n and p[i + 1] == 61
       toks.push(Tok.new(TokKind.gt_eq, ">=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 43 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.plus_eq, "+=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 45 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.minus_eq, "-=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 42 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.star_eq, "*=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 47 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.slash_eq, "/=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 124 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.pipe_eq, "|=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 38 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.amp_eq, "&=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 94 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.caret_eq, "^=", line, col, i, i + 2))
       i += 2
       col += 2
     elsif c == 38 and i + 1 < n and p[i + 1] == 38
@@ -248,6 +334,8 @@ def lex_source(src: String) -> Array[Tok]
         k = TokKind.bang
       elsif c == 38
         k = TokKind.amp
+      elsif c == 94
+        k = TokKind.caret
       end
       toks.push(Tok.new(k, lex, line, scol, st, i + 1))
       i += 1

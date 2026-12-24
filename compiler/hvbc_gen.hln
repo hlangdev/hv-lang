@@ -566,7 +566,103 @@ def parse_ar_decimal_size(hdr: Slice[U8]) -> I64
   val
 end
 
-# Scan an ELF64 object (.o) or Unix static archive (.a) for C static constructors.
+# Return the first non-empty static constructor section in a Mach-O 64-bit LE object.
+def find_macho64_init_ctor_section(bin: Slice[U8]) -> String
+  if bin.len < 32
+    return ""
+  end
+  magic = binary.get_u32_le(bin, 0)
+  if magic != 0xFEEDFACF
+    return ""
+  end
+  ncmds = binary.get_u32_le(bin, 16).to_usize
+  off: Usize = 32
+  ci: Usize = 0
+  while ci < ncmds and off + 8 <= bin.len
+    cmd = binary.get_u32_le(bin, off)
+    cmdsize = binary.get_u32_le(bin, off + 4).to_usize
+    if cmdsize < 8 or cmdsize > bin.len - off
+      break
+    end
+    # LC_SEGMENT_64 == 0x19
+    if cmd == 0x19 and cmdsize >= 72
+      nsects = binary.get_u32_le(bin, off + 64).to_usize
+      soff = off + 72
+      si: Usize = 0
+      while si < nsects and soff + 80 <= off + cmdsize
+        sec_size = binary.get_u64_le(bin, soff + 40)
+        sec_flags = binary.get_u32_le(bin, soff + 64) & 0xFF
+        # S_MOD_INIT_FUNC_POINTERS == 0x9
+        if sec_size > 0
+          ne = soff
+          while ne < soff + 16 and bin[ne] != 0
+            ne += 1
+          end
+          sname = bin.slice(soff, ne).to_string
+          if sec_flags == 9 or sname == "__mod_init_func" or sname == "__init_offsets"
+            if sname.len > 0
+              return sname
+            end
+            return "__mod_init_func"
+          end
+        end
+        soff += 80
+        si += 1
+      end
+    end
+    off += cmdsize
+    ci += 1
+  end
+  ""
+end
+
+# Return the first non-empty .CRT$XC* constructor section in a COFF object (x86_64 / ARM64).
+def find_coff_init_ctor_section(bin: Slice[U8]) -> String
+  if bin.len < 20
+    return ""
+  end
+  machine = binary.get_u16_le(bin, 0)
+  if machine != 0x8664 and machine != 0xAA64
+    return ""
+  end
+  nsects = binary.get_u16_le(bin, 2).to_usize
+  opt_sz = binary.get_u16_le(bin, 16).to_usize
+  off: Usize = 20 + opt_sz
+  if off > bin.len or nsects > (bin.len - off) / 40
+    return ""
+  end
+  si: Usize = 0
+  while si < nsects
+    sh = off + si * 40
+    raw_sz = binary.get_u32_le(bin, sh + 16)
+    if raw_sz > 0
+      ne = sh
+      while ne < sh + 8 and bin[ne] != 0
+        ne += 1
+      end
+      sname = bin.slice(sh, ne).to_string
+      if hvbc_str_starts_with(sname, ".CRT$XC")
+        return sname
+      end
+    end
+    si += 1
+  end
+  ""
+end
+
+def find_obj_init_ctor_any(bin: Slice[U8]) -> String
+  r1 = find_elf64_init_ctor_section(bin)
+  if r1.len > 0
+    return r1
+  end
+  r2 = find_macho64_init_ctor_section(bin)
+  if r2.len > 0
+    return r2
+  end
+  find_coff_init_ctor_section(bin)
+end
+
+# Scan an ELF64/Mach-O/COFF object (.o/.obj) or static archive (.a/.lib) for C static constructors.
 def find_obj_or_archive_init_ctor(path: String) -> String
   raw_res = fs.read_bytes(path)
   raw = Array[U8].new()
@@ -577,7 +673,7 @@ def find_obj_or_archive_init_ctor(path: String) -> String
     raw = bytes
   end
   sl = raw.as_slice
-  # Unix ar archive magic: "!<arch>\n"
+  # Unix/COFF ar archive magic: "!<arch>\n"
   if sl.len >= 8 and sl[0] == 33 and sl[1] == 60 and sl[2] == 97 and sl[3] == 114 and sl[4] == 99 and sl[5] == 104 and sl[6] == 62 and sl[7] == 10
     off: Usize = 8
     while off + 60 <= sl.len
@@ -594,8 +690,8 @@ def find_obj_or_archive_init_ctor(path: String) -> String
       if msz > sl.len - data_off
         break
       end
-      if msz >= 64
-        found = find_elf64_init_ctor_section(sl.slice(data_off, data_off + msz))
+      if msz >= 20
+        found = find_obj_init_ctor_any(sl.slice(data_off, data_off + msz))
         if found.len > 0
           return found
         end
@@ -608,7 +704,7 @@ def find_obj_or_archive_init_ctor(path: String) -> String
     end
     return ""
   end
-  find_elf64_init_ctor_section(sl)
+  find_obj_init_ctor_any(sl)
 end
 
 # Extract a named section from a 64-bit little-endian ELF binary.
@@ -700,12 +796,16 @@ def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array
   if bin.len < 192 or expected_bc_hash.len < 32
     return nil
   end
+  fallback_off: Usize = bin.len
   i: Usize = 0
   limit = bin.len - 192
   while i <= limit
     if bin[i] == 72 and bin[i + 1] == 86 and bin[i + 2] == 78 and bin[i + 3] == 84
       ver_n = binary.get_u16_le(bin, i + 4)
       if ver_n == 4
+        if fallback_off == bin.len
+          fallback_off = i
+        end
         matches = true
         k: Usize = 0
         while k < 32
@@ -727,6 +827,15 @@ def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array
       end
     end
     i += 1
+  end
+  if fallback_off < bin.len
+    out2 = Array[U8].new()
+    j2: Usize = 0
+    while j2 < 192
+      out2.push(bin[fallback_off + j2])
+      j2 += 1
+    end
+    return out2
   end
   nil
 end
@@ -802,7 +911,8 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
     cs = binary.get_u16_le(bc.as_slice, base + 6)
     ck = binary.get_u16_le(bc.as_slice, base + 8)
     nx = binary.get_u16_le(bc.as_slice, base + 10)
-    puts("  dca: (intent=#{iid}, state=#{st}, site=#{cs}, #{cap_kind_name(ck)}) -> state #{nx}")
+    fl = binary.get_u32_le(bc.as_slice, base + 12)
+    puts("  dca: (intent=#{iid}, state=#{st}, site=#{cs}, #{cap_kind_name(ck)}, flags=0x#{fl}) -> state #{nx}")
     ei += 1
   end
 

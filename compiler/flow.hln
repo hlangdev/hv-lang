@@ -237,6 +237,59 @@ class FlowChecker
     env.push(VarFlow.new(name, orig, pc_q8, res_q8))
   end
 
+  def clone_env(src: Array[VarFlow]) -> Array[VarFlow]
+    out = Array[VarFlow].new()
+    i: Usize = 0
+    while i < src.len
+      v = src[i]
+      out.push(VarFlow.new(v.name, v.origin, v.pc_q8, v.res_q8))
+      i += 1
+    end
+    out
+  end
+
+  # Join src_env into dst_env (pointwise lattice join); returns true if any binding grew.
+  def join_envs(dst: Array[VarFlow], src: Array[VarFlow]) -> Bool
+    changed = false
+    i: Usize = 0
+    while i < src.len
+      sv = src[i]
+      dv = self.lookup_var(dst, sv.name)
+      if dv == nil
+        dst.push(VarFlow.new(sv.name, sv.origin, sv.pc_q8, sv.res_q8))
+        changed = true
+      else
+        jo = hvt.origin_join(dv.origin, sv.origin)
+        if jo.to_u8 > dv.origin.to_u8
+          dv.origin = jo
+          changed = true
+        end
+        if sv.pc_q8 > dv.pc_q8
+          dv.pc_q8 = sv.pc_q8
+          changed = true
+        end
+        if sv.res_q8 > dv.res_q8
+          dv.res_q8 = sv.res_q8
+          changed = true
+        end
+      end
+      i += 1
+    end
+    changed
+  end
+
+  def replace_env(dst: Array[VarFlow], src: Array[VarFlow]) -> Void
+    while dst.len > 0
+      _ = dst.pop()
+    end
+    i: Usize = 0
+    while i < src.len
+      v = src[i]
+      dst.push(VarFlow.new(v.name, v.origin, v.pc_q8, v.res_q8))
+      i += 1
+    end
+  end
+
   def join_refs(env: Array[VarFlow], refs: Array[String], cur_pc_q8: U16, out_orig: Ptr[hvt.Origin], out_pc: Ptr[U16], out_res: Ptr[U16]) -> Void
     o = hvt.Origin.trusted
     p = cur_pc_q8
@@ -461,6 +514,7 @@ class FlowChecker
     active_intent: par.HvIntentSpec?,
     dca_states: Array[U16],
     next_dca_state_ptr: Ptr[U16],
+    emit_mode: Bool,
     out_orig: Ptr[hvt.Origin],
     out_pc: Ptr[U16],
     out_res: Ptr[U16]
@@ -468,67 +522,81 @@ class FlowChecker
     ao = hvt.Origin.trusted
     ap = cur_pc_q8
     ar: U16 = 0
-    self.join_refs(env, cs.arg_vars, cur_pc_q8, &ao, &ap, &ar)
+    arg_origins = Array[hvt.Origin].new()
 
-    # Recursively evaluate nested calls inside argument expressions so opaque res_bits,
-    # provenance origins, sanitizers, and ambient capabilities inside sub-expressions flow accurately.
-    nci: Usize = 0
-    while nci < cs.nested_calls.len
-      sub_o = hvt.Origin.trusted
-      sub_p = cur_pc_q8
-      sub_r: U16 = 0
-      self.eval_call_flow(fn_decl, env, cs.nested_calls[nci], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &sub_o, &sub_p, &sub_r)
-      ao = hvt.origin_join(ao, sub_o)
-      if sub_p > ap
-        ap = sub_p
+    if cs.args.len > 0
+      ai: Usize = 0
+      while ai < cs.args.len
+        fa = cs.args[ai]
+        fao = hvt.Origin.trusted
+        fap = cur_pc_q8
+        far: U16 = 0
+        self.join_refs(env, fa.vars, cur_pc_q8, &fao, &fap, &far)
+        nci: Usize = 0
+        while nci < fa.nested_calls.len
+          sub_o = hvt.Origin.trusted
+          sub_p = cur_pc_q8
+          sub_r: U16 = 0
+          self.eval_call_flow(fn_decl, env, fa.nested_calls[nci], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &sub_o, &sub_p, &sub_r)
+          fao = hvt.origin_join(fao, sub_o)
+          if sub_p > fap
+            fap = sub_p
+          end
+          if sub_r > far
+            far = sub_r
+          end
+          nci += 1
+        end
+        arg_origins.push(fao)
+        ao = hvt.origin_join(ao, fao)
+        if fap > ap
+          ap = fap
+        end
+        if far > ar
+          ar = far
+        end
+        ai += 1
       end
-      if sub_r > ar
-        ar = sub_r
+      # Merge method receiver variable if present without clobbering per-arg nested call flow.
+      rec_o = hvt.Origin.trusted
+      rec_p = cur_pc_q8
+      rec_r: U16 = 0
+      self.join_refs(env, cs.arg_vars, cur_pc_q8, &rec_o, &rec_p, &rec_r)
+      ao = hvt.origin_join(ao, rec_o)
+      if rec_p > ap
+        ap = rec_p
       end
-      nci += 1
+      if rec_r > ar
+        ar = rec_r
+      end
+    else
+      self.join_refs(env, cs.arg_vars, cur_pc_q8, &ao, &ap, &ar)
+      nci2: Usize = 0
+      while nci2 < cs.nested_calls.len
+        sub_o2 = hvt.Origin.trusted
+        sub_p2 = cur_pc_q8
+        sub_r2: U16 = 0
+        self.eval_call_flow(fn_decl, env, cs.nested_calls[nci2], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &sub_o2, &sub_p2, &sub_r2)
+        ao = hvt.origin_join(ao, sub_o2)
+        if sub_p2 > ap
+          ap = sub_p2
+        end
+        if sub_r2 > ar
+          ar = sub_r2
+        end
+        nci2 += 1
+      end
     end
 
     if cs.is_cap
-      # Capability sink check!
-      cbit = hvt.cap_bit(cs.cap_kind)
-      if active_intent == nil
-        if @policy_strict or (fn_decl.ambient_caps_mask & cbit) == 0
-          self.add_err(cs.line, "ambient capability '#{cs.callee}' forbidden outside with_intent")
-          @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, 0, 0, "ERR(ambient)"))
-        end
-      else
-        if (active_intent.caps_mask & cbit) == 0
-          self.add_err(cs.line, "capability '#{cs.callee}' not declared in with_intent(label: \"#{active_intent.label}\") caps list")
-          @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, 0, 0, "ERR(cap_not_in_intent)"))
-        else
-          # Emit DCA transition edges from every reachable state in dca_states -> next_st.
-          site_id = @next_call_site
-          @next_call_site += 1
-          cs.site_id = site_id
-          next_st = next_dca_state_ptr.*
-          next_dca_state_ptr.* = next_st + 1
-          si: Usize = 0
-          while si < dca_states.len
-            edge = hvt.DcaEdge.zero()
-            edge.intent_id = active_intent.intent_id
-            edge.state_current = dca_states[si]
-            edge.call_site_id = site_id
-            edge.cap_kind = cs.cap_kind.to_u16
-            edge.state_next = next_st
-            @builder.add_edge(edge)
-            si += 1
-          end
-          while dca_states.len > 0
-            _ = dca_states.pop()
-          end
-          dca_states.push(next_st)
-        end
-      end
-
-      # Compute effective pc_bits and res_bits limits at this capability sink.
+      # Compute effective pc_bits and res_bits limits at this capability sink first so
+      # compiler-verified DcaEdge.flags reflect exact static budgets.
       max_pc_q8 = default_cap_max_pc_q8(cs.cap_kind)
       if fn_decl.has_max_branch
         fn_pc_q8 = (fn_decl.max_branch_bits.to_u32 * 256).to_u16
+        if fn_decl.max_branch_bits >= 256
+          fn_pc_q8 = 0xFFFF
+        end
         if fn_pc_q8 < max_pc_q8
           max_pc_q8 = fn_pc_q8
         end
@@ -536,9 +604,18 @@ class FlowChecker
 
       max_res_q8 = default_cap_max_res_q8(cs.cap_kind)
       if cs.cap_kind == hvt.Cap.fs_write and active_intent != nil and active_intent.mode == hvt.EffectMode.staged and fn_decl.has_max_residual
-        max_res_q8 = (fn_decl.max_residual_bits.to_u32 * 256).to_u16
+        fn_r1 = fn_decl.max_residual_bits.to_u32 * 256
+        if fn_r1 >= 0xFFFF
+          max_res_q8 = 0xFFFF
+        else
+          max_res_q8 = fn_r1.to_u16
+        end
       elsif fn_decl.has_max_residual
-        fn_res_q8 = (fn_decl.max_residual_bits.to_u32 * 256).to_u16
+        fn_r2 = fn_decl.max_residual_bits.to_u32 * 256
+        fn_res_q8: U16 = 0xFFFF
+        if fn_r2 < 0xFFFF
+          fn_res_q8 = fn_r2.to_u16
+        end
         if fn_res_q8 > max_res_q8 and active_intent != nil and active_intent.mode == hvt.EffectMode.staged
           max_res_q8 = fn_res_q8
         elsif fn_res_q8 < max_res_q8
@@ -552,24 +629,64 @@ class FlowChecker
       cs.flow_max_res_q8 = max_res_q8
       cs.flow_max_pc_q8 = max_pc_q8
 
-      st_str = "OK"
-      if ap > max_pc_q8
-        if !@has_pc_meta_handler or @policy_strict
-          self.add_err(cs.line, "branch budget exceeded at '#{cs.callee}': pc_bits=#{format_q8(ap)} > max=#{format_q8(max_pc_q8)}")
-          st_str = "ERR(pc_bits)"
+      if emit_mode
+        cbit = hvt.cap_bit(cs.cap_kind)
+        if active_intent == nil
+          if @policy_strict or (fn_decl.ambient_caps_mask & cbit) == 0
+            self.add_err(cs.line, "ambient capability '#{cs.callee}' forbidden outside with_intent")
+            @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, 0, 0, "ERR(ambient)"))
+          end
         else
-          st_str = "STEP_UP_RUNTIME(pc_bits)"
+          if (active_intent.caps_mask & cbit) == 0
+            self.add_err(cs.line, "capability '#{cs.callee}' not declared in with_intent(label: \"#{active_intent.label}\") caps list")
+            @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, 0, 0, "ERR(cap_not_in_intent)"))
+          else
+            # Emit DCA transition edges with Broker-enforced static budget/auth flags.
+            site_id = @next_call_site
+            @next_call_site += 1
+            cs.site_id = site_id
+            next_st = next_dca_state_ptr.*
+            next_dca_state_ptr.* = next_st + 1
+            req_lh = fn_decl.has_auth and fn_decl.auth == hvt.CausalAuth.live_human
+            eflags = hvt.pack_dca_edge_flags(ap > max_pc_q8, ar > max_res_q8, req_lh, ao, ap, ar)
+            si: Usize = 0
+            while si < dca_states.len
+              edge = hvt.DcaEdge.zero()
+              edge.intent_id = active_intent.intent_id
+              edge.state_current = dca_states[si]
+              edge.call_site_id = site_id
+              edge.cap_kind = cs.cap_kind.to_u16
+              edge.state_next = next_st
+              edge.flags = eflags
+              @builder.add_edge(edge)
+              si += 1
+            end
+            while dca_states.len > 0
+              _ = dca_states.pop()
+            end
+            dca_states.push(next_st)
+          end
         end
-      end
-      if ar > max_res_q8
-        if !@has_res_meta_handler or @policy_strict
-          self.add_err(cs.line, "residual capacity exceeded at '#{cs.callee}': res_bits=#{format_q8(ar)} > max=#{format_q8(max_res_q8)}")
-          st_str = "ERR(res_bits)"
-        else
-          st_str = "STEP_UP_RUNTIME(res_bits)"
+
+        st_str = "OK"
+        if ap > max_pc_q8
+          if !@has_pc_meta_handler or @policy_strict
+            self.add_err(cs.line, "branch budget exceeded at '#{cs.callee}': pc_bits=#{format_q8(ap)} > max=#{format_q8(max_pc_q8)}")
+            st_str = "ERR(pc_bits)"
+          else
+            st_str = "STEP_UP_RUNTIME(pc_bits)"
+          end
         end
+        if ar > max_res_q8
+          if !@has_res_meta_handler or @policy_strict
+            self.add_err(cs.line, "residual capacity exceeded at '#{cs.callee}': res_bits=#{format_q8(ar)} > max=#{format_q8(max_res_q8)}")
+            st_str = "ERR(res_bits)"
+          else
+            st_str = "STEP_UP_RUNTIME(res_bits)"
+          end
+        end
+        @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, max_pc_q8, max_res_q8, st_str))
       end
-      @res.reports.push(FlowReportLine.new(fn_decl.name, cs.callee, cs.line, ao, ap, ar, max_pc_q8, max_res_q8, st_str))
       out_orig.* = ao
       out_pc.* = ap
       out_res.* = ar
@@ -579,35 +696,60 @@ class FlowChecker
     # Check if callee is an @[opaque] extern "C" function.
     ex = self.find_extern(cs.callee)
     if ex != nil
+      if emit_mode
+        epi: Usize = 0
+        while epi < ex.params.len and epi < arg_origins.len
+          if ex.params[epi].has_origin and arg_origins[epi].to_u8 > ex.params[epi].origin.to_u8
+            self.add_err(cs.line, "cannot implicitly narrow provenance from '~#{origin_name(arg_origins[epi])}' to '~#{origin_name(ex.params[epi].origin)}' for parameter '#{ex.params[epi].name}' of '#{ex.name}'")
+          end
+          epi += 1
+        end
+      end
       res_o = hvt.origin_join(ao, ex.ret_origin)
       added_res: U16 = 0
       if ex.has_opaque and is_untrusted_origin(ao)
-        added_res = (ex.opaque_bits.to_u32 * 256).to_u16
+        raw_add = ex.opaque_bits.to_u32 * 256
+        if raw_add >= 0xFFFF
+          added_res = 0xFFFF
+        else
+          added_res = raw_add.to_u16
+        end
       end
       out_orig.* = res_o
       out_pc.* = ap
       out_res.* = sat_add_q8(ar, added_res)
-      @res.reports.push(FlowReportLine.new(fn_decl.name, "opaque:#{ex.name}", cs.line, out_orig.*, out_pc.*, out_res.*, 0xFFFF, 0xFFFF, "OPAQUE(+#{format_q8(added_res)})"))
+      if emit_mode
+        @res.reports.push(FlowReportLine.new(fn_decl.name, "opaque:#{ex.name}", cs.line, out_orig.*, out_pc.*, out_res.*, 0xFFFF, 0xFFFF, "OPAQUE(+#{format_q8(added_res)})"))
+      end
       return
     end
 
     # Check if callee is a user function or @[sanitizer].
     uf = self.find_func(cs.callee)
     if uf != nil
-      if uf.sensitive_caps_mask != 0
-        if active_intent == nil
-          if @policy_strict or (fn_decl.ambient_caps_mask & uf.sensitive_caps_mask) != uf.sensitive_caps_mask
-            self.add_err(cs.line, "call to @[sensitive] function '#{uf.name}' forbidden outside matching with_intent")
+      if emit_mode
+        upi: Usize = 0
+        while upi < uf.params.len and upi < arg_origins.len
+          if uf.params[upi].has_origin and arg_origins[upi].to_u8 > uf.params[upi].origin.to_u8
+            self.add_err(cs.line, "cannot implicitly narrow provenance from '~#{origin_name(arg_origins[upi])}' to '~#{origin_name(uf.params[upi].origin)}' for parameter '#{uf.params[upi].name}' of '#{uf.name}'")
           end
-        elsif (active_intent.caps_mask & uf.sensitive_caps_mask) != uf.sensitive_caps_mask
-          self.add_err(cs.line, "call to @[sensitive] function '#{uf.name}' requires capabilities not declared in with_intent(label: \"#{active_intent.label}\")")
+          upi += 1
         end
-      end
-      if uf.has_auth
-        if active_intent != nil and active_intent.auth.to_u8 < uf.auth.to_u8
-          self.add_err(cs.line, "call to '#{uf.name}' requires stronger @[auth] tier than with_intent(label: \"#{active_intent.label}\")")
-        elsif active_intent == nil and fn_decl.has_auth and fn_decl.auth.to_u8 < uf.auth.to_u8
-          self.add_err(cs.line, "call to '#{uf.name}' requires stronger @[auth] tier than caller '#{fn_decl.name}'")
+        if uf.sensitive_caps_mask != 0
+          if active_intent == nil
+            if @policy_strict or (fn_decl.ambient_caps_mask & uf.sensitive_caps_mask) != uf.sensitive_caps_mask
+              self.add_err(cs.line, "call to @[sensitive] function '#{uf.name}' forbidden outside matching with_intent")
+            end
+          elsif (active_intent.caps_mask & uf.sensitive_caps_mask) != uf.sensitive_caps_mask
+            self.add_err(cs.line, "call to @[sensitive] function '#{uf.name}' requires capabilities not declared in with_intent(label: \"#{active_intent.label}\")")
+          end
+        end
+        if uf.has_auth
+          if active_intent != nil and active_intent.auth.to_u8 < uf.auth.to_u8
+            self.add_err(cs.line, "call to '#{uf.name}' requires stronger @[auth] tier than with_intent(label: \"#{active_intent.label}\")")
+          elsif active_intent == nil and fn_decl.has_auth and fn_decl.auth.to_u8 < uf.auth.to_u8
+            self.add_err(cs.line, "call to '#{uf.name}' requires stronger @[auth] tier than caller '#{fn_decl.name}'")
+          end
         end
       end
       if uf.is_sanitizer
@@ -615,19 +757,31 @@ class FlowChecker
         out_orig.* = hvt.Origin.trusted
         out_pc.* = cur_pc_q8
         out_res.* = 0
-        @res.reports.push(FlowReportLine.new(fn_decl.name, "sanitizer:#{uf.name}", cs.line, hvt.Origin.trusted, cur_pc_q8, 0, 0, 0, "SANITIZED"))
+        if emit_mode
+          @res.reports.push(FlowReportLine.new(fn_decl.name, "sanitizer:#{uf.name}", cs.line, hvt.Origin.trusted, cur_pc_q8, 0, 0, 0, "SANITIZED"))
+        end
         return
       end
-      if uf.has_max_branch
-        lim_b = (uf.max_branch_bits.to_u32 * 256).to_u16
-        if ap > lim_b
-          self.add_err(cs.line, "call to '#{uf.name}' exceeds @[max_branch_bits(#{uf.max_branch_bits})]: pc_bits=#{format_q8(ap)}")
+      if emit_mode
+        if uf.has_max_branch
+          lim_b_u32 = uf.max_branch_bits.to_u32 * 256
+          lim_b: U16 = 0xFFFF
+          if lim_b_u32 < 0xFFFF
+            lim_b = lim_b_u32.to_u16
+          end
+          if ap > lim_b
+            self.add_err(cs.line, "call to '#{uf.name}' exceeds @[max_branch_bits(#{uf.max_branch_bits})]: pc_bits=#{format_q8(ap)}")
+          end
         end
-      end
-      if uf.has_max_residual
-        lim_r = (uf.max_residual_bits.to_u32 * 256).to_u16
-        if ar > lim_r
-          self.add_err(cs.line, "call to '#{uf.name}' exceeds @[max_residual_bits(#{uf.max_residual_bits})]: res_bits=#{format_q8(ar)}")
+        if uf.has_max_residual
+          lim_r_u32 = uf.max_residual_bits.to_u32 * 256
+          lim_r: U16 = 0xFFFF
+          if lim_r_u32 < 0xFFFF
+            lim_r = lim_r_u32.to_u16
+          end
+          if ar > lim_r
+            self.add_err(cs.line, "call to '#{uf.name}' exceeds @[max_residual_bits(#{uf.max_residual_bits})]: res_bits=#{format_q8(ar)}")
+          end
         end
       end
       out_orig.* = hvt.origin_join(ao, uf.ret_origin)
@@ -649,6 +803,7 @@ class FlowChecker
     active_intent: par.HvIntentSpec?,
     dca_states: Array[U16],
     next_dca_state_ptr: Ptr[U16],
+    emit_mode: Bool,
     io_orig: Ptr[hvt.Origin],
     io_pc: Ptr[U16],
     io_res: Ptr[U16]
@@ -658,7 +813,7 @@ class FlowChecker
       so = hvt.Origin.trusted
       sp = cur_pc_q8
       sr: U16 = 0
-      self.eval_call_flow(fn_decl, env, calls[ci], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &so, &sp, &sr)
+      self.eval_call_flow(fn_decl, env, calls[ci], cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &so, &sp, &sr)
       io_orig.* = hvt.origin_join(io_orig.*, so)
       if sp > io_pc.*
         io_pc.* = sp
@@ -667,6 +822,337 @@ class FlowChecker
         io_res.* = sr
       end
       ci += 1
+    end
+  end
+
+  def check_stmts_tail(
+    fn_decl: par.HvFuncDecl,
+    env: Array[VarFlow],
+    stmts: Array[par.FlowStmt],
+    cur_pc_q8: U16,
+    active_intent: par.HvIntentSpec?,
+    dca_states: Array[U16],
+    next_dca_state_ptr: Ptr[U16],
+    emit_mode: Bool,
+    out_tail_o: Ptr[hvt.Origin],
+    out_tail_p: Ptr[U16],
+    out_tail_r: Ptr[U16]
+  ) -> Void
+    out_tail_o.* = hvt.Origin.trusted
+    out_tail_p.* = cur_pc_q8
+    out_tail_r.* = 0
+    i: Usize = 0
+    while i < stmts.len
+      st = stmts[i]
+      if emit_mode and st.has_declassify and !fn_decl.is_sanitizer
+        self.add_err(st.line, "'.declassify_trusted' is restricted to @[sanitizer] functions")
+      end
+
+      if st.kind == par.FlowStmtKind.assign_stmt
+        ro = hvt.Origin.trusted
+        rp = cur_pc_q8
+        rr: U16 = 0
+        cs = st.rhs_call
+        if cs != nil
+          self.eval_call_flow(fn_decl, env, cs, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ro, &rp, &rr)
+        else
+          self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro, &rp, &rr)
+          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ro, &rp, &rr)
+        end
+        if st.is_compound_assign
+          prev_v = self.lookup_var(env, st.target_var)
+          if prev_v != nil
+            ro = hvt.origin_join(ro, prev_v.origin)
+            if prev_v.pc_q8 > rp
+              rp = prev_v.pc_q8
+            end
+            if prev_v.res_q8 > rr
+              rr = prev_v.res_q8
+            end
+          end
+        end
+        if st.has_declassify and fn_decl.is_sanitizer
+          ro = hvt.Origin.trusted
+          rp = 0
+          rr = 0
+        end
+        if emit_mode and st.has_target_origin and ro.to_u8 > st.target_origin.to_u8 and !fn_decl.is_sanitizer
+          self.add_err(st.line, "cannot implicitly narrow provenance from '~#{origin_name(ro)}' to '~#{origin_name(st.target_origin)}' on assignment to '#{st.target_var}'")
+        end
+        self.set_var(env, st.target_var, ro, rp, rr)
+        out_tail_o.* = ro
+        out_tail_p.* = rp
+        out_tail_r.* = rr
+      elsif st.kind == par.FlowStmtKind.expr_stmt
+        ro2 = hvt.Origin.trusted
+        rp2 = cur_pc_q8
+        rr2: U16 = 0
+        cs2 = st.rhs_call
+        if cs2 != nil
+          self.eval_call_flow(fn_decl, env, cs2, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ro2, &rp2, &rr2)
+        else
+          self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro2, &rp2, &rr2)
+          if st.nested_calls.len > 0
+            self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ro2, &rp2, &rr2)
+          end
+        end
+        if st.has_declassify and fn_decl.is_sanitizer
+          ro2 = hvt.Origin.trusted
+          rp2 = 0
+          rr2 = 0
+        end
+        out_tail_o.* = ro2
+        out_tail_p.* = rp2
+        out_tail_r.* = rr2
+      elsif st.kind == par.FlowStmtKind.return_stmt
+        ro3 = hvt.Origin.trusted
+        rp3 = cur_pc_q8
+        rr3: U16 = 0
+        cs3 = st.rhs_call
+        if cs3 != nil
+          self.eval_call_flow(fn_decl, env, cs3, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ro3, &rp3, &rr3)
+        else
+          self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro3, &rp3, &rr3)
+          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ro3, &rp3, &rr3)
+        end
+        if st.has_declassify and fn_decl.is_sanitizer
+          ro3 = hvt.Origin.trusted
+          rp3 = 0
+          rr3 = 0
+        end
+        if emit_mode and ro3.to_u8 > fn_decl.ret_origin.to_u8 and !fn_decl.is_sanitizer
+          self.add_err(st.line, "cannot implicitly narrow provenance from '~#{origin_name(ro3)}' to '~#{origin_name(fn_decl.ret_origin)}' on return")
+        end
+        out_tail_o.* = ro3
+        out_tail_p.* = rp3
+        out_tail_r.* = rr3
+      elsif st.kind == par.FlowStmtKind.if_stmt or st.kind == par.FlowStmtKind.unless_stmt
+        co = hvt.Origin.trusted
+        cp = cur_pc_q8
+        cr: U16 = 0
+        self.join_refs(env, st.cond_refs, cur_pc_q8, &co, &cp, &cr)
+        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &co, &cp, &cr)
+        branch_pc = cp
+        if is_untrusted_origin(co)
+          branch_pc = sat_add_q8(cp, 256)
+        end
+        pre_states = self.clone_u16_array(dca_states)
+        then_states = self.clone_u16_array(pre_states)
+        else_states = self.clone_u16_array(pre_states)
+        then_env = self.clone_env(env)
+        else_env = self.clone_env(env)
+        to = hvt.Origin.trusted
+        tp = branch_pc
+        tr: U16 = 0
+        self.check_stmts_tail(fn_decl, then_env, st.body, branch_pc, active_intent, then_states, next_dca_state_ptr, emit_mode, &to, &tp, &tr)
+        eo = hvt.Origin.trusted
+        ep = branch_pc
+        er: U16 = 0
+        if st.else_body.len > 0
+          self.check_stmts_tail(fn_decl, else_env, st.else_body, branch_pc, active_intent, else_states, next_dca_state_ptr, emit_mode, &eo, &ep, &er)
+        end
+        # Pointwise lattice join of both branch exit environments prevents cross-branch taint erasure.
+        merged_env = self.clone_env(then_env)
+        _ = self.join_envs(merged_env, else_env)
+        self.replace_env(env, merged_env)
+        while dca_states.len > 0
+          _ = dca_states.pop()
+        end
+        self.merge_u16_set(dca_states, then_states)
+        self.merge_u16_set(dca_states, else_states)
+        out_tail_o.* = hvt.origin_join(to, eo)
+        out_tail_p.* = tp
+        if ep > out_tail_p.*
+          out_tail_p.* = ep
+        end
+        out_tail_r.* = tr
+        if er > out_tail_r.*
+          out_tail_r.* = er
+        end
+      elsif st.kind == par.FlowStmtKind.match_stmt
+        so = hvt.Origin.trusted
+        sp = cur_pc_q8
+        sr: U16 = 0
+        self.join_refs(env, st.scrutinee_refs, cur_pc_q8, &so, &sp, &sr)
+        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &so, &sp, &sr)
+        branch_pc = sp
+        if is_untrusted_origin(so)
+          branch_pc = sat_add_q8(sp, ceil_q8_log2(st.arms.len))
+        end
+        pre_m = self.clone_u16_array(dca_states)
+        merged_m = Array[U16].new()
+        merged_env_m = Array[VarFlow].new()
+        has_arm_env = false
+        mo = hvt.Origin.trusted
+        mp = branch_pc
+        mr = sr
+        ai: Usize = 0
+        while ai < st.arms.len
+          arm_states = self.clone_u16_array(pre_m)
+          arm_env = self.clone_env(env)
+          ao_m = hvt.Origin.trusted
+          ap_m = branch_pc
+          ar_m: U16 = 0
+          self.check_stmts_tail(fn_decl, arm_env, st.arms[ai].body, branch_pc, active_intent, arm_states, next_dca_state_ptr, emit_mode, &ao_m, &ap_m, &ar_m)
+          self.merge_u16_set(merged_m, arm_states)
+          if !has_arm_env
+            merged_env_m = arm_env
+            has_arm_env = true
+          else
+            _ = self.join_envs(merged_env_m, arm_env)
+          end
+          mo = hvt.origin_join(mo, ao_m)
+          if ap_m > mp
+            mp = ap_m
+          end
+          if ar_m > mr
+            mr = ar_m
+          end
+          ai += 1
+        end
+        if has_arm_env
+          self.replace_env(env, merged_env_m)
+        end
+        if merged_m.len > 0
+          while dca_states.len > 0
+            _ = dca_states.pop()
+          end
+          self.merge_u16_set(dca_states, merged_m)
+        end
+        if st.target_var.len > 0
+          if emit_mode and st.has_target_origin and mo.to_u8 > st.target_origin.to_u8 and !fn_decl.is_sanitizer
+            self.add_err(st.line, "cannot implicitly narrow provenance from '~#{origin_name(mo)}' to '~#{origin_name(st.target_origin)}' on match assignment to '#{st.target_var}'")
+          end
+          self.set_var(env, st.target_var, mo, mp, mr)
+        end
+        out_tail_o.* = mo
+        out_tail_p.* = mp
+        out_tail_r.* = mr
+      elsif st.kind == par.FlowStmtKind.while_stmt or st.kind == par.FlowStmtKind.for_stmt
+        # Fixed-point env stabilization across loop iterations (up to 4 passes) before emitting.
+        fp_pass: I32 = 0
+        while fp_pass < 4
+          lo_fp = hvt.Origin.trusted
+          lp_fp = cur_pc_q8
+          lr_fp: U16 = 0
+          self.join_refs(env, st.cond_refs, cur_pc_q8, &lo_fp, &lp_fp, &lr_fp)
+          dummy_st = self.clone_u16_array(dca_states)
+          dummy_nx: U16 = next_dca_state_ptr.*
+          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dummy_st, &dummy_nx, false, &lo_fp, &lp_fp, &lr_fp)
+          loop_pc_fp = lp_fp
+          if is_untrusted_origin(lo_fp)
+            loop_pc_fp = 0xFFFF
+          end
+          body_env = self.clone_env(env)
+          if st.kind == par.FlowStmtKind.for_stmt and st.for_var.len > 0
+            self.set_var(body_env, st.for_var, lo_fp, loop_pc_fp, lr_fp)
+          end
+          bt_o = hvt.Origin.trusted
+          bt_p = loop_pc_fp
+          bt_r: U16 = 0
+          self.check_stmts_tail(fn_decl, body_env, st.body, loop_pc_fp, active_intent, dummy_st, &dummy_nx, false, &bt_o, &bt_p, &bt_r)
+          if !self.join_envs(env, body_env)
+            break
+          end
+          fp_pass += 1
+        end
+
+        lo = hvt.Origin.trusted
+        lp = cur_pc_q8
+        lr: U16 = 0
+        self.join_refs(env, st.cond_refs, cur_pc_q8, &lo, &lp, &lr)
+        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &lo, &lp, &lr)
+        loop_pc = lp
+        if is_untrusted_origin(lo)
+          loop_pc = 0xFFFF
+        end
+        pre_loop_states = self.clone_u16_array(dca_states)
+        edge_mark = @builder.edges.len
+        body_env_final = self.clone_env(env)
+        if st.kind == par.FlowStmtKind.for_stmt and st.for_var.len > 0
+          self.set_var(body_env_final, st.for_var, lo, loop_pc, lr)
+        end
+        lt_o = hvt.Origin.trusted
+        lt_p = loop_pc
+        lt_r: U16 = 0
+        self.check_stmts_tail(fn_decl, body_env_final, st.body, loop_pc, active_intent, dca_states, next_dca_state_ptr, emit_mode, &lt_o, &lt_p, &lt_r)
+        _ = self.join_envs(env, body_env_final)
+
+        # Emit loop-back DCA edges so multi-iteration loops inside with_intent remain valid
+        # (bounded at runtime by max_ops), while preserving 0-iteration pass-through states.
+        if emit_mode and active_intent != nil and @builder.edges.len > edge_mark
+          edge_end = @builder.edges.len
+          esi: Usize = 0
+          while esi < dca_states.len
+            end_st = dca_states[esi]
+            if !self.contains_u16(pre_loop_states, end_st)
+              ek = edge_mark
+              while ek < edge_end
+                e0 = @builder.edges[ek]
+                if e0.intent_id == active_intent.intent_id and self.contains_u16(pre_loop_states, e0.state_current)
+                  back_e = hvt.DcaEdge.zero()
+                  back_e.intent_id = e0.intent_id
+                  back_e.state_current = end_st
+                  back_e.call_site_id = e0.call_site_id
+                  back_e.cap_kind = e0.cap_kind
+                  back_e.state_next = e0.state_next
+                  back_e.flags = e0.flags
+                  @builder.add_edge(back_e)
+                end
+                ek += 1
+              end
+            end
+            esi += 1
+          end
+        end
+        self.merge_u16_set(dca_states, pre_loop_states)
+      elsif st.kind == par.FlowStmtKind.arena_stmt
+        ao_a = hvt.Origin.trusted
+        ap_a = cur_pc_q8
+        ar_a: U16 = 0
+        self.check_stmts_tail(fn_decl, env, st.body, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, emit_mode, &ao_a, &ap_a, &ar_a)
+        out_tail_o.* = ao_a
+        out_tail_p.* = ap_a
+        out_tail_r.* = ar_a
+      elsif st.kind == par.FlowStmtKind.intent_stmt
+        ispec = st.intent_spec
+        if ispec != nil
+          if emit_mode
+            if fn_decl.has_auth and ispec.auth.to_u8 < fn_decl.auth.to_u8
+              self.add_err(ispec.line, "with_intent(label: \"#{ispec.label}\") auth tier is weaker than enclosing @[auth] requirement on '#{fn_decl.name}'")
+            end
+            desc = hvt.IntentDesc.zero()
+            desc.intent_id = ispec.intent_id
+            desc.caps_mask = ispec.caps_mask
+            desc.max_ops = ispec.max_ops
+            desc.egress_bytes_max = ispec.egress_bytes_max
+            desc.max_entropy_delta_q8 = ispec.max_entropy_delta_q8
+            desc.mode = ispec.mode.to_u8
+            desc.auth = ispec.auth.to_u8
+            desc.label_off = @builder.add_string(ispec.label)
+            if ispec.has_path_prefix
+              desc.prefix_off = @builder.add_string(ispec.path_prefix)
+            else
+              desc.prefix_off = 0xFFFFFFFF
+            end
+            if ispec.has_net_allow
+              desc.net_allow_off = @builder.add_string(ispec.net_allow_csv)
+            else
+              desc.net_allow_off = 0xFFFFFFFF
+            end
+            @builder.add_intent(desc)
+          end
+
+          local_states = Array[U16].new()
+          local_states.push(0)
+          local_next_st: U16 = 1
+          io_i = hvt.Origin.trusted
+          ip_i = cur_pc_q8
+          ir_i: U16 = 0
+          self.check_stmts_tail(fn_decl, env, st.body, cur_pc_q8, ispec, local_states, &local_next_st, emit_mode, &io_i, &ip_i, &ir_i)
+        end
+      end
+      i += 1
     end
   end
 
@@ -679,160 +1165,10 @@ class FlowChecker
     dca_states: Array[U16],
     next_dca_state_ptr: Ptr[U16]
   ) -> Void
-    i: Usize = 0
-    while i < stmts.len
-      st = stmts[i]
-      if st.has_declassify and !fn_decl.is_sanitizer
-        self.add_err(st.line, "'.declassify_trusted' is restricted to @[sanitizer] functions")
-      end
-
-      if st.kind == par.FlowStmtKind.assign_stmt
-        ro = hvt.Origin.trusted
-        rp = cur_pc_q8
-        rr: U16 = 0
-        cs = st.rhs_call
-        if cs != nil
-          self.eval_call_flow(fn_decl, env, cs, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro, &rp, &rr)
-        else
-          self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro, &rp, &rr)
-          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro, &rp, &rr)
-        end
-        if st.has_declassify and fn_decl.is_sanitizer
-          ro = hvt.Origin.trusted
-          rp = 0
-          rr = 0
-        end
-        self.set_var(env, st.target_var, ro, rp, rr)
-      elsif st.kind == par.FlowStmtKind.expr_stmt
-        cs2 = st.rhs_call
-        if cs2 != nil
-          ro2 = hvt.Origin.trusted
-          rp2 = cur_pc_q8
-          rr2: U16 = 0
-          self.eval_call_flow(fn_decl, env, cs2, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro2, &rp2, &rr2)
-        elsif st.nested_calls.len > 0
-          ro2b = hvt.Origin.trusted
-          rp2b = cur_pc_q8
-          rr2b: U16 = 0
-          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro2b, &rp2b, &rr2b)
-        end
-      elsif st.kind == par.FlowStmtKind.return_stmt
-        ro3 = hvt.Origin.trusted
-        rp3 = cur_pc_q8
-        rr3: U16 = 0
-        cs3 = st.rhs_call
-        if cs3 != nil
-          self.eval_call_flow(fn_decl, env, cs3, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro3, &rp3, &rr3)
-        else
-          self.join_refs(env, st.rhs_refs, cur_pc_q8, &ro3, &rp3, &rr3)
-          self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &ro3, &rp3, &rr3)
-        end
-        if st.has_declassify and fn_decl.is_sanitizer
-          ro3 = hvt.Origin.trusted
-          rp3 = 0
-          rr3 = 0
-        end
-        # Disallow implicit narrowing to higher trust on return (unless sanitizer declassified).
-        if ro3.to_u8 > fn_decl.ret_origin.to_u8 and !fn_decl.is_sanitizer
-          self.add_err(st.line, "cannot implicitly narrow provenance from '~#{origin_name(ro3)}' to '~#{origin_name(fn_decl.ret_origin)}' on return")
-        end
-      elsif st.kind == par.FlowStmtKind.if_stmt
-        co = hvt.Origin.trusted
-        cp = cur_pc_q8
-        cr: U16 = 0
-        self.join_refs(env, st.cond_refs, cur_pc_q8, &co, &cp, &cr)
-        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &co, &cp, &cr)
-        branch_pc = cp
-        if is_untrusted_origin(co)
-          branch_pc = sat_add_q8(cp, 256)
-        end
-        pre_states = self.clone_u16_array(dca_states)
-        then_states = self.clone_u16_array(pre_states)
-        else_states = self.clone_u16_array(pre_states)
-        self.check_stmts(fn_decl, env, st.body, branch_pc, active_intent, then_states, next_dca_state_ptr)
-        if st.else_body.len > 0
-          self.check_stmts(fn_decl, env, st.else_body, branch_pc, active_intent, else_states, next_dca_state_ptr)
-        end
-        while dca_states.len > 0
-          _ = dca_states.pop()
-        end
-        self.merge_u16_set(dca_states, then_states)
-        self.merge_u16_set(dca_states, else_states)
-      elsif st.kind == par.FlowStmtKind.match_stmt
-        so = hvt.Origin.trusted
-        sp = cur_pc_q8
-        sr: U16 = 0
-        self.join_refs(env, st.scrutinee_refs, cur_pc_q8, &so, &sp, &sr)
-        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &so, &sp, &sr)
-        branch_pc = sp
-        if is_untrusted_origin(so)
-          branch_pc = sat_add_q8(sp, ceil_q8_log2(st.arms.len))
-        end
-        pre_m = self.clone_u16_array(dca_states)
-        merged_m = Array[U16].new()
-        ai: Usize = 0
-        while ai < st.arms.len
-          arm_states = self.clone_u16_array(pre_m)
-          self.check_stmts(fn_decl, env, st.arms[ai].body, branch_pc, active_intent, arm_states, next_dca_state_ptr)
-          self.merge_u16_set(merged_m, arm_states)
-          ai += 1
-        end
-        if merged_m.len > 0
-          while dca_states.len > 0
-            _ = dca_states.pop()
-          end
-          self.merge_u16_set(dca_states, merged_m)
-        end
-        if st.target_var.len > 0
-          # Variable assigned from match carries the enclosing branch_pc (and trusted enum tag if literal variants).
-          self.set_var(env, st.target_var, hvt.Origin.trusted, branch_pc, sr)
-        end
-      elsif st.kind == par.FlowStmtKind.while_stmt or st.kind == par.FlowStmtKind.for_stmt
-        lo = hvt.Origin.trusted
-        lp = cur_pc_q8
-        lr: U16 = 0
-        self.join_refs(env, st.cond_refs, cur_pc_q8, &lo, &lp, &lr)
-        self.eval_nested_calls(fn_decl, env, st.nested_calls, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, &lo, &lp, &lr)
-        loop_pc = lp
-        if is_untrusted_origin(lo)
-          loop_pc = 0xFFFF
-        end
-        self.check_stmts(fn_decl, env, st.body, loop_pc, active_intent, dca_states, next_dca_state_ptr)
-      elsif st.kind == par.FlowStmtKind.intent_stmt
-        ispec = st.intent_spec
-        if ispec != nil
-          if fn_decl.has_auth and ispec.auth.to_u8 < fn_decl.auth.to_u8
-            self.add_err(ispec.line, "with_intent(label: \"#{ispec.label}\") auth tier is weaker than enclosing @[auth] requirement on '#{fn_decl.name}'")
-          end
-          desc = hvt.IntentDesc.zero()
-          desc.intent_id = ispec.intent_id
-          desc.caps_mask = ispec.caps_mask
-          desc.max_ops = ispec.max_ops
-          desc.egress_bytes_max = ispec.egress_bytes_max
-          desc.max_entropy_delta_q8 = ispec.max_entropy_delta_q8
-          desc.mode = ispec.mode.to_u8
-          desc.auth = ispec.auth.to_u8
-          desc.label_off = @builder.add_string(ispec.label)
-          if ispec.has_path_prefix
-            desc.prefix_off = @builder.add_string(ispec.path_prefix)
-          else
-            desc.prefix_off = 0xFFFFFFFF
-          end
-          if ispec.has_net_allow
-            desc.net_allow_off = @builder.add_string(ispec.net_allow_csv)
-          else
-            desc.net_allow_off = 0xFFFFFFFF
-          end
-          @builder.add_intent(desc)
-
-          local_states = Array[U16].new()
-          local_states.push(0)
-          local_next_st: U16 = 1
-          self.check_stmts(fn_decl, env, st.body, cur_pc_q8, ispec, local_states, &local_next_st)
-        end
-      end
-      i += 1
-    end
+    to = hvt.Origin.trusted
+    tp = cur_pc_q8
+    tr: U16 = 0
+    self.check_stmts_tail(fn_decl, env, stmts, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, true, &to, &tp, &tr)
   end
 
   def check_funcs() -> Void
@@ -854,8 +1190,8 @@ class FlowChecker
     end
   end
 
-  # Map event field name to Broker read-only register index r0..r9.
-  def event_field_reg(kind: hvt.EventKind, name: String) -> U8
+  # Map event field name to Broker read-only register index r0..r9, or -1 if invalid.
+  def event_field_reg_opt(kind: hvt.EventKind, name: String) -> I32
     if name == "cid" or name == "causal_id"
       return 0
     elsif kind == hvt.EventKind.ipc_burst
@@ -887,7 +1223,7 @@ class FlowChecker
         return 1
       end
     end
-    0
+    -1
   end
 
   def emit_load_const(dst_reg: U8, val: I64) -> Void
@@ -905,9 +1241,27 @@ class FlowChecker
 
   def emit_meta_expr(kind: hvt.EventKind, e: par.MetaExpr, dst_reg: U8, next_scratch: U8) -> U8
     if e.kind == par.MetaExprKind.var_ref
-      return self.event_field_reg(kind, e.text)
+      ridx = self.event_field_reg_opt(kind, e.text)
+      if ridx < 0
+        self.add_err(e.line, "unknown event field '#{e.text}' in meta handler for #{bcg.event_kind_name(kind.to_u16)}")
+        return 0
+      end
+      return ridx.to_u8
     elsif e.kind == par.MetaExprKind.int_val or e.kind == par.MetaExprKind.float_q8
       self.emit_load_const(dst_reg, e.int_v)
+      return dst_reg
+    elsif e.kind == par.MetaExprKind.unary_not
+      le0 = e.left
+      if le0 == nil
+        self.emit_load_const(dst_reg, 1)
+        return dst_reg
+      end
+      s1 = next_scratch
+      if s1 >= 31
+        s1 = 31
+      end
+      rl0 = self.emit_meta_expr(kind, le0, s1, s1 + 1)
+      _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.log_not, dst_reg, rl0, 0))
       return dst_reg
     elsif e.kind == par.MetaExprKind.bin_op
       le = e.left
@@ -917,14 +1271,34 @@ class FlowChecker
         return dst_reg
       end
       s1 = next_scratch
-      s2 = next_scratch + 1
+      if s1 >= 31
+        self.add_err(e.line, "meta expression nesting exceeds HVBC scratch register budget")
+        return dst_reg
+      end
+      s2 = s1 + 1
       if s2 >= 32
         s2 = 31
       end
       rl = self.emit_meta_expr(kind, le, s1, s2)
-      rr = self.emit_meta_expr(kind, re, s2, s2)
+      next_after_r = s2 + 1
+      if next_after_r >= 32
+        next_after_r = 31
+      end
+      rr: U8 = 0
+      if e.text == "*" and re.kind == par.MetaExprKind.int_val
+        self.emit_load_const(s2, re.int_v * 256)
+        rr = s2
+      else
+        rr = self.emit_meta_expr(kind, re, s2, next_after_r)
+      end
       op = hvt.HvbcOp.cmp_eq
-      if e.text == "<"
+      if e.text == "+"
+        op = hvt.HvbcOp.add
+      elsif e.text == "-"
+        op = hvt.HvbcOp.sub
+      elsif e.text == "*"
+        op = hvt.HvbcOp.mul_q8
+      elsif e.text == "<"
         op = hvt.HvbcOp.cmp_lt
       elsif e.text == "<="
         op = hvt.HvbcOp.cmp_le
@@ -1003,12 +1377,19 @@ class FlowChecker
   end
 
   def compile_metas() -> Void
+    seen_events = Array[U16].new()
     mi: Usize = 0
     while mi < @prog.metas.len
       md = @prog.metas[mi]
       hi: Usize = 0
       while hi < md.handlers.len
         h = md.handlers[hi]
+        ek_u16 = h.event_kind.to_u16
+        if self.contains_u16(seen_events, ek_u16)
+          self.add_err(h.line, "duplicate meta handler for #{bcg.event_kind_name(ek_u16)}")
+        else
+          seen_events.push(ek_u16)
+        end
         pc_start = @builder.current_pc()
         ended = self.emit_meta_stmts(h.event_kind, h.stmts)
         if !ended
@@ -1051,6 +1432,94 @@ end
 def analyze_program(prog: par.HvProgram, policy_strict: Bool, allow_trusted_ffi: Bool) -> FlowResult
   empty_dirs = Array[String].new()
   analyze_program_with_paths(prog, policy_strict, allow_trusted_ffi, empty_dirs)
+end
+
+def json_escape_str(s: String) -> String
+  out = Array[U8].new()
+  p = s.cstr
+  i: Usize = 0
+  while i < s.len
+    c = p[i]
+    if c == 34
+      out.push(92)
+      out.push(34)
+    elsif c == 92
+      out.push(92)
+      out.push(92)
+    elsif c == 10
+      out.push(92)
+      out.push(110)
+    elsif c == 13
+      out.push(92)
+      out.push(114)
+    elsif c == 9
+      out.push(92)
+      out.push(116)
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def print_check_json(entry: String, parse_errors: Array[String], res: FlowResult?) -> Void
+  ok = (parse_errors.len == 0)
+  hvbc_len: Usize = 0
+  if res != nil
+    if res.errors.len > 0
+      ok = false
+    end
+    hvbc_len = res.hvbc_bytes.len
+  end
+  ok_s = "false"
+  if ok
+    ok_s = "true"
+  end
+  puts("{")
+  puts("  \"file\": \"#{json_escape_str(entry)}\",")
+  puts("  \"ok\": #{ok_s},")
+  puts("  \"hvbc_bytes\": #{hvbc_len},")
+  puts("  \"diagnostics\": [")
+  first_d = true
+  pi: Usize = 0
+  while pi < parse_errors.len
+    comma = ""
+    if !first_d
+      comma = ","
+    end
+    first_d = false
+    puts("    #{comma}{\"kind\": \"parse\", \"message\": \"#{json_escape_str(parse_errors[pi])}\"}")
+    pi += 1
+  end
+  if res != nil
+    fi: Usize = 0
+    while fi < res.errors.len
+      comma = ""
+      if !first_d
+        comma = ","
+      end
+      first_d = false
+      puts("    #{comma}{\"kind\": \"flow\", \"message\": \"#{json_escape_str(res.errors[fi])}\"}")
+      fi += 1
+    end
+  end
+  puts("  ],")
+  puts("  \"sinks\": [")
+  if res != nil
+    ri: Usize = 0
+    while ri < res.reports.len
+      r = res.reports[ri]
+      comma = ""
+      if ri > 0
+        comma = ","
+      end
+      puts("    #{comma}{\"func\": \"#{json_escape_str(r.func_name)}\", \"sink\": \"#{json_escape_str(r.sink_name)}\", \"line\": #{r.line}, \"origin\": \"#{origin_name(r.origin)}\", \"pc_bits\": \"#{format_q8(r.pc_q8)}\", \"res_bits\": \"#{format_q8(r.res_q8)}\", \"status\": \"#{json_escape_str(r.status)}\"}")
+      ri += 1
+    end
+  end
+  puts("  ]")
+  puts("}")
 end
 
 def print_explain_flow(res: FlowResult) -> Void

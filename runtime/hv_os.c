@@ -130,11 +130,12 @@ typedef struct HvWinIpc {
     HANDLE child_proc;
     HANDLE con_in;
     HANDLE con_out;
+    HANDLE ledger_h;
     uint8_t *shm_ring;
     size_t shm_size;
 } HvWinIpc;
 
-static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
 static HANDLE g_hv_win_host_rx = NULL;
 static HANDLE g_hv_win_host_tx = NULL;
 static char g_win_scopes[HV_WIN_MAX_SCOPES][HV_MAX_PATH_LEN];
@@ -366,6 +367,25 @@ int32_t hv_os_ipc_init(void) {
         if (co != INVALID_HANDLE_VALUE) CloseHandle(co);
     }
 
+    /* Open pre-fork Broker-only HV_LEDGER_OUT audit sink if requested. */
+    {
+        char lpath[HV_MAX_PATH_LEN];
+        DWORD ln = GetEnvironmentVariableA("HV_LEDGER_OUT", lpath, (DWORD)sizeof(lpath));
+        if (ln > 0 && ln < sizeof(lpath)) {
+            HANDLE lh = CreateFileA(lpath, FILE_APPEND_DATA | GENERIC_WRITE, FILE_SHARE_READ,
+                                    &sa_noinh, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (lh != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fsz;
+                if (GetFileSizeEx(lh, &fsz) && fsz.QuadPart == 0) {
+                    const uint8_t hdr[8] = { 'H', 'V', 'L', 'G', 0x04, 0x00, 0x00, 0x00 };
+                    DWORD wn = 0;
+                    (void)WriteFile(lh, hdr, 8, &wn, NULL);
+                }
+                g_hv_win.ledger_h = lh;
+            }
+        }
+    }
+
     g_hv_win.is_target = 0;
     g_hv_win.rd_pipe = t2b_r;
     g_hv_win.wr_pipe = b2t_w;
@@ -454,11 +474,6 @@ int32_t hv_os_fork_target(void) {
             CloseHandle(rest_tok);
         }
         CloseHandle(cur_tok);
-    }
-    if (!spawned) {
-        spawned = CreateProcessA(exe_path, GetCommandLineA(),
-                                 NULL, NULL, TRUE, CREATE_SUSPENDED,
-                                 NULL, NULL, &si, &pi);
     }
     SetEnvironmentVariableA("_HV_TARGET_IPC", NULL);
 
@@ -649,13 +664,56 @@ static int hv_win_build_scoped_path(int32_t dir_fd, const char *rel, char *out_f
     if (dir_fd < 1 || dir_fd > HV_WIN_MAX_SCOPES) return -1;
     int idx = dir_fd - 1;
     if (!g_win_scope_used[idx]) return -1;
-    int n = snprintf(out_full, out_cap, "%s\\%s", g_win_scopes[idx], rel);
+    const char *root = g_win_scopes[idx];
+    size_t root_len = strlen(root);
+    if (!rel || rel[0] == '\0') {
+        if (root_len + 1 > out_cap) return -1;
+        memcpy(out_full, root, root_len + 1);
+        DWORD rattr = GetFileAttributesA(out_full);
+        if (rattr != INVALID_FILE_ATTRIBUTES && (rattr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            return -2;
+        }
+        return 0;
+    }
+    int n = snprintf(out_full, out_cap, "%s\\%s", root, rel);
     if (n <= 0 || (size_t)n >= out_cap) return -1;
-    DWORD attr = GetFileAttributesA(out_full);
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        return -2;
+    /* Walk every path component under root and reject intermediate or final reparse points. */
+    char probe[HV_MAX_PATH_LEN];
+    if ((size_t)n >= sizeof(probe)) return -1;
+    memcpy(probe, out_full, (size_t)n + 1);
+    for (size_t i = root_len + 1; i <= (size_t)n; i++) {
+        if (probe[i] == '\\' || probe[i] == '\0') {
+            char saved = probe[i];
+            probe[i] = '\0';
+            DWORD attr = GetFileAttributesA(probe);
+            probe[i] = saved;
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                return -2;
+            }
+        }
     }
     return 0;
+}
+
+static int hv_win_extract_rel_allow_empty(const char *prefix, const char *full_path, char *out_rel, size_t out_cap) {
+    size_t plen = strlen(prefix);
+    size_t flen = strlen(full_path);
+    if (plen == 0) return -1;
+    while (plen > 0 && (prefix[plen - 1] == '/' || prefix[plen - 1] == '\\')) plen--;
+    if (flen < plen) return -1;
+    for (size_t i = 0; i < plen; i++) {
+        char a = (prefix[i] == '/') ? '\\' : prefix[i];
+        char b = (full_path[i] == '/') ? '\\' : full_path[i];
+        if (a != b) return -1;
+    }
+    const char *rest = full_path + plen;
+    if (*rest == '\0' || (*rest == '/' && rest[1] == '\0') || (*rest == '\\' && rest[1] == '\0')) {
+        if (out_cap < 1) return -1;
+        out_rel[0] = '\0';
+        return 0;
+    }
+    if (*rest != '/' && *rest != '\\') return -1;
+    return hv_win_extract_rel(prefix, full_path, out_rel, out_cap);
 }
 
 int32_t hv_os_open_dir_scope(const char *prefix) {
@@ -769,6 +827,101 @@ int32_t hv_os_delete_scoped(int32_t dir_fd, const char *prefix, const char *full
     int brc = hv_win_build_scoped_path(dir_fd, rel, target_full, sizeof(target_full));
     if (brc != 0) return brc;
     return DeleteFileA(target_full) ? 0 : -1;
+}
+
+int32_t hv_os_delete_rel(int32_t dir_fd, const char *rel) {
+    if (!rel || rel[0] == '\0') return -1;
+    char target_full[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, rel, target_full, sizeof(target_full));
+    if (brc != 0) return brc;
+    return DeleteFileA(target_full) ? 0 : -1;
+}
+
+int64_t hv_os_read_raw_at(int32_t dir_fd, const char *rel, uint8_t *out_buf, uint32_t max_len) {
+    if (!rel || rel[0] == '\0') return -1;
+    char target[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, rel, target, sizeof(target));
+    if (brc != 0) return brc;
+    HANDLE h = CreateFileA(target, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    uint32_t total = 0;
+    while (total < max_len) {
+        DWORD n = 0;
+        if (!ReadFile(h, out_buf + total, (DWORD)(max_len - total), &n, NULL)) {
+            CloseHandle(h);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (uint32_t)n;
+    }
+    CloseHandle(h);
+    return (int64_t)total;
+}
+
+int32_t hv_os_validate_scoped_path(int32_t dir_fd, const char *prefix, const char *full_path, char *out_rel, uint32_t rel_cap) {
+    if (hv_win_extract_rel(prefix, full_path, out_rel, (size_t)rel_cap) != 0) return -2;
+    char target_full[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, out_rel, target_full, sizeof(target_full));
+    if (brc != 0) return brc;
+    DWORD attr = GetFileAttributesA(target_full);
+    if (attr == INVALID_FILE_ATTRIBUTES) return -1;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) return -1;
+    return 0;
+}
+
+int32_t hv_os_stat_scoped(int32_t dir_fd, const char *prefix, const char *full_path, uint8_t *out_stat24) {
+    char rel[HV_MAX_PATH_LEN];
+    if (hv_win_extract_rel_allow_empty(prefix, full_path, rel, sizeof(rel)) != 0) return -2;
+    char target[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, rel, target, sizeof(target));
+    if (brc != 0) return brc;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(target, GetFileExInfoStandard, &fad)) return -1;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return -2;
+    uint64_t sz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    uint64_t ft = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    int64_t mtime = (ft >= 116444736000000000ULL) ? (int64_t)((ft - 116444736000000000ULL) / 10000000ULL) : 0;
+    uint32_t mode = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 0040755U : 0100644U;
+    uint8_t is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+    uint8_t is_file = is_dir ? 0 : 1;
+    memset(out_stat24, 0, 24);
+    memcpy(out_stat24 + 0, &sz, 8);
+    memcpy(out_stat24 + 8, &mtime, 8);
+    memcpy(out_stat24 + 16, &mode, 4);
+    out_stat24[20] = is_dir;
+    out_stat24[21] = is_file;
+    return 0;
+}
+
+int64_t hv_os_list_dir_scoped(int32_t dir_fd, const char *prefix, const char *full_path, uint8_t *out_buf, uint32_t max_len) {
+    char rel[HV_MAX_PATH_LEN];
+    if (hv_win_extract_rel_allow_empty(prefix, full_path, rel, sizeof(rel)) != 0) return -2;
+    char dir_full[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, rel, dir_full, sizeof(dir_full));
+    if (brc != 0) return brc;
+    char pat[HV_MAX_PATH_LEN];
+    int pn = snprintf(pat, sizeof(pat), "%s\\*", dir_full);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) return -1;
+    WIN32_FIND_DATAA fd;
+    HANDLE fh = FindFirstFileA(pat, &fd);
+    if (fh == INVALID_HANDLE_VALUE) return -1;
+    uint32_t off = 0;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (strncmp(fd.cFileName, ".hv_stage.", 10) == 0) continue;
+        size_t nlen = strlen(fd.cFileName);
+        if (off + nlen + 1 > max_len) break;
+        memcpy(out_buf + off, fd.cFileName, nlen);
+        off += (uint32_t)nlen;
+        out_buf[off++] = '\n';
+    } while (FindNextFileA(fh, &fd));
+    FindClose(fh);
+    return (int64_t)off;
+}
+
+int32_t hv_os_ledger_write(const uint8_t *entries_ptr, uint32_t byte_len) {
+    if (!g_hv_win.ledger_h || !entries_ptr || byte_len == 0) return 0;
+    return hv_win_write_all(g_hv_win.ledger_h, entries_ptr, byte_len);
 }
 
 extern void *hl_tls_connect(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, char *err_buf, size_t err_cap);
@@ -1037,6 +1190,7 @@ int32_t hv_os_load_broker_key(uint8_t out_seed[32]) {
 #else /* POSIX (Linux, FreeBSD, macOS) */
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+#include <dirent.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1107,12 +1261,13 @@ typedef struct HvIpcChannel {
     int target_fd;
     int tty_fd;
     int hid_fd;
+    int ledger_fd;
     int target_pid;
     uint8_t *shm_ring;
     size_t shm_size;
 } HvIpcChannel;
 
-static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, -1, NULL, 0 };
+static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, -1, -1, NULL, 0 };
 static int g_hv_host_rx_fd = -1;
 static int g_hv_host_tx_fd = -1;
 
@@ -1376,6 +1531,8 @@ int32_t hv_os_ipc_init(void) {
             return -1;
         }
     }
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     hv_set_nosigpipe(fds[0]);
     hv_set_nosigpipe(fds[1]);
     void *mem = mmap(NULL, HV_SHM_RING_BYTES, PROT_READ | PROT_WRITE,
@@ -1387,7 +1544,7 @@ int32_t hv_os_ipc_init(void) {
     }
     memset(mem, 0, HV_SHM_RING_BYTES);
 
-    /* Pre-fork Broker-exclusive FIDO2 HID and /dev/tty descriptors (high FDs >= 64). */
+    /* Pre-fork Broker-exclusive FIDO2 HID, /dev/tty, and optional HV_LEDGER_OUT descriptors. */
     int hid_high = hv_probe_fido_hid_fd();
     int tty_raw = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY);
     int tty_high = -1;
@@ -1395,11 +1552,26 @@ int32_t hv_os_ipc_init(void) {
         tty_high = fcntl(tty_raw, F_DUPFD_CLOEXEC, 64);
         close(tty_raw);
     }
+    int ledger_fd = -1;
+    const char *lpath = getenv("HV_LEDGER_OUT");
+    if (lpath && lpath[0] != '\0') {
+        int lraw = open(lpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (lraw >= 0) {
+            struct stat lst;
+            if (fstat(lraw, &lst) == 0 && lst.st_size == 0) {
+                const uint8_t hdr[8] = { 'H', 'V', 'L', 'G', 0x04, 0x00, 0x00, 0x00 };
+                (void)hv_fd_write_all(lraw, hdr, 8);
+            }
+            ledger_fd = fcntl(lraw, F_DUPFD_CLOEXEC, 64);
+            close(lraw);
+        }
+    }
 
     g_hv_ipc.broker_fd = fds[0];
     g_hv_ipc.target_fd = fds[1];
     g_hv_ipc.tty_fd = tty_high;
     g_hv_ipc.hid_fd = hid_high;
+    g_hv_ipc.ledger_fd = ledger_fd;
     g_hv_ipc.target_pid = -1;
     g_hv_ipc.shm_ring = (uint8_t *)mem;
     g_hv_ipc.shm_size = HV_SHM_RING_BYTES;
@@ -1440,6 +1612,10 @@ int32_t hv_os_fork_target(void) {
         if (g_hv_ipc.hid_fd >= 0) {
             close(g_hv_ipc.hid_fd);
             g_hv_ipc.hid_fd = -1;
+        }
+        if (g_hv_ipc.ledger_fd >= 0) {
+            close(g_hv_ipc.ledger_fd);
+            g_hv_ipc.ledger_fd = -1;
         }
         if (g_hv_host_rx_fd >= 0) {
             close(g_hv_host_rx_fd);
@@ -1515,9 +1691,9 @@ static int hv_apply_linux_landlock(void) {
     return 0;
 }
 
-#define HV_DENY_SYSCALL(nr_const) \
+#define HV_ALLOW_SYSCALL(nr_const) \
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr_const), 0, 1), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA))
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 
 static int hv_apply_linux_seccomp(void) {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -1527,222 +1703,126 @@ static int hv_apply_linux_seccomp(void) {
     const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
 #endif
     const uint32_t self_tgid = (uint32_t)getpid();
-    /* Deny ambient filesystem, network, io_uring, process-spawn, namespace,
-     * cross-process memory, kernel-module, and ptrace syscalls with EPERM. */
+    /* Default-deny capability-grade syscall allowlist (mirroring FreeBSD Capsicum):
+     * permits only existing-FD I/O, anonymous memory management, STW GC signals,
+     * in-process pthreads (argument-verified clone + self-tgid tgkill), time,
+     * CSPRNG, and connected Broker IPC; every other syscall fails with EPERM. */
     struct sock_filter filter[] = {
-        /* Load architecture */
+        /* Verify architecture */
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, expected_arch, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         /* Load syscall nr */
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),
-        /* Ambient filesystem open / create / mutate / mount */
-#ifdef __NR_open
-        HV_DENY_SYSCALL(__NR_open),
+
+        /* Existing-FD I/O & Broker IPC */
+#ifdef __NR_read
+        HV_ALLOW_SYSCALL(__NR_read),
 #endif
-#ifdef __NR_openat
-        HV_DENY_SYSCALL(__NR_openat),
+#ifdef __NR_write
+        HV_ALLOW_SYSCALL(__NR_write),
 #endif
-#ifdef __NR_openat2
-        HV_DENY_SYSCALL(__NR_openat2),
+#ifdef __NR_readv
+        HV_ALLOW_SYSCALL(__NR_readv),
 #endif
-#ifdef __NR_creat
-        HV_DENY_SYSCALL(__NR_creat),
+#ifdef __NR_writev
+        HV_ALLOW_SYSCALL(__NR_writev),
 #endif
-#ifdef __NR_unlink
-        HV_DENY_SYSCALL(__NR_unlink),
+#ifdef __NR_pread64
+        HV_ALLOW_SYSCALL(__NR_pread64),
 #endif
-#ifdef __NR_unlinkat
-        HV_DENY_SYSCALL(__NR_unlinkat),
+#ifdef __NR_pwrite64
+        HV_ALLOW_SYSCALL(__NR_pwrite64),
 #endif
-#ifdef __NR_rename
-        HV_DENY_SYSCALL(__NR_rename),
+#ifdef __NR_close
+        HV_ALLOW_SYSCALL(__NR_close),
 #endif
-#ifdef __NR_renameat
-        HV_DENY_SYSCALL(__NR_renameat),
+#ifdef __NR_lseek
+        HV_ALLOW_SYSCALL(__NR_lseek),
 #endif
-#ifdef __NR_renameat2
-        HV_DENY_SYSCALL(__NR_renameat2),
+#ifdef __NR_fstat
+        HV_ALLOW_SYSCALL(__NR_fstat),
 #endif
-#ifdef __NR_link
-        HV_DENY_SYSCALL(__NR_link),
+#ifdef __NR_recvfrom
+        HV_ALLOW_SYSCALL(__NR_recvfrom),
 #endif
-#ifdef __NR_linkat
-        HV_DENY_SYSCALL(__NR_linkat),
+#ifdef __NR_sendto
+        /* Permit sendto() strictly with dest_addr == NULL (connected Broker IPC fd). */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 6),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[4]))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[4]) + 4)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
-#ifdef __NR_symlink
-        HV_DENY_SYSCALL(__NR_symlink),
+#ifdef __NR_poll
+        HV_ALLOW_SYSCALL(__NR_poll),
 #endif
-#ifdef __NR_symlinkat
-        HV_DENY_SYSCALL(__NR_symlinkat),
+#ifdef __NR_ppoll
+        HV_ALLOW_SYSCALL(__NR_ppoll),
 #endif
-#ifdef __NR_mkdir
-        HV_DENY_SYSCALL(__NR_mkdir),
+#ifdef __NR_select
+        HV_ALLOW_SYSCALL(__NR_select),
 #endif
-#ifdef __NR_mkdirat
-        HV_DENY_SYSCALL(__NR_mkdirat),
+#ifdef __NR_pselect6
+        HV_ALLOW_SYSCALL(__NR_pselect6),
 #endif
-#ifdef __NR_rmdir
-        HV_DENY_SYSCALL(__NR_rmdir),
+
+        /* Memory allocation & GC heap */
+#ifdef __NR_mmap
+        HV_ALLOW_SYSCALL(__NR_mmap),
 #endif
-#ifdef __NR_chmod
-        HV_DENY_SYSCALL(__NR_chmod),
+#ifdef __NR_munmap
+        HV_ALLOW_SYSCALL(__NR_munmap),
 #endif
-#ifdef __NR_fchmod
-        HV_DENY_SYSCALL(__NR_fchmod),
+#ifdef __NR_mprotect
+        HV_ALLOW_SYSCALL(__NR_mprotect),
 #endif
-#ifdef __NR_fchmodat
-        HV_DENY_SYSCALL(__NR_fchmodat),
+#ifdef __NR_mremap
+        HV_ALLOW_SYSCALL(__NR_mremap),
 #endif
-#ifdef __NR_fchmodat2
-        HV_DENY_SYSCALL(__NR_fchmodat2),
+#ifdef __NR_brk
+        HV_ALLOW_SYSCALL(__NR_brk),
 #endif
-#ifdef __NR_chown
-        HV_DENY_SYSCALL(__NR_chown),
+#ifdef __NR_madvise
+        HV_ALLOW_SYSCALL(__NR_madvise),
 #endif
-#ifdef __NR_fchown
-        HV_DENY_SYSCALL(__NR_fchown),
+
+        /* Signals & STW GC safepoints */
+#ifdef __NR_rt_sigaction
+        HV_ALLOW_SYSCALL(__NR_rt_sigaction),
 #endif
-#ifdef __NR_lchown
-        HV_DENY_SYSCALL(__NR_lchown),
+#ifdef __NR_rt_sigprocmask
+        HV_ALLOW_SYSCALL(__NR_rt_sigprocmask),
 #endif
-#ifdef __NR_fchownat
-        HV_DENY_SYSCALL(__NR_fchownat),
+#ifdef __NR_rt_sigreturn
+        HV_ALLOW_SYSCALL(__NR_rt_sigreturn),
 #endif
-#ifdef __NR_truncate
-        HV_DENY_SYSCALL(__NR_truncate),
+#ifdef __NR_rt_sigsuspend
+        HV_ALLOW_SYSCALL(__NR_rt_sigsuspend),
 #endif
-#ifdef __NR_mknod
-        HV_DENY_SYSCALL(__NR_mknod),
+#ifdef __NR_sigaltstack
+        HV_ALLOW_SYSCALL(__NR_sigaltstack),
 #endif
-#ifdef __NR_mknodat
-        HV_DENY_SYSCALL(__NR_mknodat),
+#ifdef __NR_tgkill
+        /* Permit tgkill() strictly within our own thread group (pthread_kill / STW GC). */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 4),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, self_tgid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
-#ifdef __NR_mount
-        HV_DENY_SYSCALL(__NR_mount),
-#endif
-#ifdef __NR_umount2
-        HV_DENY_SYSCALL(__NR_umount2),
-#endif
-#ifdef __NR_pivot_root
-        HV_DENY_SYSCALL(__NR_pivot_root),
-#endif
-#ifdef __NR_chroot
-        HV_DENY_SYSCALL(__NR_chroot),
-#endif
-#ifdef __NR_chdir
-        HV_DENY_SYSCALL(__NR_chdir),
-#endif
-#ifdef __NR_fchdir
-        HV_DENY_SYSCALL(__NR_fchdir),
-#endif
-#ifdef __NR_open_by_handle_at
-        HV_DENY_SYSCALL(__NR_open_by_handle_at),
-#endif
-#ifdef __NR_name_to_handle_at
-        HV_DENY_SYSCALL(__NR_name_to_handle_at),
-#endif
-#ifdef __NR_memfd_create
-        HV_DENY_SYSCALL(__NR_memfd_create),
-#endif
-#ifdef __NR_memfd_secret
-        HV_DENY_SYSCALL(__NR_memfd_secret),
-#endif
-        /* Ambient network creation & connection */
-#ifdef __NR_socket
-        HV_DENY_SYSCALL(__NR_socket),
-#endif
-#ifdef __NR_socketpair
-        HV_DENY_SYSCALL(__NR_socketpair),
-#endif
-#ifdef __NR_connect
-        HV_DENY_SYSCALL(__NR_connect),
-#endif
-#ifdef __NR_bind
-        HV_DENY_SYSCALL(__NR_bind),
-#endif
-#ifdef __NR_listen
-        HV_DENY_SYSCALL(__NR_listen),
-#endif
-#ifdef __NR_accept
-        HV_DENY_SYSCALL(__NR_accept),
-#endif
-#ifdef __NR_accept4
-        HV_DENY_SYSCALL(__NR_accept4),
-#endif
-#ifdef __NR_setsockopt
-        HV_DENY_SYSCALL(__NR_setsockopt),
-#endif
-#ifdef __NR_sendmsg
-        HV_DENY_SYSCALL(__NR_sendmsg),
-#endif
-#ifdef __NR_sendmmsg
-        HV_DENY_SYSCALL(__NR_sendmmsg),
-#endif
-        /* Async I/O & kernel escape primitives */
-#ifdef __NR_io_uring_setup
-        HV_DENY_SYSCALL(__NR_io_uring_setup),
-#endif
-#ifdef __NR_io_uring_enter
-        HV_DENY_SYSCALL(__NR_io_uring_enter),
-#endif
-#ifdef __NR_io_uring_register
-        HV_DENY_SYSCALL(__NR_io_uring_register),
-#endif
-#ifdef __NR_bpf
-        HV_DENY_SYSCALL(__NR_bpf),
-#endif
-#ifdef __NR_userfaultfd
-        HV_DENY_SYSCALL(__NR_userfaultfd),
-#endif
-#ifdef __NR_perf_event_open
-        HV_DENY_SYSCALL(__NR_perf_event_open),
-#endif
-#ifdef __NR_kexec_load
-        HV_DENY_SYSCALL(__NR_kexec_load),
-#endif
-#ifdef __NR_kexec_file_load
-        HV_DENY_SYSCALL(__NR_kexec_file_load),
-#endif
-#ifdef __NR_init_module
-        HV_DENY_SYSCALL(__NR_init_module),
-#endif
-#ifdef __NR_finit_module
-        HV_DENY_SYSCALL(__NR_finit_module),
-#endif
-#ifdef __NR_delete_module
-        HV_DENY_SYSCALL(__NR_delete_module),
-#endif
-#ifdef __NR_add_key
-        HV_DENY_SYSCALL(__NR_add_key),
-#endif
-#ifdef __NR_request_key
-        HV_DENY_SYSCALL(__NR_request_key),
-#endif
-#ifdef __NR_keyctl
-        HV_DENY_SYSCALL(__NR_keyctl),
-#endif
-        /* Process spawn, namespace, cross-process memory, signals, ptrace */
-#ifdef __NR_execve
-        HV_DENY_SYSCALL(__NR_execve),
-#endif
-#ifdef __NR_execveat
-        HV_DENY_SYSCALL(__NR_execveat),
-#endif
-#ifdef __NR_fork
-        HV_DENY_SYSCALL(__NR_fork),
-#endif
-#ifdef __NR_vfork
-        HV_DENY_SYSCALL(__NR_vfork),
-#endif
+
+        /* In-process pthreads & synchronization */
 #ifdef __NR_clone3
         /* Force glibc/musl pthread_create() to fall back to clone() so clone flags are BPF-verified. */
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
 #endif
 #ifdef __NR_clone
-        /* Permit in-process threads (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND) that inherit
-         * Target seccomp + Landlock; deny fork-style clone() and all namespace/ptrace flags. */
+        /* Permit in-process threads (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND) inheriting
+         * seccomp + Landlock; deny fork-style clone() and all namespace/ptrace/vfork flags. */
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 8),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
         BPF_STMT(BPF_ALU | BPF_AND | BPF_K, (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)),
@@ -1753,103 +1833,83 @@ static int hv_apply_linux_seccomp(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
-#ifdef __NR_ptrace
-        HV_DENY_SYSCALL(__NR_ptrace),
+#ifdef __NR_futex
+        HV_ALLOW_SYSCALL(__NR_futex),
 #endif
-#ifdef __NR_process_vm_readv
-        HV_DENY_SYSCALL(__NR_process_vm_readv),
+#ifdef __NR_futex_time64
+        HV_ALLOW_SYSCALL(__NR_futex_time64),
 #endif
-#ifdef __NR_process_vm_writev
-        HV_DENY_SYSCALL(__NR_process_vm_writev),
+#ifdef __NR_set_robust_list
+        HV_ALLOW_SYSCALL(__NR_set_robust_list),
 #endif
-#ifdef __NR_unshare
-        HV_DENY_SYSCALL(__NR_unshare),
+#ifdef __NR_get_robust_list
+        HV_ALLOW_SYSCALL(__NR_get_robust_list),
 #endif
-#ifdef __NR_setns
-        HV_DENY_SYSCALL(__NR_setns),
+#ifdef __NR_set_tid_address
+        HV_ALLOW_SYSCALL(__NR_set_tid_address),
 #endif
-#ifdef __NR_pidfd_open
-        HV_DENY_SYSCALL(__NR_pidfd_open),
+#ifdef __NR_rseq
+        HV_ALLOW_SYSCALL(__NR_rseq),
 #endif
-#ifdef __NR_pidfd_getfd
-        HV_DENY_SYSCALL(__NR_pidfd_getfd),
+#ifdef __NR_sched_yield
+        HV_ALLOW_SYSCALL(__NR_sched_yield),
 #endif
-#ifdef __NR_pidfd_send_signal
-        HV_DENY_SYSCALL(__NR_pidfd_send_signal),
+#ifdef __NR_sched_getaffinity
+        HV_ALLOW_SYSCALL(__NR_sched_getaffinity),
 #endif
-#ifdef __NR_kill
-        HV_DENY_SYSCALL(__NR_kill),
+#ifdef __NR_getpid
+        HV_ALLOW_SYSCALL(__NR_getpid),
 #endif
-#ifdef __NR_tkill
-        HV_DENY_SYSCALL(__NR_tkill),
+#ifdef __NR_gettid
+        HV_ALLOW_SYSCALL(__NR_gettid),
 #endif
-#ifdef __NR_tgkill
-        /* Permit tgkill() strictly within our own thread group (required by pthread_kill / STW GC),
-         * while denying cross-process signals such as targeting the Broker parent. */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 4),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, self_tgid, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+#ifdef __NR_getuid
+        HV_ALLOW_SYSCALL(__NR_getuid),
+#endif
+#ifdef __NR_geteuid
+        HV_ALLOW_SYSCALL(__NR_geteuid),
+#endif
+#ifdef __NR_getgid
+        HV_ALLOW_SYSCALL(__NR_getgid),
+#endif
+#ifdef __NR_getegid
+        HV_ALLOW_SYSCALL(__NR_getegid),
+#endif
+#ifdef __NR_arch_prctl
+        HV_ALLOW_SYSCALL(__NR_arch_prctl),
+#endif
+
+        /* Time, CSPRNG & clean exit */
+#ifdef __NR_clock_gettime
+        HV_ALLOW_SYSCALL(__NR_clock_gettime),
+#endif
+#ifdef __NR_clock_getres
+        HV_ALLOW_SYSCALL(__NR_clock_getres),
+#endif
+#ifdef __NR_clock_nanosleep
+        HV_ALLOW_SYSCALL(__NR_clock_nanosleep),
+#endif
+#ifdef __NR_nanosleep
+        HV_ALLOW_SYSCALL(__NR_nanosleep),
+#endif
+#ifdef __NR_gettimeofday
+        HV_ALLOW_SYSCALL(__NR_gettimeofday),
+#endif
+#ifdef __NR_getrandom
+        HV_ALLOW_SYSCALL(__NR_getrandom),
+#endif
+#ifdef __NR_restart_syscall
+        HV_ALLOW_SYSCALL(__NR_restart_syscall),
+#endif
+#ifdef __NR_exit
+        HV_ALLOW_SYSCALL(__NR_exit),
+#endif
+#ifdef __NR_exit_group
+        HV_ALLOW_SYSCALL(__NR_exit_group),
+#endif
+
+        /* Default deny: every unlisted syscall returns EPERM */
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_mount_setattr
-        HV_DENY_SYSCALL(__NR_mount_setattr),
-#endif
-#ifdef __NR_open_tree
-        HV_DENY_SYSCALL(__NR_open_tree),
-#endif
-#ifdef __NR_move_mount
-        HV_DENY_SYSCALL(__NR_move_mount),
-#endif
-#ifdef __NR_fsopen
-        HV_DENY_SYSCALL(__NR_fsopen),
-#endif
-#ifdef __NR_fsconfig
-        HV_DENY_SYSCALL(__NR_fsconfig),
-#endif
-#ifdef __NR_fsmount
-        HV_DENY_SYSCALL(__NR_fsmount),
-#endif
-#ifdef __NR_fspick
-        HV_DENY_SYSCALL(__NR_fspick),
-#endif
-#ifdef __NR_personality
-        HV_DENY_SYSCALL(__NR_personality),
-#endif
-#ifdef __NR_setuid
-        HV_DENY_SYSCALL(__NR_setuid),
-#endif
-#ifdef __NR_setgid
-        HV_DENY_SYSCALL(__NR_setgid),
-#endif
-#ifdef __NR_setreuid
-        HV_DENY_SYSCALL(__NR_setreuid),
-#endif
-#ifdef __NR_setregid
-        HV_DENY_SYSCALL(__NR_setregid),
-#endif
-#ifdef __NR_setresuid
-        HV_DENY_SYSCALL(__NR_setresuid),
-#endif
-#ifdef __NR_setresgid
-        HV_DENY_SYSCALL(__NR_setresgid),
-#endif
-#ifdef __NR_prctl
-        HV_DENY_SYSCALL(__NR_prctl),
-#endif
-#ifdef __NR_seccomp
-        HV_DENY_SYSCALL(__NR_seccomp),
-#endif
-#ifdef __NR_sendto
-        /* Permit sendto() only with dest_addr == NULL (connected Broker IPC fd). */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 5),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[4]))),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[4]) + 4)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-#endif
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog prog;
     prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
@@ -1888,7 +1948,7 @@ int32_t hv_os_lockdown_target(void) {
     return 0;
 #elif defined(__APPLE__)
     char *errbuf = NULL;
-    const char *profile = "(version 1)(deny default)(allow process-info-pidinfo)(allow mach-lookup)";
+    const char *profile = "(version 1)(deny default)(allow process-info-pidinfo (target self))";
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2068,28 +2128,118 @@ void hv_os_exit(int32_t code) {
     _exit(code);
 }
 
-/* Validate relative path beneath prefix and strip prefix -> out_rel. */
-static int hv_extract_rel_path(const char *prefix, const char *full_path, char *out_rel, size_t out_cap) {
+/* Validate relative path beneath prefix and strip prefix -> out_rel.
+ * When allow_empty is non-zero, full_path matching prefix (with or without trailing '/') yields "". */
+static int hv_extract_rel_path_ex(const char *prefix, const char *full_path, char *out_rel, size_t out_cap, int allow_empty) {
     size_t plen = strlen(prefix);
     size_t flen = strlen(full_path);
-    if (plen == 0 || flen <= plen) return -1;
+    if (plen == 0) return -1;
+    while (plen > 1 && prefix[plen - 1] == '/') plen--;
+    if (flen < plen) return -1;
     if (memcmp(full_path, prefix, plen) != 0) return -1;
-    const char *rel = full_path + plen;
+    const char *rest = full_path + plen;
+    if (*rest == '\0') {
+        if (!allow_empty || out_cap < 1) return -1;
+        out_rel[0] = '\0';
+        return 0;
+    }
+    if (plen > 1 && *rest != '/') return -1;
+    const char *rel = rest;
     while (*rel == '/') rel++;
-    if (*rel == '\0') return -1;
-    /* Reject any '..' traversal segment or embedded NUL. */
+    if (*rel == '\0') {
+        if (!allow_empty || out_cap < 1) return -1;
+        out_rel[0] = '\0';
+        return 0;
+    }
+    /* Reject any '.' or '..' traversal segment. */
     const char *p = rel;
     while (*p != '\0') {
-        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
-            return -1;
-        }
+        if (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) return -1;
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return -1;
         while (*p != '\0' && *p != '/') p++;
         while (*p == '/') p++;
     }
     size_t rlen = strlen(rel);
+    while (rlen > 0 && rel[rlen - 1] == '/') rlen--;
+    if (rlen == 0) {
+        if (!allow_empty || out_cap < 1) return -1;
+        out_rel[0] = '\0';
+        return 0;
+    }
     if (rlen + 1 > out_cap) return -1;
-    memcpy(out_rel, rel, rlen + 1);
+    memcpy(out_rel, rel, rlen);
+    out_rel[rlen] = '\0';
     return 0;
+}
+
+static int hv_extract_rel_path(const char *prefix, const char *full_path, char *out_rel, size_t out_cap) {
+    return hv_extract_rel_path_ex(prefix, full_path, out_rel, out_cap, 0);
+}
+
+/* Open single directory component strictly beneath cur_fd without following symlinks. */
+static int hv_open_dir_component(int cur_fd, const char *seg) {
+#if defined(__linux__) && defined(HV_HAVE_OPENAT2) && defined(__NR_openat2)
+    struct open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+    int fd = (int)syscall(__NR_openat2, cur_fd, seg, &how, sizeof(how));
+    if (fd >= 0 || errno != ENOSYS) return fd;
+#endif
+#if defined(__FreeBSD__) && defined(O_RESOLVE_BENEATH)
+    return openat(cur_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_RESOLVE_BENEATH | O_CLOEXEC);
+#else
+    return openat(cur_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#endif
+}
+
+/* Walk every intermediate directory component under root_dir_fd with O_NOFOLLOW | O_DIRECTORY.
+ * Returns 0 on success (out_parent_fd == root_dir_fd if no subdirs; caller closes out_parent_fd
+ * only when out_parent_fd != root_dir_fd), -2 on symlink/escape, -1 on I/O error. */
+static int hv_resolve_parent_beneath(
+    int root_dir_fd,
+    const char *rel,
+    int *out_parent_fd,
+    char *out_leaf,
+    size_t leaf_cap
+) {
+    if (!rel || rel[0] == '\0' || !out_parent_fd || !out_leaf || leaf_cap < 2) return -1;
+    int cur = root_dir_fd;
+    const char *p = rel;
+    for (;;) {
+        while (*p == '/') p++;
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            size_t llen = strlen(p);
+            if (llen == 0 || llen + 1 > leaf_cap) {
+                if (cur != root_dir_fd) close(cur);
+                return -2;
+            }
+            if ((llen == 1 && p[0] == '.') || (llen == 2 && p[0] == '.' && p[1] == '.')) {
+                if (cur != root_dir_fd) close(cur);
+                return -2;
+            }
+            memcpy(out_leaf, p, llen + 1);
+            *out_parent_fd = cur;
+            return 0;
+        }
+        size_t slen = (size_t)(slash - p);
+        if (slen == 0 || slen >= 256 || (slen == 1 && p[0] == '.') || (slen == 2 && p[0] == '.' && p[1] == '.')) {
+            if (cur != root_dir_fd) close(cur);
+            return -2;
+        }
+        char seg[256];
+        memcpy(seg, p, slen);
+        seg[slen] = '\0';
+        int next_fd = hv_open_dir_component(cur, seg);
+        if (cur != root_dir_fd) close(cur);
+        if (next_fd < 0) {
+            if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) return -2;
+            return -1;
+        }
+        cur = next_fd;
+        p = slash + 1;
+    }
 }
 
 static int hv_open_beneath(int dir_fd, const char *rel, int flags, mode_t mode) {
@@ -2104,11 +2254,24 @@ static int hv_open_beneath(int dir_fd, const char *rel, int flags, mode_t mode) 
         return fd;
     }
 #endif
+    /* Walk intermediate parent directories one component at a time with O_NOFOLLOW | O_DIRECTORY
+     * so platforms without openat2 (e.g. macOS) cannot be bypassed via intermediate directory symlinks. */
+    int pfd = -1;
+    char leaf[256];
+    int prc = hv_resolve_parent_beneath(dir_fd, rel, &pfd, leaf, sizeof(leaf));
+    if (prc != 0) {
+        errno = (prc == -2) ? ELOOP : ENOENT;
+        return -1;
+    }
 #if defined(__FreeBSD__) && defined(O_RESOLVE_BENEATH)
-    return openat(dir_fd, rel, flags | O_NOFOLLOW | O_RESOLVE_BENEATH, mode);
+    int fd2 = openat(pfd, leaf, flags | O_NOFOLLOW | O_RESOLVE_BENEATH, mode);
 #else
-    return openat(dir_fd, rel, flags | O_NOFOLLOW, mode);
+    int fd2 = openat(pfd, leaf, flags | O_NOFOLLOW, mode);
 #endif
+    int saved = errno;
+    if (pfd != dir_fd) close(pfd);
+    errno = saved;
+    return fd2;
 }
 
 int32_t hv_os_open_dir_scope(const char *prefix) {
@@ -2201,7 +2364,8 @@ static int hv_write_cow_delta(int sfd, const uint8_t *data, size_t data_len, int
     return 0;
 }
 
-/* Write staged shadow file inside dir_fd; outputs relative target & shadow names into out_rel/out_stage. */
+/* Write staged shadow file inside resolved parent directory beneath dir_fd; outputs
+ * relative target & relative shadow names into out_rel/out_stage. */
 int32_t hv_os_stage_write(
     int32_t dir_fd,
     const char *prefix,
@@ -2217,9 +2381,35 @@ int32_t hv_os_stage_write(
     if (hv_extract_rel_path(prefix, full_path, out_rel, (size_t)rel_cap) != 0) {
         return -2;
     }
-    int sn = snprintf(out_stage, (size_t)stage_cap, ".hv_stage.%d.%llu",
-                      (int)getpid(), (unsigned long long)causal_id);
+    int pfd = -1;
+    char leaf[256];
+    int prc = hv_resolve_parent_beneath(dir_fd, out_rel, &pfd, leaf, sizeof(leaf));
+    if (prc != 0) {
+        return prc;
+    }
+    /* Reject overwriting a symlink at leaf. */
+    struct stat lst;
+    if (fstatat(pfd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+        if (pfd != dir_fd) close(pfd);
+        return -2;
+    }
+    char stage_leaf[128];
+    int sln = snprintf(stage_leaf, sizeof(stage_leaf), ".hv_stage.%d.%llu",
+                       (int)getpid(), (unsigned long long)causal_id);
+    if (sln <= 0 || (size_t)sln >= sizeof(stage_leaf)) {
+        if (pfd != dir_fd) close(pfd);
+        return -1;
+    }
+    const char *last_slash = strrchr(out_rel, '/');
+    int sn = 0;
+    if (last_slash) {
+        size_t dlen = (size_t)(last_slash - out_rel);
+        sn = snprintf(out_stage, (size_t)stage_cap, "%.*s/%s", (int)dlen, out_rel, stage_leaf);
+    } else {
+        sn = snprintf(out_stage, (size_t)stage_cap, "%s", stage_leaf);
+    }
     if (sn <= 0 || (uint32_t)sn >= stage_cap) {
+        if (pfd != dir_fd) close(pfd);
         return -1;
     }
     int sfd = -1;
@@ -2227,8 +2417,8 @@ int32_t hv_os_stage_write(
     off_t orig_size = 0;
 #if defined(__APPLE__)
     /* APFS copy-on-write clone preserving unchanged extents. */
-    if (clonefileat(dir_fd, out_rel, dir_fd, out_stage, CLONE_NOFOLLOW) == 0) {
-        sfd = hv_open_beneath(dir_fd, out_stage, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (clonefileat(pfd, leaf, pfd, stage_leaf, CLONE_NOFOLLOW) == 0) {
+        sfd = hv_open_beneath(pfd, stage_leaf, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (sfd >= 0) {
             struct stat st;
             if (fstat(sfd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -2236,20 +2426,21 @@ int32_t hv_os_stage_write(
                 orig_size = st.st_size;
             }
         } else {
-            (void)unlinkat(dir_fd, out_stage, 0);
+            (void)unlinkat(pfd, stage_leaf, 0);
         }
     }
 #endif
     if (sfd < 0) {
-        sfd = hv_open_beneath(dir_fd, out_stage, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        sfd = hv_open_beneath(pfd, stage_leaf, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     }
     if (sfd < 0) {
+        if (pfd != dir_fd) close(pfd);
         return -1;
     }
 #if defined(__linux__) && defined(FICLONE)
     /* Linux btrfs/xfs CoW reflink preserving unchanged extents. */
     {
-        int orig_fd = hv_open_beneath(dir_fd, out_rel, O_RDONLY | O_CLOEXEC, 0);
+        int orig_fd = hv_open_beneath(pfd, leaf, O_RDONLY | O_CLOEXEC, 0);
         if (orig_fd >= 0) {
             struct stat st;
             if (fstat(orig_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -2264,7 +2455,7 @@ int32_t hv_os_stage_write(
 #elif defined(__FreeBSD__)
     /* FreeBSD 14+/15 native ZFS Block Cloning via copy_file_range(2). */
     {
-        int orig_fd = hv_open_beneath(dir_fd, out_rel, O_RDONLY | O_CLOEXEC, 0);
+        int orig_fd = hv_open_beneath(pfd, leaf, O_RDONLY | O_CLOEXEC, 0);
         if (orig_fd >= 0) {
             struct stat st;
             if (fstat(orig_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -2292,28 +2483,67 @@ int32_t hv_os_stage_write(
 #endif
     if (hv_write_cow_delta(sfd, data, (size_t)data_len, cloned, orig_size) != 0) {
         close(sfd);
-        (void)unlinkat(dir_fd, out_stage, 0);
+        (void)unlinkat(pfd, stage_leaf, 0);
+        if (pfd != dir_fd) close(pfd);
         return -1;
     }
     (void)fsync(sfd);
     close(sfd);
+    if (pfd != dir_fd) close(pfd);
     return 0;
 }
 
 int32_t hv_os_promote_staged(int32_t dir_fd, const char *stage_name, const char *target_rel) {
-    if (renameat(dir_fd, stage_name, dir_fd, target_rel) != 0) {
+    int spfd = -1, tpfd = -1;
+    char sleaf[256], tleaf[256];
+    if (hv_resolve_parent_beneath(dir_fd, stage_name, &spfd, sleaf, sizeof(sleaf)) != 0) {
         return -1;
     }
-    (void)fsync(dir_fd);
-    return 0;
+    if (hv_resolve_parent_beneath(dir_fd, target_rel, &tpfd, tleaf, sizeof(tleaf)) != 0) {
+        if (spfd != dir_fd) close(spfd);
+        return -1;
+    }
+    int rc = renameat(spfd, sleaf, tpfd, tleaf);
+    if (rc == 0) {
+        (void)fsync(tpfd);
+    }
+    if (spfd != dir_fd) close(spfd);
+    if (tpfd != dir_fd) close(tpfd);
+    return (rc == 0) ? 0 : -1;
 }
 
 int32_t hv_os_discard_staged(int32_t dir_fd, const char *stage_name) {
-    if (stage_name[0] == '\0') return 0;
-    if (unlinkat(dir_fd, stage_name, 0) != 0 && errno != ENOENT) {
+    if (!stage_name || stage_name[0] == '\0') return 0;
+    int pfd = -1;
+    char leaf[256];
+    if (hv_resolve_parent_beneath(dir_fd, stage_name, &pfd, leaf, sizeof(leaf)) != 0) {
+        return 0;
+    }
+    int rc = unlinkat(pfd, leaf, 0);
+    int saved = errno;
+    if (pfd != dir_fd) close(pfd);
+    if (rc != 0 && saved != ENOENT) {
         return -1;
     }
     return 0;
+}
+
+int32_t hv_os_delete_rel(int32_t dir_fd, const char *rel) {
+    int pfd = -1;
+    char leaf[256];
+    int prc = hv_resolve_parent_beneath(dir_fd, rel, &pfd, leaf, sizeof(leaf));
+    if (prc != 0) return prc;
+    struct stat st;
+    if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+        if (pfd != dir_fd) close(pfd);
+        return -2;
+    }
+    int rc = unlinkat(pfd, leaf, 0);
+    if (rc == 0) {
+        (void)fsync(pfd);
+    }
+    if (pfd != dir_fd) close(pfd);
+    return (rc == 0) ? 0 : -1;
 }
 
 int32_t hv_os_delete_scoped(int32_t dir_fd, const char *prefix, const char *full_path) {
@@ -2321,11 +2551,124 @@ int32_t hv_os_delete_scoped(int32_t dir_fd, const char *prefix, const char *full
     if (hv_extract_rel_path(prefix, full_path, rel, sizeof(rel)) != 0) {
         return -2;
     }
-    if (unlinkat(dir_fd, rel, 0) != 0) {
+    return hv_os_delete_rel(dir_fd, rel);
+}
+
+int64_t hv_os_read_raw_at(int32_t dir_fd, const char *rel, uint8_t *out_buf, uint32_t max_len) {
+    if (!rel || rel[0] == '\0') return -1;
+    int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (errno == EXDEV || errno == ELOOP) return -2;
         return -1;
     }
-    (void)fsync(dir_fd);
+    size_t total = 0;
+    while (total < (size_t)max_len) {
+        ssize_t n = read(fd, out_buf + total, (size_t)max_len - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    return (int64_t)total;
+}
+
+/* Validate path containment and target file existence without modifying disk (used by staged Fs.delete). */
+int32_t hv_os_validate_scoped_path(int32_t dir_fd, const char *prefix, const char *full_path, char *out_rel, uint32_t rel_cap) {
+    if (hv_extract_rel_path(prefix, full_path, out_rel, (size_t)rel_cap) != 0) {
+        return -2;
+    }
+    int pfd = -1;
+    char leaf[256];
+    int prc = hv_resolve_parent_beneath(dir_fd, out_rel, &pfd, leaf, sizeof(leaf));
+    if (prc != 0) return prc;
+    struct stat st;
+    int sr = fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW);
+    if (pfd != dir_fd) close(pfd);
+    if (sr != 0) return -1;
+    if (S_ISLNK(st.st_mode)) return -2;
+    if (S_ISDIR(st.st_mode)) return -1;
     return 0;
+}
+
+int32_t hv_os_stat_scoped(int32_t dir_fd, const char *prefix, const char *full_path, uint8_t *out_stat24) {
+    char rel[HV_MAX_PATH_LEN];
+    if (hv_extract_rel_path_ex(prefix, full_path, rel, sizeof(rel), 1) != 0) {
+        return -2;
+    }
+    struct stat st;
+    if (rel[0] == '\0') {
+        if (fstat(dir_fd, &st) != 0) return -1;
+    } else {
+        int pfd = -1;
+        char leaf[256];
+        int prc = hv_resolve_parent_beneath(dir_fd, rel, &pfd, leaf, sizeof(leaf));
+        if (prc != 0) return prc;
+        int sr = fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW);
+        if (pfd != dir_fd) close(pfd);
+        if (sr != 0) return -1;
+        if (S_ISLNK(st.st_mode)) return -2;
+    }
+    uint64_t sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0;
+    int64_t mtime = (int64_t)st.st_mtime;
+    uint32_t mode = (uint32_t)st.st_mode;
+    uint8_t is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    uint8_t is_file = S_ISREG(st.st_mode) ? 1 : 0;
+    memset(out_stat24, 0, 24);
+    memcpy(out_stat24 + 0, &sz, 8);
+    memcpy(out_stat24 + 8, &mtime, 8);
+    memcpy(out_stat24 + 16, &mode, 4);
+    out_stat24[20] = is_dir;
+    out_stat24[21] = is_file;
+    return 0;
+}
+
+int64_t hv_os_list_dir_scoped(int32_t dir_fd, const char *prefix, const char *full_path, uint8_t *out_buf, uint32_t max_len) {
+    char rel[HV_MAX_PATH_LEN];
+    if (hv_extract_rel_path_ex(prefix, full_path, rel, sizeof(rel), 1) != 0) {
+        return -2;
+    }
+    int dfd = -1;
+    if (rel[0] == '\0') {
+        dfd = dup(dir_fd);
+        if (dfd >= 0) {
+            (void)fcntl(dfd, F_SETFD, FD_CLOEXEC);
+            (void)lseek(dfd, 0, SEEK_SET);
+        }
+    } else {
+        dfd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    }
+    if (dfd < 0) {
+        if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) return -2;
+        return -1;
+    }
+    DIR *dp = fdopendir(dfd);
+    if (!dp) {
+        close(dfd);
+        return -1;
+    }
+    rewinddir(dp);
+    uint32_t off = 0;
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strncmp(de->d_name, ".hv_stage.", 10) == 0) continue;
+        size_t nlen = strlen(de->d_name);
+        if (off + nlen + 1 > max_len) break;
+        memcpy(out_buf + off, de->d_name, nlen);
+        off += (uint32_t)nlen;
+        out_buf[off++] = '\n';
+    }
+    closedir(dp);
+    return (int64_t)off;
+}
+
+int32_t hv_os_ledger_write(const uint8_t *entries_ptr, uint32_t byte_len) {
+    if (g_hv_ipc.ledger_fd < 0 || !entries_ptr || byte_len == 0) return 0;
+    return hv_fd_write_all(g_hv_ipc.ledger_fd, entries_ptr, (size_t)byte_len);
 }
 
 /* Minimal CTAPHID user-presence exchange over a Broker-exclusive FIDO2 HID descriptor.
@@ -2708,6 +3051,14 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        /* Explicitly close all Broker-private descriptors before execv. */
+        if (g_hv_ipc.broker_fd >= 0) close(g_hv_ipc.broker_fd);
+        if (g_hv_ipc.target_fd >= 0) close(g_hv_ipc.target_fd);
+        if (g_hv_ipc.tty_fd >= 0) close(g_hv_ipc.tty_fd);
+        if (g_hv_ipc.hid_fd >= 0) close(g_hv_ipc.hid_fd);
+        if (g_hv_ipc.ledger_fd >= 0) close(g_hv_ipc.ledger_fd);
+        if (g_hv_host_rx_fd >= 0) close(g_hv_host_rx_fd);
+        if (g_hv_host_tx_fd >= 0) close(g_hv_host_tx_fd);
         char *argv_exec[3];
         argv_exec[0] = (char *)prog;
         argv_exec[1] = (arg1 && arg1[0] != '\0') ? (char *)arg1 : NULL;
