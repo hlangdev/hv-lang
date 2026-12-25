@@ -16,7 +16,7 @@ jobs:
 
       - name: Install H toolchain (hlc)
         run: |
-          H_VER="0.5.1"
+          H_VER="0.5.3"
           curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-linux-x86_64/bin" >> "$GITHUB_PATH"
@@ -71,7 +71,7 @@ jobs:
 
       - name: Install H toolchain (hlc)
         run: |
-          H_VER="0.5.1"
+          H_VER="0.5.3"
           curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-aarch64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-linux-aarch64/bin" >> "$GITHUB_PATH"
@@ -126,7 +126,7 @@ jobs:
 
       - name: Install H toolchain (hlc)
         run: |
-          H_VER="0.5.1"
+          H_VER="0.5.3"
           curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-macos-arm64/bin" >> "$GITHUB_PATH"
@@ -137,6 +137,7 @@ jobs:
           hlc test -I . tests/hvbc_test.hln build/lib/hv_os.o
           hlc test -I . tests/flow_test.hln
           hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
+          hlc test -I . tests/guest_vm_test.hln
           chmod +x scripts/package-unix.sh
           ./scripts/package-unix.sh "${{ inputs.version }}" macos-arm64 dist
 
@@ -191,7 +192,7 @@ jobs:
             pkg install -y curl gmake bash python3
           run: |
             set -eu
-            H_VER="0.5.1"
+            H_VER="0.5.3"
             curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-freebsd-x86_64.tar.gz" -o /tmp/h.tar.gz
             tar -xzf /tmp/h.tar.gz -C /tmp
             export PATH="/tmp/h-${H_VER}-freebsd-x86_64/bin:$PATH"
@@ -200,6 +201,7 @@ jobs:
             hlc test -I . tests/hvbc_test.hln build/lib/hv_os.o
             hlc test -I . tests/flow_test.hln
             hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
+            hlc test -I . tests/guest_vm_test.hln
             ./tests/e2e_dual_plane.sh "build/bin/hvc" "/tmp/h-${H_VER}-freebsd-x86_64/bin/hlc"
             chmod +x scripts/package-unix.sh
             ./scripts/package-unix.sh "${{ inputs.version }}" freebsd-x86_64 dist
@@ -257,7 +259,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $hVer = '0.5.1'
+          $hVer = '0.5.3'
           $zip = Join-Path $env:TEMP "h-$hVer-windows-x86_64.zip"
           $dest = Join-Path $env:TEMP 'h-toolchain'
           Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hlangdev/h-lang/releases/download/v$hVer/h-$hVer-windows-x86_64.zip" -OutFile $zip
@@ -301,6 +303,8 @@ jobs:
           & hlc.exe test -I . tests\flow_test.hln
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & hlc.exe test -I . tests\runtime_test.hln build\lib\hv_os.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & hlc.exe test -I . tests\guest_vm_test.hln
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item build\bin\hvc.exe (Join-Path $pkgDir 'bin\hvc.exe')
