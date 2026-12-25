@@ -2,7 +2,7 @@
 # Package a standalone Unix (Linux, macOS, or FreeBSD) release tarball of HV.
 set -eu
 
-VERSION="${1:-0.0.4}"
+VERSION="${1:-0.1.0}"
 TARGET="${2:-}"
 OUT_DIR="${3:-dist}"
 

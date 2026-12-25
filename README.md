@@ -4,7 +4,8 @@
 </p>
 <h1><strong>The HV ("H Vigil") Programming Language</strong></h1>
 
-[Spec](SPEC.md)
+[Wiki](wiki/Home.md)
+| [Spec](SPEC.md)
 | [Examples](examples/)
 | [Benchmarks](BENCHMARKS.md)
 | [Changelog](CHANGELOG.md)

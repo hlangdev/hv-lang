@@ -4,10 +4,16 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
 ### Added
 - Hybrid in-Target `@[nogc]` HV Guest Security VM (`runtime/hv_guest_vm.hln`, `HVGM` v1): fixed 32-byte `HvgmHeader`, single-pass BLAKE3 + structural bytecode verifier, 32 tagged 64-bit registers, bounded linear memory with lossless 64-bit dynamic provenance shadow tags (`Origin` + Q8.8 `pc_bits` + Q8.8 `res_bits`), address-taint lookup-table anti-laundering, dynamic implicit-flow `pc_bits` charging, monotonic `taint_widen`, instruction fuel metering, bounded 64-frame call stack, yield/resume capability traps, fast isolate reset, and memory/register snapshot rollback.
 - Ergonomic Target-side sandbox library and readable `.hvsm` guest assembler in `std/hv_sandbox.hln` (`HvgmBuilder`, `assemble_hvsm`, `SandboxIsolate`) with zero `extern "C"` declarations (passes `hvc --policy=strict` on both `--backend=llvm` and `--backend=c11`).
 - Runnable hybrid sandbox example (`examples/hv_sandbox.hlv`) combining HV's OS Broker/Target sandbox (`meta SandboxWarden`, staged CoW writes, `HV_LEDGER_OUT`) with `SandboxIsolate`, plus unit (`tests/guest_vm_test.hln`) and 10-scenario hybrid red-team (`tests/hybrid_sandbox_test.sh`) test suites wired into `make test`.
+- Documentation updates: added [wiki/Hybrid-Guest-VM.md](wiki/Hybrid-Guest-VM.md), linked the wiki at the top of `README.md`, documented H `std/` interoperability in `README.md` and `wiki/HV-vs-H.md`, and updated `wiki/` pages for `0.1.0`.
+
+### Changed
+- Upgraded CI and release workflow H toolchains from `0.5.1` to `0.5.3` across Linux, macOS, FreeBSD, and Windows (enabling full `--backend=c11` coverage in CI), added `tests/guest_vm_test.hln` to macOS/FreeBSD/Windows jobs, and gated `--backend=c11` in `tests/hybrid_sandbox_test.sh` on a C11 payload-enum capability probe for backward compatibility with older `hlc` installations.
 
 ### Fixed
 - Enforced Linux Target `W^X` in `seccomp-bpf` by denying `PROT_EXEC` on `mmap` and `mprotect`, and validated zero upper 32 bits of `args[0]` on `tgkill` and `clone` (`runtime/hv_os.c`, `tests/adversarial_sandbox.sh`).

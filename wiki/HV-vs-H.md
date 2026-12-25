@@ -41,4 +41,6 @@ Pick **HV** when you want native compiled performance around code that handles h
 
 ## Mixing `.hln` and `.hlv`
 
-Pure `.hln` modules (math, data structures, text formats, crypto) import directly into `.hlv` files with `import "path" as alias` and `-I <dir>`. Under `hvc`, imported `.hln` files are scanned recursively so unannotated `extern "C"` declarations cannot sneak past `--policy=strict`. See [Using hllibs](Using-hllibs.md) for practical details.
+HV uses the **H** standard library (`std/`) directly for pure userspace modules (strings, math, collections, JSON/TOML/CSV/regex parsers, binary/hex/base64 encoding, hashing, compression, etc.), while OS capability operations route through HV's Broker-backed `std/hv` module inside `with_intent` (and optional in-Target guest isolates use `std/hv_sandbox`).
+
+Pure `.hln` modules import directly into `.hlv` files with `import "path" as alias` and `-I <dir>`. Under `hvc`, imported `.hln` files are scanned recursively so unannotated `extern "C"` declarations cannot sneak past `--policy=strict`. See [Using hllibs](Using-hllibs.md) for practical details.

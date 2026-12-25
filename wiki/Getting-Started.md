@@ -99,10 +99,14 @@ hvc --help
 
 ## First Run
 
-Try the two bundled examples from the repository root:
+Try the bundled examples from the repository root:
 
 ```sh
 hvc check --explain-flow examples/service_guard.hlv
 hvc build --attest examples/staged_demo.hlv -o build/staged_demo
 hvc inspect-bc --verify-note build/staged_demo
+
+# Hybrid OS + in-Target HVGM Guest VM sandbox
+hvc build --attest examples/hv_sandbox.hlv -o build/hv_sandbox
+HV_SANDBOX_MODE=selftest ./build/hv_sandbox
 ```
