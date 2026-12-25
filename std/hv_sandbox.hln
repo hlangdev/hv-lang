@@ -1,0 +1,1110 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Target-side Hybrid HV Security Sandbox API.
+# Wraps the @[nogc] HVGM Guest Security VM with programmatic bytecode building,
+# a readable .hvsm assembler, bounded isolate memory/provenance management, and
+# snapshot rollback for integration with HV `with_intent` Broker loops.
+
+import "std/result" as result
+import "runtime/hv_types" as hvt
+import "runtime/hv_blake3" as b3
+import "runtime/hv_guest_vm" as gvm
+
+type HostCap = gvm.HostCap
+type HvgmOp = gvm.HvgmOp
+type VmVerifyErr = gvm.VmVerifyErr
+type VmTrap = gvm.VmTrap
+type VmStatus = gvm.VmStatus
+type VmPolicy = gvm.VmPolicy
+
+def default_policy() -> gvm.VmPolicy
+  gvm.default_policy()
+end
+
+def cap_bit(cap: gvm.HostCap) -> U32
+  gvm.host_cap_bit(cap)
+end
+
+def trap_name(tr: gvm.VmTrap) -> String
+  if tr == gvm.VmTrap.none
+    return "none"
+  elsif tr == gvm.VmTrap.out_of_fuel
+    return "out_of_fuel"
+  elsif tr == gvm.VmTrap.mem_oob
+    return "mem_oob"
+  elsif tr == gvm.VmTrap.const_oob
+    return "const_oob"
+  elsif tr == gvm.VmTrap.stack_overflow
+    return "stack_overflow"
+  elsif tr == gvm.VmTrap.div_by_zero
+    return "div_by_zero"
+  elsif tr == gvm.VmTrap.cap_denied
+    return "cap_denied"
+  elsif tr == gvm.VmTrap.host_call_limit
+    return "host_call_limit"
+  elsif tr == gvm.VmTrap.branch_budget_exceeded
+    return "branch_budget_exceeded"
+  elsif tr == gvm.VmTrap.residual_exceeded
+    return "residual_exceeded"
+  elsif tr == gvm.VmTrap.provenance_violation
+    return "provenance_violation"
+  elsif tr == gvm.VmTrap.host_denied
+    return "host_denied"
+  elsif tr == gvm.VmTrap.bad_state
+    return "bad_state"
+  end
+  "pc_oob"
+end
+
+def verify_err_name(ve: gvm.VmVerifyErr) -> String
+  if ve == gvm.VmVerifyErr.ok
+    return "ok"
+  elsif ve == gvm.VmVerifyErr.too_small
+    return "too_small"
+  elsif ve == gvm.VmVerifyErr.bad_magic
+    return "bad_magic"
+  elsif ve == gvm.VmVerifyErr.bad_version
+    return "bad_version"
+  elsif ve == gvm.VmVerifyErr.bad_hash
+    return "bad_hash"
+  elsif ve == gvm.VmVerifyErr.code_limit
+    return "code_limit"
+  elsif ve == gvm.VmVerifyErr.const_limit
+    return "const_limit"
+  elsif ve == gvm.VmVerifyErr.bad_pages
+    return "bad_pages"
+  elsif ve == gvm.VmVerifyErr.bad_entry
+    return "bad_entry"
+  elsif ve == gvm.VmVerifyErr.section_oob
+    return "section_oob"
+  elsif ve == gvm.VmVerifyErr.bad_opcode
+    return "bad_opcode"
+  elsif ve == gvm.VmVerifyErr.bad_register
+    return "bad_register"
+  elsif ve == gvm.VmVerifyErr.jump_oob
+    return "jump_oob"
+  elsif ve == gvm.VmVerifyErr.bad_origin
+    return "bad_origin"
+  elsif ve == gvm.VmVerifyErr.bad_host_cap
+    return "bad_host_cap"
+  end
+  "mem_limit_exceeded"
+end
+
+def origin_name(o: hvt.Origin) -> String
+  if o == hvt.Origin.trusted
+    return "trusted"
+  elsif o == hvt.Origin.human_attested
+    return "human_attested"
+  elsif o == hvt.Origin.delegated
+    return "delegated"
+  elsif o == hvt.Origin.ai_output
+    return "ai_output"
+  end
+  "net_untrusted"
+end
+
+def push_u16_le(buf: Array[U8], v: U16) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(buf: Array[U8], v: U32) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_u64_le(buf: Array[U8], v: U64) -> Void
+  push_u32_le(buf, (v & 0xFFFFFFFF).to_u32)
+  push_u32_le(buf, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+class HvgmBuilder
+  flags: U16
+  mem_pages: U16
+  entry_pc: U16
+  max_branch_q8: U16
+  max_res_q8: U16
+  insns: Array[U32]
+  consts: Array[U8]
+
+  def initialize(@mem_pages: U16, @max_branch_q8: U16, @max_res_q8: U16)
+    @flags = 1
+    @entry_pc = 0
+    @insns = Array[U32].new()
+    @consts = Array[U8].new()
+  end
+
+  def current_pc() -> U32
+    @insns.len.to_u32
+  end
+
+  def emit(insn: U32) -> U32
+    pc = @insns.len.to_u32
+    @insns.push(insn)
+    pc
+  end
+
+  def patch(pc: U32, insn: U32) -> Void
+    if pc.to_usize < @insns.len
+      @insns[pc.to_usize] = insn
+    end
+  end
+
+  def set_entry(pc: U16) -> Void
+    @entry_pc = pc
+  end
+
+  def add_const_bytes(data: Slice[U8]) -> U32
+    off = @consts.len.to_u32
+    i: Usize = 0
+    while i < data.len
+      @consts.push(data[i])
+      i += 1
+    end
+    off
+  end
+
+  def add_const_str(s: String) -> U32
+    off = @consts.len.to_u32
+    p = s.cstr
+    i: Usize = 0
+    while i < s.len
+      @consts.push(p[i])
+      i += 1
+    end
+    off
+  end
+
+  def finalize() -> Array[U8]
+    payload = Array[U8].new()
+    ii: Usize = 0
+    while ii < @insns.len
+      push_u32_le(payload, @insns[ii])
+      ii += 1
+    end
+    ci: Usize = 0
+    while ci < @consts.len
+      payload.push(@consts[ci])
+      ci += 1
+    end
+
+    prefix = b3.hash_prefix_u64(payload.as_slice)
+    out = Array[U8].new()
+    # Magic "HVGM"
+    out.push(72)
+    out.push(86)
+    out.push(71)
+    out.push(77)
+    push_u16_le(out, gvm.hvgm_version())
+    push_u16_le(out, @flags)
+    push_u32_le(out, @insns.len.to_u32)
+    push_u32_le(out, @consts.len.to_u32)
+    push_u16_le(out, @mem_pages)
+    push_u16_le(out, @entry_pc)
+    push_u16_le(out, @max_branch_q8)
+    push_u16_le(out, @max_res_q8)
+    push_u64_le(out, prefix)
+
+    pi: Usize = 0
+    while pi < payload.len
+      out.push(payload[pi])
+      pi += 1
+    end
+    out
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Readable .hvsm text assembler for HVGM guest scripts
+# ---------------------------------------------------------------------------
+
+class AsmConst
+  name: String
+  off: U32
+  len: U32
+
+  def initialize(@name: String, @off: U32, @len: U32)
+  end
+end
+
+class AsmLabel
+  name: String
+  pc: U32
+
+  def initialize(@name: String, @pc: U32)
+  end
+end
+
+class AsmFixup
+  pc: U32
+  op: gvm.HvgmOp
+  reg: U8
+  label: String
+  line: I64
+
+  def initialize(@pc: U32, @op: gvm.HvgmOp, @reg: U8, @label: String, @line: I64)
+  end
+end
+
+def is_space_b(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13
+end
+
+def trim_str(s: String) -> String
+  p = s.cstr
+  n = s.len
+  a: Usize = 0
+  while a < n and is_space_b(p[a])
+    a += 1
+  end
+  b = n
+  while b > a and is_space_b(p[b - 1])
+    b -= 1
+  end
+  if b <= a
+    return ""
+  end
+  s.slice(a, b).to_string
+end
+
+def strip_comment(line: String) -> String
+  p = line.cstr
+  n = line.len
+  in_str = false
+  esc = false
+  i: Usize = 0
+  while i < n
+    c = p[i]
+    if in_str
+      if esc
+        esc = false
+      elsif c == 92
+        esc = true
+      elsif c == 34
+        in_str = false
+      end
+    else
+      if c == 34
+        in_str = true
+      elsif c == 35
+        return trim_str(line.slice(0, i).to_string)
+      end
+    end
+    i += 1
+  end
+  trim_str(line)
+end
+
+def hex_nibble(c: U8) -> I32
+  if c >= 48 and c <= 57
+    return (c - 48).to_i32
+  elsif c >= 97 and c <= 102
+    return (c - 97 + 10).to_i32
+  elsif c >= 65 and c <= 70
+    return (c - 65 + 10).to_i32
+  end
+  -1
+end
+
+def parse_quoted_bytes(s: String, start_idx: Usize) -> result.Result[Array[U8], String]
+  p = s.cstr
+  n = s.len
+  if start_idx >= n or p[start_idx] != 34
+    return result.Result[Array[U8], String].err("expected quoted string")
+  end
+  out = Array[U8].new()
+  i = start_idx + 1
+  while i < n
+    c = p[i]
+    if c == 34
+      return result.Result[Array[U8], String].ok(out)
+    elsif c == 92
+      i += 1
+      if i >= n
+        return result.Result[Array[U8], String].err("unterminated escape sequence")
+      end
+      e = p[i]
+      if e == 110
+        out.push(10)
+      elsif e == 114
+        out.push(13)
+      elsif e == 116
+        out.push(9)
+      elsif e == 92
+        out.push(92)
+      elsif e == 34
+        out.push(34)
+      elsif e == 48
+        out.push(0)
+      elsif e == 120
+        if i + 2 >= n
+          return result.Result[Array[U8], String].err("truncated \\xHH escape")
+        end
+        hi = hex_nibble(p[i + 1])
+        lo = hex_nibble(p[i + 2])
+        if hi < 0 or lo < 0
+          return result.Result[Array[U8], String].err("invalid \\xHH hex escape")
+        end
+        out.push(((hi << 4) | lo).to_u8)
+        i += 2
+      else
+        out.push(e)
+      end
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  result.Result[Array[U8], String].err("unterminated string literal")
+end
+
+def split_tokens(line: String) -> Array[String]
+  out = Array[String].new()
+  p = line.cstr
+  n = line.len
+  i: Usize = 0
+  while i < n
+    while i < n and (is_space_b(p[i]) or p[i] == 44)
+      i += 1
+    end
+    if i >= n
+      break
+    end
+    s = i
+    while i < n and !is_space_b(p[i]) and p[i] != 44
+      i += 1
+    end
+    if i > s
+      out.push(line.slice(s, i).to_string)
+    end
+  end
+  out
+end
+
+def parse_i64_tok(tok: String, ok_out: Ptr[Bool]) -> I64
+  ok_out.* = false
+  if tok.len == 0
+    return 0
+  end
+  p = tok.cstr
+  n = tok.len
+  i: Usize = 0
+  neg = false
+  if p[0] == 45
+    neg = true
+    i = 1
+  elsif p[0] == 43
+    i = 1
+  end
+  if i >= n
+    return 0
+  end
+  if i + 2 <= n and p[i] == 48 and (p[i + 1] == 120 or p[i + 1] == 88)
+    i += 2
+    if i >= n
+      return 0
+    end
+    hv: U64 = 0
+    while i < n
+      nib = hex_nibble(p[i])
+      if nib < 0
+        return 0
+      end
+      hv = (hv << 4) | nib.to_u64
+      i += 1
+    end
+    ok_out.* = true
+    if neg
+      return 0 - hv.to_i64
+    end
+    return hv.to_i64
+  end
+  v: I64 = 0
+  while i < n
+    c = p[i]
+    if c < 48 or c > 57
+      return 0
+    end
+    v = v * 10 + (c - 48).to_i64
+    i += 1
+  end
+  ok_out.* = true
+  if neg
+    return 0 - v
+  end
+  v
+end
+
+def parse_reg_tok(tok: String) -> I32
+  if tok.len < 2
+    return -1
+  end
+  p = tok.cstr
+  if p[0] != 114 and p[0] != 82
+    return -1
+  end
+  ok = false
+  n = parse_i64_tok(tok.slice(1, tok.len).to_string, &ok)
+  if !ok or n < 0 or n >= 32
+    return -1
+  end
+  n.to_i32
+end
+
+def parse_origin_tok(tok: String) -> I32
+  if tok == "trusted"
+    return hvt.Origin.trusted.to_u8.to_i32
+  elsif tok == "human_attested"
+    return hvt.Origin.human_attested.to_u8.to_i32
+  elsif tok == "delegated"
+    return hvt.Origin.delegated.to_u8.to_i32
+  elsif tok == "ai_output"
+    return hvt.Origin.ai_output.to_u8.to_i32
+  elsif tok == "net_untrusted"
+    return hvt.Origin.net_untrusted.to_u8.to_i32
+  end
+  ok = false
+  v = parse_i64_tok(tok, &ok)
+  if ok and v >= 0 and v <= 4
+    return v.to_i32
+  end
+  -1
+end
+
+def parse_cap_tok(tok: String) -> I32
+  if tok == "fs_read"
+    return gvm.HostCap.fs_read.to_u16.to_i32
+  elsif tok == "fs_write"
+    return gvm.HostCap.fs_write.to_u16.to_i32
+  elsif tok == "fs_delete"
+    return gvm.HostCap.fs_delete.to_u16.to_i32
+  elsif tok == "net_dial"
+    return gvm.HostCap.net_dial.to_u16.to_i32
+  elsif tok == "net_listen"
+    return gvm.HostCap.net_listen.to_u16.to_i32
+  elsif tok == "process_spawn"
+    return gvm.HostCap.process_spawn.to_u16.to_i32
+  elsif tok == "crypto_sign"
+    return gvm.HostCap.crypto_sign.to_u16.to_i32
+  elsif tok == "env_read"
+    return gvm.HostCap.env_read.to_u16.to_i32
+  elsif tok == "fs_stat"
+    return gvm.HostCap.fs_stat.to_u16.to_i32
+  elsif tok == "fs_list_dir"
+    return gvm.HostCap.fs_list_dir.to_u16.to_i32
+  elsif tok == "opaque_transform"
+    return gvm.HostCap.opaque_transform.to_u16.to_i32
+  end
+  ok = false
+  v = parse_i64_tok(tok, &ok)
+  if ok and gvm.is_valid_host_cap(v.to_u16)
+    return v.to_i32
+  end
+  -1
+end
+
+def lookup_const_val(consts: Array[AsmConst], tok: String, found_out: Ptr[Bool]) -> U16
+  found_out.* = false
+  i: Usize = 0
+  while i < consts.len
+    c = consts[i]
+    if tok == c.name
+      found_out.* = true
+      return c.off.to_u16
+    elsif tok == "#{c.name}.len"
+      found_out.* = true
+      return c.len.to_u16
+    end
+    i += 1
+  end
+  0
+end
+
+def lookup_label_pc(labels: Array[AsmLabel], name: String, found_out: Ptr[Bool]) -> U32
+  found_out.* = false
+  i: Usize = 0
+  while i < labels.len
+    if labels[i].name == name
+      found_out.* = true
+      return labels[i].pc
+    end
+    i += 1
+  end
+  0
+end
+
+def alu_op_for_mnemonic(m: String) -> U8
+  if m == "add"
+    return gvm.HvgmOp.add.to_u8
+  elsif m == "sub"
+    return gvm.HvgmOp.sub.to_u8
+  elsif m == "mul"
+    return gvm.HvgmOp.mul.to_u8
+  elsif m == "div_s"
+    return gvm.HvgmOp.div_s.to_u8
+  elsif m == "mod_s"
+    return gvm.HvgmOp.mod_s.to_u8
+  elsif m == "bit_and"
+    return gvm.HvgmOp.bit_and.to_u8
+  elsif m == "bit_or"
+    return gvm.HvgmOp.bit_or.to_u8
+  elsif m == "bit_xor"
+    return gvm.HvgmOp.bit_xor.to_u8
+  elsif m == "shl"
+    return gvm.HvgmOp.shl.to_u8
+  elsif m == "shr_u"
+    return gvm.HvgmOp.shr_u.to_u8
+  elsif m == "cmp_lt"
+    return gvm.HvgmOp.cmp_lt.to_u8
+  elsif m == "cmp_le"
+    return gvm.HvgmOp.cmp_le.to_u8
+  elsif m == "cmp_gt"
+    return gvm.HvgmOp.cmp_gt.to_u8
+  elsif m == "cmp_ge"
+    return gvm.HvgmOp.cmp_ge.to_u8
+  elsif m == "cmp_eq"
+    return gvm.HvgmOp.cmp_eq.to_u8
+  elsif m == "cmp_ne"
+    return gvm.HvgmOp.cmp_ne.to_u8
+  end
+  0
+end
+
+def assemble_hvsm(src: String) -> result.Result[Array[U8], String]
+  b = HvgmBuilder.new(4, 16384, 16384)
+  consts = Array[AsmConst].new()
+  labels = Array[AsmLabel].new()
+  fixups = Array[AsmFixup].new()
+
+  p = src.cstr
+  n = src.len
+  pos: Usize = 0
+  line_no: I64 = 0
+
+  while pos < n
+    line_start = pos
+    while pos < n and p[pos] != 10
+      pos += 1
+    end
+    raw_line = src.slice(line_start, pos).to_string
+    if pos < n and p[pos] == 10
+      pos += 1
+    end
+    line_no += 1
+
+    clean = strip_comment(raw_line)
+    if clean.len == 0
+      next
+    end
+
+    # Check label definition: "<name>:"
+    cp = clean.cstr
+    if cp[clean.len - 1] == 58
+      lname = trim_str(clean.slice(0, clean.len - 1).to_string)
+      if lname.len == 0
+        return result.Result[Array[U8], String].err("line #{line_no}: empty label")
+      end
+      labels.push(AsmLabel.new(lname, b.current_pc()))
+      next
+    end
+
+    # Check const directive: const <name> "..."
+    if clean.len > 6 and clean.slice(0, 6).to_string == "const "
+      rest = trim_str(clean.slice(6, clean.len).to_string)
+      rp = rest.cstr
+      rn = rest.len
+      sp_i: Usize = 0
+      while sp_i < rn and !is_space_b(rp[sp_i])
+        sp_i += 1
+      end
+      cname = rest.slice(0, sp_i).to_string
+      while sp_i < rn and is_space_b(rp[sp_i])
+        sp_i += 1
+      end
+      if cname.len == 0 or sp_i >= rn
+        return result.Result[Array[U8], String].err("line #{line_no}: malformed const directive")
+      end
+      qres = parse_quoted_bytes(rest, sp_i)
+      match qres
+      when .err(qmsg)
+        return result.Result[Array[U8], String].err("line #{line_no}: #{qmsg}")
+      when .ok(cbytes)
+        coff = b.add_const_bytes(cbytes.as_slice)
+        consts.push(AsmConst.new(cname, coff, cbytes.len.to_u32))
+      end
+      next
+    end
+
+    toks = split_tokens(clean)
+    if toks.len == 0
+      next
+    end
+    op = toks[0]
+
+    if op == ".pages" and toks.len == 2
+      ok_p = false
+      pv = parse_i64_tok(toks[1], &ok_p)
+      if !ok_p or pv < 1 or pv > 16
+        return result.Result[Array[U8], String].err("line #{line_no}: .pages must be 1..16")
+      end
+      b.mem_pages = pv.to_u16
+      next
+    elsif op == ".max_branch_q8" and toks.len == 2
+      ok_b = false
+      bv = parse_i64_tok(toks[1], &ok_b)
+      if !ok_b or bv < 0 or bv > 65535
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid .max_branch_q8")
+      end
+      b.max_branch_q8 = bv.to_u16
+      next
+    elsif op == ".max_res_q8" and toks.len == 2
+      ok_r = false
+      rv = parse_i64_tok(toks[1], &ok_r)
+      if !ok_r or rv < 0 or rv > 65535
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid .max_res_q8")
+      end
+      b.max_res_q8 = rv.to_u16
+      next
+    elsif op == "nop"
+      _ = b.emit(gvm.encode_rrr(gvm.HvgmOp.nop, 0, 0, 0))
+    elsif op == "ret"
+      _ = b.emit(gvm.encode_rrr(gvm.HvgmOp.ret, 0, 0, 0))
+    elsif (op == "mov" or op == "log_not" or op == "get_origin") and toks.len == 3
+      rd = parse_reg_tok(toks[1])
+      ra = parse_reg_tok(toks[2])
+      if rd < 0 or ra < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid register")
+      end
+      gop = gvm.HvgmOp.mov
+      if op == "log_not"
+        gop = gvm.HvgmOp.log_not
+      elsif op == "get_origin"
+        gop = gvm.HvgmOp.get_origin
+      end
+      _ = b.emit(gvm.encode_rrr(gop, rd.to_u8, ra.to_u8, 0))
+    elsif (op == "load_i16" or op == "load_u16" or op == "shl_or_u16") and toks.len == 3
+      rd2 = parse_reg_tok(toks[1])
+      if rd2 < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid destination register")
+      end
+      cfound = false
+      cval = lookup_const_val(consts, toks[2], &cfound)
+      if cfound
+        if op == "load_i16"
+          _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.load_i16, rd2.to_u8, cval))
+        elsif op == "shl_or_u16"
+          _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.shl_or_u16, rd2.to_u8, cval))
+        else
+          _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, rd2.to_u8, cval))
+        end
+      else
+        ok_n = false
+        nv = parse_i64_tok(toks[2], &ok_n)
+        if !ok_n
+          return result.Result[Array[U8], String].err("line #{line_no}: invalid immediate '#{toks[2]}'")
+        end
+        if op == "load_i16"
+          _ = b.emit(gvm.encode_rs16(gvm.HvgmOp.load_i16, rd2.to_u8, nv.to_i32))
+        elsif op == "shl_or_u16"
+          _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.shl_or_u16, rd2.to_u8, (nv & 0xFFFF).to_u16))
+        else
+          _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, rd2.to_u8, (nv & 0xFFFF).to_u16))
+        end
+      end
+    elsif op == "const_copy" and toks.len == 4
+      r0 = parse_reg_tok(toks[1])
+      r1 = parse_reg_tok(toks[2])
+      r2 = parse_reg_tok(toks[3])
+      if r0 < 0 or r1 < 0 or r2 < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid register in const_copy")
+      end
+      _ = b.emit(gvm.encode_rrr(gvm.HvgmOp.const_copy, r0.to_u8, r1.to_u8, r2.to_u8))
+    elsif (op == "mem_load_u8" or op == "mem_store_u8" or op == "mem_load_u64" or op == "mem_store_u64") and toks.len == 3
+      rm0 = parse_reg_tok(toks[1])
+      rm1 = parse_reg_tok(toks[2])
+      if rm0 < 0 or rm1 < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid register in memory op")
+      end
+      mop = gvm.HvgmOp.mem_load_u8
+      if op == "mem_store_u8"
+        mop = gvm.HvgmOp.mem_store_u8
+      elsif op == "mem_load_u64"
+        mop = gvm.HvgmOp.mem_load_u64
+      elsif op == "mem_store_u64"
+        mop = gvm.HvgmOp.mem_store_u64
+      end
+      _ = b.emit(gvm.encode_rrr(mop, rm0.to_u8, rm1.to_u8, 0))
+    elsif (op == "jmp" or op == "call") and toks.len == 2
+      jop = gvm.HvgmOp.jmp
+      if op == "call"
+        jop = gvm.HvgmOp.call
+      end
+      ok_j = false
+      jv = parse_i64_tok(toks[1], &ok_j)
+      if ok_j
+        _ = b.emit(gvm.encode_rs16(jop, 0, jv.to_i32))
+      else
+        jpc = b.emit(gvm.encode_rs16(jop, 0, 0))
+        fixups.push(AsmFixup.new(jpc, jop, 0, toks[1], line_no))
+      end
+    elsif (op == "jz" or op == "jnz") and toks.len == 3
+      rc = parse_reg_tok(toks[1])
+      if rc < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid register in branch")
+      end
+      bop = gvm.HvgmOp.jz
+      if op == "jnz"
+        bop = gvm.HvgmOp.jnz
+      end
+      ok_bj = false
+      bjv = parse_i64_tok(toks[2], &ok_bj)
+      if ok_bj
+        _ = b.emit(gvm.encode_rs16(bop, rc.to_u8, bjv.to_i32))
+      else
+        bpc = b.emit(gvm.encode_rs16(bop, rc.to_u8, 0))
+        fixups.push(AsmFixup.new(bpc, bop, rc.to_u8, toks[2], line_no))
+      end
+    elsif op == "taint_widen" and toks.len == 3
+      rt = parse_reg_tok(toks[1])
+      ov = parse_origin_tok(toks[2])
+      if rt < 0 or ov < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid taint_widen operand")
+      end
+      _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.taint_widen, rt.to_u8, ov.to_u16))
+    elsif op == "host_call" and toks.len == 3
+      rh = parse_reg_tok(toks[1])
+      cv = parse_cap_tok(toks[2])
+      if rh < 0 or cv < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid host_call operand")
+      end
+      _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.host_call, rh.to_u8, cv.to_u16))
+    elsif op == "halt" and toks.len == 2
+      rz = parse_reg_tok(toks[1])
+      if rz < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid register in halt")
+      end
+      _ = b.emit(gvm.encode_rrr(gvm.HvgmOp.halt, rz.to_u8, 0, 0))
+    elsif toks.len == 4
+      alu_raw = alu_op_for_mnemonic(op)
+      if alu_raw == 0
+        return result.Result[Array[U8], String].err("line #{line_no}: unknown instruction '#{op}'")
+      end
+      a0 = parse_reg_tok(toks[1])
+      a1 = parse_reg_tok(toks[2])
+      a2 = parse_reg_tok(toks[3])
+      if a0 < 0 or a1 < 0 or a2 < 0
+        return result.Result[Array[U8], String].err("line #{line_no}: invalid register in '#{op}'")
+      end
+      _ = b.emit(gvm.encode_rrr(gvm.HvgmOp.from_raw(alu_raw), a0.to_u8, a1.to_u8, a2.to_u8))
+    else
+      return result.Result[Array[U8], String].err("line #{line_no}: unrecognized instruction '#{clean}'")
+    end
+  end
+
+  # Patch label fixups.
+  fi: Usize = 0
+  while fi < fixups.len
+    fx = fixups[fi]
+    lfound = false
+    lpc = lookup_label_pc(labels, fx.label, &lfound)
+    if !lfound
+      return result.Result[Array[U8], String].err("line #{fx.line}: undefined label '#{fx.label}'")
+    end
+    rel = lpc.to_i64 - fx.pc.to_i64
+    if rel < -32768 or rel > 32767
+      return result.Result[Array[U8], String].err("line #{fx.line}: branch offset out of I16 range")
+    end
+    b.patch(fx.pc, gvm.encode_rs16(fx.op, fx.reg, rel.to_i32))
+    fi += 1
+  end
+
+  result.Result[Array[U8], String].ok(b.finalize())
+end
+
+# ---------------------------------------------------------------------------
+# High-level SandboxIsolate wrapper (owns bounded linear memory + shadow tags)
+# ---------------------------------------------------------------------------
+
+class SandboxIsolate
+  vm: gvm.GuestVm
+  layout: gvm.HvgmLayout
+  img: Array[U8]
+  mem: Array[U8]
+  shadow: Array[U64]
+  snap_regs: gvm.VmSnapshotRegs
+  snap_mem: Array[U8]
+  snap_shadow: Array[U64]
+  has_snapshot: Bool
+  loaded: Bool
+
+  def initialize(mem_capacity: Usize)
+    cap = mem_capacity
+    if cap == 0
+      cap = 16384
+    end
+    if cap > 65536
+      cap = 65536
+    end
+    @vm = gvm.GuestVm.zero()
+    @layout = gvm.HvgmLayout.zero()
+    @img = Array[U8].new()
+    @mem = Array[U8].new()
+    @shadow = Array[U64].new()
+    @snap_regs = gvm.VmSnapshotRegs.zero()
+    @snap_mem = Array[U8].new()
+    @snap_shadow = Array[U64].new()
+    @has_snapshot = false
+    @loaded = false
+    i: Usize = 0
+    while i < cap
+      @mem.push(0)
+      @shadow.push(0)
+      @snap_mem.push(0)
+      @snap_shadow.push(0)
+      i += 1
+    end
+  end
+
+  def load(image: Slice[U8], policy: gvm.VmPolicy) -> result.Result[hvt.Unit, gvm.VmVerifyErr]
+    @img = Array[U8].new()
+    i: Usize = 0
+    while i < image.len
+      @img.push(image[i])
+      i += 1
+    end
+    pol = policy
+    verr = gvm.vm_init(&@vm, @img.as_slice, &pol, @mem.as_slice, @shadow.as_slice, &@layout)
+    if verr != gvm.VmVerifyErr.ok
+      @loaded = false
+      return result.Result[hvt.Unit, gvm.VmVerifyErr].err(verr)
+    end
+    @loaded = true
+    @has_snapshot = false
+    result.Result[hvt.Unit, gvm.VmVerifyErr].ok(hvt.Unit.zero())
+  end
+
+  def reset() -> Void
+    if @loaded
+      gvm.vm_reset(&@vm, @mem.as_slice, @shadow.as_slice)
+      @has_snapshot = false
+    end
+  end
+
+  def seed_bytes(addr: Usize, data: Slice[U8], orig: hvt.Origin, res_q8: U16) -> result.Result[hvt.Unit, gvm.VmTrap]
+    tr = gvm.vm_seed_bytes(&@vm, @mem.as_slice, @shadow.as_slice, addr, data, orig, res_q8)
+    if tr != gvm.VmTrap.none
+      return result.Result[hvt.Unit, gvm.VmTrap].err(tr)
+    end
+    result.Result[hvt.Unit, gvm.VmTrap].ok(hvt.Unit.zero())
+  end
+
+  def seed_str(addr: Usize, s: String, orig: hvt.Origin, res_q8: U16) -> result.Result[hvt.Unit, gvm.VmTrap]
+    buf = Array[U8].new()
+    p = s.cstr
+    i: Usize = 0
+    while i < s.len
+      buf.push(p[i])
+      i += 1
+    end
+    self.seed_bytes(addr, buf.as_slice, orig, res_q8)
+  end
+
+  def set_reg(reg: U8, val: I64, orig: hvt.Origin, pc_q8: U16, res_q8: U16) -> result.Result[hvt.Unit, gvm.VmTrap]
+    tr = gvm.vm_set_reg(&@vm, reg, val, orig, pc_q8, res_q8)
+    if tr != gvm.VmTrap.none
+      return result.Result[hvt.Unit, gvm.VmTrap].err(tr)
+    end
+    result.Result[hvt.Unit, gvm.VmTrap].ok(hvt.Unit.zero())
+  end
+
+  def save_snapshot() -> Bool
+    if !@loaded
+      return false
+    end
+    ok = gvm.vm_snapshot_save(&@vm, @mem.as_slice, @shadow.as_slice, &@snap_regs, @snap_mem.as_slice, @snap_shadow.as_slice)
+    @has_snapshot = ok
+    ok
+  end
+
+  def restore_snapshot() -> Bool
+    if !@loaded or !@has_snapshot
+      return false
+    end
+    gvm.vm_snapshot_restore(&@vm, @mem.as_slice, @shadow.as_slice, &@snap_regs, @snap_mem.as_slice, @snap_shadow.as_slice)
+  end
+
+  # Roll back guest linear memory, shadow provenance, and registers while keeping
+  # the final trap, host error, and fuel counters intact for audit diagnostics.
+  def rollback_keep_trap() -> Bool
+    if !@loaded or !@has_snapshot
+      return false
+    end
+    st = @vm.status
+    tr = @vm.trap
+    he = @vm.last_host_err
+    fu = @vm.fuel_used
+    ok = gvm.vm_snapshot_restore(&@vm, @mem.as_slice, @shadow.as_slice, &@snap_regs, @snap_mem.as_slice, @snap_shadow.as_slice)
+    @vm.status = st
+    @vm.trap = tr
+    @vm.last_host_err = he
+    @vm.fuel_used = fu
+    ok
+  end
+
+  def step() -> gvm.VmStatus
+    if !@loaded
+      return gvm.VmStatus.trapped
+    end
+    gvm.vm_step_until_trap(&@vm, @img.as_slice, @mem.as_slice, @shadow.as_slice)
+  end
+
+  def status() -> gvm.VmStatus
+    @vm.status
+  end
+
+  def trap() -> gvm.VmTrap
+    @vm.trap
+  end
+
+  def last_host_err() -> hvt.HvErr
+    @vm.last_host_err
+  end
+
+  def fuel_used() -> U64
+    @vm.fuel_used
+  end
+
+  def fuel_remaining() -> U64
+    @vm.fuel_remaining
+  end
+
+  def host_calls_used() -> U32
+    @vm.host_calls_used
+  end
+
+  def halt_value() -> I64
+    @vm.halt_value
+  end
+
+  def halt_origin() -> hvt.Origin
+    gvm.tag_origin(@vm.halt_tag)
+  end
+
+  def halt_pc_q8() -> U16
+    gvm.tag_pc_q8(@vm.halt_tag)
+  end
+
+  def halt_res_q8() -> U16
+    gvm.tag_res_q8(@vm.halt_tag)
+  end
+
+  def pending_cap() -> U16
+    @vm.pending.cap_id
+  end
+
+  def pending_origin() -> hvt.Origin
+    gvm.tag_origin(@vm.pending.joined_tag)
+  end
+
+  def pending_pc_q8() -> U16
+    gvm.tag_pc_q8(@vm.pending.joined_tag)
+  end
+
+  def pending_res_q8() -> U16
+    gvm.tag_res_q8(@vm.pending.joined_tag)
+  end
+
+  def pending_arg0_str() -> String
+    ptr = @vm.pending.arg0_ptr.to_usize
+    len = @vm.pending.arg0_len.to_usize
+    if len == 0 or ptr + len > @vm.mem_size
+      return ""
+    end
+    @mem.as_slice.slice(ptr, ptr + len).to_string
+  end
+
+  def pending_arg1_str() -> String
+    ptr = @vm.pending.arg1_ptr.to_usize
+    len = @vm.pending.arg1_len.to_usize
+    if len == 0 or ptr + len > @vm.mem_size
+      return ""
+    end
+    @mem.as_slice.slice(ptr, ptr + len).to_string
+  end
+
+  def pending_arg0_bytes() -> Array[U8]
+    out = Array[U8].new()
+    ptr = @vm.pending.arg0_ptr.to_usize
+    len = @vm.pending.arg0_len.to_usize
+    if ptr + len <= @vm.mem_size
+      i: Usize = 0
+      while i < len
+        out.push(@mem[ptr + i])
+        i += 1
+      end
+    end
+    out
+  end
+
+  def pending_arg1_bytes() -> Array[U8]
+    out = Array[U8].new()
+    ptr = @vm.pending.arg1_ptr.to_usize
+    len = @vm.pending.arg1_len.to_usize
+    if ptr + len <= @vm.mem_size
+      i: Usize = 0
+      while i < len
+        out.push(@mem[ptr + i])
+        i += 1
+      end
+    end
+    out
+  end
+
+  def resume_ok(ret_val: I64, ret_orig: hvt.Origin, res_charge_q8: U16) -> Bool
+    gvm.vm_resume_ok(&@vm, ret_val, ret_orig, res_charge_q8)
+  end
+
+  def resume_bytes(data: Slice[U8], ret_orig: hvt.Origin, res_charge_q8: U16) -> Bool
+    gvm.vm_resume_bytes(&@vm, @mem.as_slice, @shadow.as_slice, data, ret_orig, res_charge_q8)
+  end
+
+  def resume_str(s: String, ret_orig: hvt.Origin, res_charge_q8: U16) -> Bool
+    buf = Array[U8].new()
+    p = s.cstr
+    i: Usize = 0
+    while i < s.len
+      buf.push(p[i])
+      i += 1
+    end
+    self.resume_bytes(buf.as_slice, ret_orig, res_charge_q8)
+  end
+
+  def resume_err(err: hvt.HvErr) -> Void
+    gvm.vm_resume_err(&@vm, err)
+  end
+
+  def read_mem_u8(addr: Usize) -> U8
+    if addr >= @vm.mem_size
+      return 0
+    end
+    @mem[addr]
+  end
+
+  def read_mem_origin(addr: Usize) -> hvt.Origin
+    if addr >= @vm.mem_size
+      return hvt.Origin.trusted
+    end
+    gvm.tag_origin(@shadow[addr])
+  end
+
+  def read_mem_str(addr: Usize, len: Usize) -> String
+    if len == 0 or addr >= @vm.mem_size or len > @vm.mem_size - addr
+      return ""
+    end
+    @mem.as_slice.slice(addr, addr + len).to_string
+  end
+end

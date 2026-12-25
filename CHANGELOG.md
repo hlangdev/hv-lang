@@ -4,6 +4,18 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Hybrid in-Target `@[nogc]` HV Guest Security VM (`runtime/hv_guest_vm.hln`, `HVGM` v1): fixed 32-byte `HvgmHeader`, single-pass BLAKE3 + structural bytecode verifier, 32 tagged 64-bit registers, bounded linear memory with lossless 64-bit dynamic provenance shadow tags (`Origin` + Q8.8 `pc_bits` + Q8.8 `res_bits`), address-taint lookup-table anti-laundering, dynamic implicit-flow `pc_bits` charging, monotonic `taint_widen`, instruction fuel metering, bounded 64-frame call stack, yield/resume capability traps, fast isolate reset, and memory/register snapshot rollback.
+- Ergonomic Target-side sandbox library and readable `.hvsm` guest assembler in `std/hv_sandbox.hln` (`HvgmBuilder`, `assemble_hvsm`, `SandboxIsolate`) with zero `extern "C"` declarations (passes `hvc --policy=strict` on both `--backend=llvm` and `--backend=c11`).
+- Runnable hybrid sandbox example (`examples/hv_sandbox.hlv`) combining HV's OS Broker/Target sandbox (`meta SandboxWarden`, staged CoW writes, `HV_LEDGER_OUT`) with `SandboxIsolate`, plus unit (`tests/guest_vm_test.hln`) and 10-scenario hybrid red-team (`tests/hybrid_sandbox_test.sh`) test suites wired into `make test`.
+
+### Fixed
+- Enforced Linux Target `W^X` in `seccomp-bpf` by denying `PROT_EXEC` on `mmap` and `mprotect`, and validated zero upper 32 bits of `args[0]` on `tgkill` and `clone` (`runtime/hv_os.c`, `tests/adversarial_sandbox.sh`).
+- Closed Broker Shannon entropy padding-dilution bypass on staged `Fs.write` by evaluating maximum overlapping 256-byte windowed entropy (`max_windowed_entropy_q8`) alongside whole-buffer entropy (`runtime/hv_broker.hln`, `tests/hvbc_test.hln`).
+- Rejected embedded NUL bytes (`0x00`) in Broker request paths/host targets (`fs_*`, `env_get`, `net_*`, and `process_spawn` args) and in Guest VM `host_call` path operands, preventing C-string truncation/ledger mismatch (`runtime/hv_broker.hln`, `runtime/hv_guest_vm.hln`).
+- Hardened Guest VM dynamic provenance and verifier checks: tracked `cur_pc_origin` alongside `cur_pc_q8` to prevent implicit-flow origin downgrades on literal loads inside untrusted branches, added default `VmPolicy.max_path_origin = Origin.delegated` to block prompt-injected `ai_output` paths, required exact `total_len == img.len` in `verify_hvgm` to reject trailing unhashed bytes, and added monotonic Target-side dynamic provenance widening (`hv_set_dynamic_flow` / `hv_clear_dynamic_flow`) in `std/hv.hln` so Broker Causal Ledger records preserve Guest VM provenance (`runtime/hv_guest_vm.hln`, `std/hv.hln`, `examples/hv_sandbox.hlv`, `tests/guest_vm_test.hln`).
+- Advanced Broker DCA state and `op_count` uniformly on authorized `IpcOp.env_get`, `IpcOp.crypto_seal`, and `IpcOp.process_spawn` transitions before returning error status (`runtime/hv_broker.hln`).
+
 ## [0.0.4] - 2026-12-24
 
 ### Added

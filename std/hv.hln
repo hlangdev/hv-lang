@@ -17,6 +17,36 @@ struct IntentCtx
   active: Bool
 end
 
+# Monotonic dynamic provenance floor (strictly widening; Broker DcaEdge.flags
+# static floors still dominate so dynamic calls can never downgrade trust).
+hv_dyn_origin: U8 = 0
+hv_dyn_pc_q8: U16 = 0
+hv_dyn_res_q8: U16 = 0
+
+def hv_set_dynamic_flow(orig: hvt.Origin, pc_q8: U16, res_q8: U16) -> Void
+  hv_dyn_origin = orig.to_u8
+  hv_dyn_pc_q8 = pc_q8
+  hv_dyn_res_q8 = res_q8
+end
+
+def hv_clear_dynamic_flow() -> Void
+  hv_dyn_origin = 0
+  hv_dyn_pc_q8 = 0
+  hv_dyn_res_q8 = 0
+end
+
+def apply_dynamic_flow(req: Ptr[brk.IpcReq]) -> Void
+  if hv_dyn_origin > req.origin
+    req.origin = hv_dyn_origin
+  end
+  if hv_dyn_pc_q8 > req.pc_bits_q8
+    req.pc_bits_q8 = hv_dyn_pc_q8
+  end
+  if hv_dyn_res_q8 > req.res_bits_q8
+    req.res_bits_q8 = hv_dyn_res_q8
+  end
+end
+
 def hv_err_from_u16(code: U16) -> hvt.HvErr
   if code > hvt.HvErr.exec_failed.to_u16
     return hvt.HvErr.ipc_error
@@ -123,6 +153,7 @@ def fs_read_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -193,6 +224,7 @@ def fs_write_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -258,6 +290,7 @@ def fs_delete_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -328,6 +361,7 @@ def net_send_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -393,6 +427,7 @@ def env_get_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -456,6 +491,7 @@ def crypto_sign_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -507,6 +543,7 @@ def crypto_pubkey_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -556,6 +593,7 @@ def crypto_seal_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -614,6 +652,7 @@ def crypto_unseal_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -671,6 +710,7 @@ def net_listen_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -727,6 +767,7 @@ def net_listen_bytes_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -793,6 +834,7 @@ def process_spawn_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -859,6 +901,7 @@ def fs_read_bytes_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -935,6 +978,7 @@ def fs_write_bytes_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -1006,6 +1050,7 @@ def net_send_bytes_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -1078,6 +1123,7 @@ def fs_stat_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc
@@ -1139,6 +1185,7 @@ def fs_list_dir_call_ex(
   req.origin = orig.to_u8
   req.pc_bits_q8 = pc_bits_q8
   req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
   if enforce_pc

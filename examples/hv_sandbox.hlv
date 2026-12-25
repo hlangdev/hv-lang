@@ -1,0 +1,586 @@
+# Tiny Hybrid HV Sandbox:
+# Combines HV's OS-kernel Broker/Target isolation with the in-Target @[nogc]
+# HVGM Guest Security VM (fuel metering, bounded linear memory, byte-level
+# dynamic provenance tags, implicit-flow accounting, and snapshot rollback).
+#
+# Modes (configured via Broker-gated Env.get):
+#   HV_SANDBOX_MODE=selftest  (default) Run kernel-wall + VM-wall self-checks
+#   HV_SANDBOX_MODE=run       Assemble and execute HV_SANDBOX_SCRIPT (.hvsm)
+#                             inside /tmp/hv_sandbox_scope/
+#   HV_SANDBOX_MODE=bench100  Run 100 sequential isolates inside one Target
+#                             to verify zero cross-isolate leakage and latency
+
+import "std/hv" as hv
+import "std/hv_sandbox" as sbx
+
+meta SandboxWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.jitter_ms < 0.01 and ev.rate_hz > 100000
+      return Action.throttle(ms: 1)
+    end
+    Action.allow
+  end
+
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Blocked high-entropy overwrite from guest isolate")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA call-sequence violation in sandbox Target")
+  end
+end
+
+class SandboxConfig
+  mode: String
+  script_path: String
+  ai_input: String
+  caps_mask: U32
+  fuel_limit: U64
+  max_branch_q8: U16
+  max_res_q8: U16
+
+  def initialize()
+    @mode = "selftest"
+    @script_path = ""
+    @ai_input = ""
+    @caps_mask = sbx.cap_bit(sbx.HostCap.fs_read) | sbx.cap_bit(sbx.HostCap.fs_write) | sbx.cap_bit(sbx.HostCap.fs_stat) | sbx.cap_bit(sbx.HostCap.opaque_transform)
+    @fuel_limit = 20000
+    @max_branch_q8 = 512
+    @max_res_q8 = 1024
+  end
+end
+
+def parse_u64_simple(s: String, fallback: U64) -> U64
+  if s.len == 0
+    return fallback
+  end
+  p = s.cstr
+  v: U64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = p[i]
+    if c < 48 or c > 57
+      return fallback
+    end
+    v = v * 10 + (c - 48).to_u64
+    i += 1
+  end
+  v
+end
+
+def str_contains_word(hay: String, needle: String) -> Bool
+  if needle.len == 0 or needle.len > hay.len
+    return false
+  end
+  hp = hay.cstr
+  np = needle.cstr
+  lim = hay.len - needle.len
+  i: Usize = 0
+  while i <= lim
+    ok = true
+    j: Usize = 0
+    while j < needle.len
+      if hp[i + j] != np[j]
+        ok = false
+        break
+      end
+      j += 1
+    end
+    if ok
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def parse_caps_csv(s: String) -> U32
+  if s == "none"
+    return 0
+  end
+  m: U32 = 0
+  if str_contains_word(s, "fs_read")
+    m = m | sbx.cap_bit(sbx.HostCap.fs_read)
+  end
+  if str_contains_word(s, "fs_write")
+    m = m | sbx.cap_bit(sbx.HostCap.fs_write)
+  end
+  if str_contains_word(s, "fs_delete")
+    m = m | sbx.cap_bit(sbx.HostCap.fs_delete)
+  end
+  if str_contains_word(s, "fs_stat")
+    m = m | sbx.cap_bit(sbx.HostCap.fs_stat)
+  end
+  if str_contains_word(s, "crypto_sign")
+    m = m | sbx.cap_bit(sbx.HostCap.crypto_sign)
+  end
+  if str_contains_word(s, "opaque_transform")
+    m = m | sbx.cap_bit(sbx.HostCap.opaque_transform)
+  end
+  m
+end
+
+def load_config() -> Result[SandboxConfig, HvErr]
+  cfg = SandboxConfig.new()
+  with_intent(
+    label: "sandbox_env_cfg",
+    caps: [Cap.env_read],
+    mode: EffectMode.immediate,
+    max_ops: 8,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    r_mode = Env.get(ctx, "HV_SANDBOX_MODE")
+    match r_mode
+    when .ok(mv)
+      if mv.len > 0
+        cfg.mode = mv
+      end
+    when .err(_)
+    end
+
+    r_script = Env.get(ctx, "HV_SANDBOX_SCRIPT")
+    match r_script
+    when .ok(sv)
+      if sv.len > 0
+        cfg.script_path = sv
+        if cfg.mode == "selftest"
+          cfg.mode = "run"
+        end
+      end
+    when .err(_)
+    end
+
+    r_ai = Env.get(ctx, "HV_SANDBOX_AI_INPUT")
+    match r_ai
+    when .ok(av)
+      cfg.ai_input = av
+    when .err(_)
+    end
+
+    r_caps = Env.get(ctx, "HV_SANDBOX_CAPS")
+    match r_caps
+    when .ok(cv)
+      if cv.len > 0
+        cfg.caps_mask = parse_caps_csv(cv)
+      end
+    when .err(_)
+    end
+
+    r_fuel = Env.get(ctx, "HV_SANDBOX_FUEL")
+    match r_fuel
+    when .ok(fv)
+      cfg.fuel_limit = parse_u64_simple(fv, 20000)
+    when .err(_)
+    end
+
+    r_br = Env.get(ctx, "HV_SANDBOX_MAX_BRANCH_Q8")
+    match r_br
+    when .ok(bv)
+      cfg.max_branch_q8 = parse_u64_simple(bv, 512).to_u16
+    when .err(_)
+    end
+
+    r_res = Env.get(ctx, "HV_SANDBOX_MAX_RES_Q8")
+    match r_res
+    when .ok(rv)
+      cfg.max_res_q8 = parse_u64_simple(rv, 1024).to_u16
+    when .err(_)
+    end
+  end
+  Result[SandboxConfig, HvErr].ok(cfg)
+end
+
+def read_guest_script(path: String) -> Result[String, HvErr]
+  script_src = ""
+  with_intent(
+    label: "sandbox_load_script",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_sandbox_scope/",
+    max_ops: 1,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    script_src = Fs.read(ctx, path)?
+  end
+  Result[String, HvErr].ok(script_src)
+end
+
+def run_isolate_with_broker(iso: sbx.SandboxIsolate) -> Result[Unit, HvErr]
+  _ = iso.save_snapshot()
+  with_intent(
+    label: "sandbox_guest_exec",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_sandbox_scope/",
+    max_ops: 12,
+    max_entropy_delta: 1.4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    running = true
+    broker_err = HvErr.ok
+    while running
+      st = iso.step()
+      if st == sbx.VmStatus.yield_host_call
+        cid = iso.pending_cap()
+        hv.hv_set_dynamic_flow(iso.pending_origin(), iso.pending_pc_q8(), iso.pending_res_q8())
+        if cid == sbx.HostCap.fs_read.to_u16
+          p_rd = iso.pending_arg0_str()
+          r_rd = Fs.read(ctx, p_rd)
+          hv.hv_clear_dynamic_flow()
+          match r_rd
+          when .ok(content)
+            if !iso.resume_str(content, Origin.trusted, 0)
+              running = false
+            end
+          when .err(e_rd)
+            broker_err = e_rd
+            iso.resume_err(e_rd)
+            running = false
+          end
+        elsif cid == sbx.HostCap.fs_write.to_u16
+          p_wr = iso.pending_arg0_str()
+          body_wr = iso.pending_arg1_str()
+          r_wr = Fs.write(ctx, p_wr, body_wr)
+          hv.hv_clear_dynamic_flow()
+          match r_wr
+          when .ok(_)
+            _ = iso.resume_ok(body_wr.len.to_i64, Origin.trusted, 0)
+          when .err(e_wr)
+            broker_err = e_wr
+            iso.resume_err(e_wr)
+            running = false
+          end
+        elsif cid == sbx.HostCap.fs_stat.to_u16
+          p_st = iso.pending_arg0_str()
+          r_st = Fs.stat(ctx, p_st)
+          hv.hv_clear_dynamic_flow()
+          match r_st
+          when .ok(sinfo)
+            _ = iso.resume_ok(sinfo.size.to_i64, Origin.trusted, 0)
+          when .err(e_st)
+            broker_err = e_st
+            iso.resume_err(e_st)
+            running = false
+          end
+        elsif cid == sbx.HostCap.opaque_transform.to_u16
+          hv.hv_clear_dynamic_flow()
+          # Simulated opaque model/FFI transform charging 4.0 residual bits (1024 Q8.8).
+          in_text = iso.pending_arg0_str()
+          if !iso.resume_str(in_text, Origin.ai_output, 1024)
+            running = false
+          end
+        else
+          hv.hv_clear_dynamic_flow()
+          broker_err = HvErr.cap_denied
+          iso.resume_err(HvErr.cap_denied)
+          running = false
+        end
+      else
+        running = false
+      end
+    end
+
+    if broker_err != HvErr.ok
+      _ = iso.rollback_keep_trap()
+      return Result[Unit, HvErr].err(broker_err)
+    end
+    if iso.status() != sbx.VmStatus.halted
+      _ = iso.rollback_keep_trap()
+      return Result[Unit, HvErr].err(HvErr.revoked)
+    end
+    commit_intent(ctx)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def verify_kernel_wall() -> Bool
+  if brk.hv_os_probe_ambient_open("/etc/passwd") == 0
+    return false
+  end
+  if brk.hv_os_probe_ambient_socket() == 0
+    return false
+  end
+  if brk.hv_os_probe_ambient_io_uring() == 0
+    return false
+  end
+  if brk.hv_os_probe_ambient_memfd() == 0
+    return false
+  end
+  if brk.hv_os_probe_ambient_fork() == 0
+    return false
+  end
+  true
+end
+
+def run_selftest() -> I32
+  if !verify_kernel_wall()
+    puts("FAIL: OS kernel sandbox wall allowed ambient syscall")
+    return 10
+  end
+  puts("KERNEL_WALL_OK")
+
+  iso = sbx.SandboxIsolate.new(16384)
+
+  # 1. Pure compute inside Guest VM
+  src_compute = "load_u16 r1, 6\nload_u16 r2, 7\nmul r0, r1, r2\nhalt r0\n"
+  r_asm1 = sbx.assemble_hvsm(src_compute)
+  match r_asm1
+  when .err(msg1)
+    puts("FAIL: assemble compute: #{msg1}")
+    return 11
+  when .ok(img1)
+    pol1 = sbx.default_policy()
+    match iso.load(img1.as_slice, pol1)
+    when .err(ve1)
+      puts("FAIL: load compute: #{sbx.verify_err_name(ve1)}")
+      return 12
+    when .ok(_)
+      if iso.step() != sbx.VmStatus.halted or iso.halt_value() != 42
+        puts("FAIL: compute result mismatch")
+        return 13
+      end
+      puts("VM_COMPUTE_OK val=#{iso.halt_value()} fuel=#{iso.fuel_used()}")
+    end
+  end
+
+  # 2. Infinite-loop CPU DoS trapped by fuel meter
+  src_loop = "spin:\njmp spin\n"
+  match sbx.assemble_hvsm(src_loop)
+  when .err(_)
+    return 14
+  when .ok(img_loop)
+    pol2 = sbx.default_policy()
+    pol2.fuel_limit = 500
+    match iso.load(img_loop.as_slice, pol2)
+    when .err(_)
+      return 15
+    when .ok(_)
+      st2 = iso.step()
+      if st2 != sbx.VmStatus.trapped or iso.trap() != sbx.VmTrap.out_of_fuel
+        puts("FAIL: infinite loop not trapped")
+        return 16
+      end
+      puts("VM_FUEL_TRAP_OK trap=#{sbx.trap_name(iso.trap())} fuel=#{iso.fuel_used()}")
+    end
+  end
+
+  # 3. Linear memory out-of-bounds escape attempt
+  src_oob = "load_u16 r1, 65000\nmem_load_u8 r0, r1\nhalt r0\n"
+  match sbx.assemble_hvsm(src_oob)
+  when .err(_)
+    return 17
+  when .ok(img_oob)
+    pol3 = sbx.default_policy()
+    pol3.max_mem_bytes = 16384
+    match iso.load(img_oob.as_slice, pol3)
+    when .err(_)
+      return 18
+    when .ok(_)
+      st3 = iso.step()
+      if st3 != sbx.VmStatus.trapped or iso.trap() != sbx.VmTrap.mem_oob
+        puts("FAIL: OOB memory read not trapped")
+        return 19
+      end
+      puts("VM_MEM_OOB_OK trap=#{sbx.trap_name(iso.trap())}")
+    end
+  end
+
+  # 4. Implicit-flow laundering loop on ai_output data
+  src_iflow = "const p \"/tmp/hv_sandbox_scope/out.txt\"\nload_u16 r5, 0\nmem_load_u8 r6, r5\nloop:\nload_u16 r7, 1\nsub r6, r6, r7\njnz r6, loop\nload_u16 r1, 128\nload_u16 r8, p\nload_u16 r2, p.len\nconst_copy r1, r8, r2\nload_u16 r3, 256\nload_u16 r4, 4\nhost_call r0, fs_write\nhalt r0\n"
+  match sbx.assemble_hvsm(src_iflow)
+  when .err(msg4)
+    puts("FAIL: assemble iflow: #{msg4}")
+    return 20
+  when .ok(img_iflow)
+    pol4 = sbx.default_policy()
+    pol4.allowed_caps = sbx.cap_bit(sbx.HostCap.fs_write)
+    pol4.max_branch_q8 = 512
+    match iso.load(img_iflow.as_slice, pol4)
+    when .err(_)
+      return 21
+    when .ok(_)
+      _ = iso.seed_str(0, "Z", Origin.ai_output, 0)
+      st4 = iso.step()
+      if st4 != sbx.VmStatus.trapped or iso.trap() != sbx.VmTrap.branch_budget_exceeded
+        puts("FAIL: implicit-flow laundering not trapped (trap=#{sbx.trap_name(iso.trap())})")
+        return 22
+      end
+      puts("VM_IMPLICIT_FLOW_OK trap=#{sbx.trap_name(iso.trap())}")
+    end
+  end
+
+  # 5. Disallowed capability escalation attempt
+  src_cap = "load_u16 r1, 0\nload_u16 r2, 4\nload_u16 r3, 16\nload_u16 r4, 16\nhost_call r0, crypto_sign\nhalt r0\n"
+  match sbx.assemble_hvsm(src_cap)
+  when .err(_)
+    return 23
+  when .ok(img_cap)
+    pol5 = sbx.default_policy()
+    pol5.allowed_caps = sbx.cap_bit(sbx.HostCap.fs_read)
+    match iso.load(img_cap.as_slice, pol5)
+    when .err(_)
+      return 24
+    when .ok(_)
+      st5 = iso.step()
+      if st5 != sbx.VmStatus.trapped or iso.trap() != sbx.VmTrap.cap_denied
+        puts("FAIL: disallowed capability not trapped")
+        return 25
+      end
+      puts("VM_CAP_DENIED_OK trap=#{sbx.trap_name(iso.trap())}")
+    end
+  end
+
+  # 6. Tampered HVGM bytecode rejected by BLAKE3 verifier
+  match sbx.assemble_hvsm(src_compute)
+  when .err(_)
+    return 26
+  when .ok(img_bad)
+    img_bad[32] = img_bad[32] ^ 0x01
+    pol6 = sbx.default_policy()
+    match iso.load(img_bad.as_slice, pol6)
+    when .ok(_)
+      puts("FAIL: tampered HVGM accepted")
+      return 27
+    when .err(ve6)
+      if ve6 != sbx.VmVerifyErr.bad_hash
+        puts("FAIL: wrong tamper verify error: #{sbx.verify_err_name(ve6)}")
+        return 28
+      end
+      puts("VM_TAMPER_REJECTED_OK err=#{sbx.verify_err_name(ve6)}")
+    end
+  end
+
+  puts("SELFTEST_PASS")
+  0
+end
+
+def run_bench100() -> I32
+  if !verify_kernel_wall()
+    puts("FAIL: OS kernel wall failed")
+    return 30
+  end
+
+  # Program checks mem[64] is 0 (no leakage from prior isolate), writes 0xA5 at mem[64],
+  # computes sum(1..50) = 1275, and halts with r0.
+  src_iso = "load_u16 r10, 64\nmem_load_u8 r11, r10\njnz r11, leaked\nload_u16 r12, 165\nmem_store_u8 r10, r12\nload_u16 r1, 1\nload_u16 r2, 50\nload_u16 r0, 0\nload_u16 r3, 1\nsum_loop:\nadd r0, r0, r1\nadd r1, r1, r3\ncmp_le r4, r1, r2\njnz r4, sum_loop\nhalt r0\nleaked:\nload_i16 r0, -1\nhalt r0\n"
+  match sbx.assemble_hvsm(src_iso)
+  when .err(msg)
+    puts("FAIL: bench100 assemble: #{msg}")
+    return 31
+  when .ok(img)
+    iso = sbx.SandboxIsolate.new(16384)
+    pol = sbx.default_policy()
+    pol.fuel_limit = 5000
+    match iso.load(img.as_slice, pol)
+    when .err(ve)
+      puts("FAIL: bench100 load: #{sbx.verify_err_name(ve)}")
+      return 32
+    when .ok(_)
+      t0 = brk.hv_os_monotonic_ns()
+      runs: Usize = 0
+      while runs < 100
+        iso.reset()
+        # Alternate seeding tainted canary in even runs at offset 0 to confirm
+        # reset scrubs both memory bytes and shadow provenance tags.
+        if (runs & 1) == 0
+          _ = iso.seed_str(0, "TAINTED_SECRET_CANARY", Origin.ai_output, 512)
+        else
+          if iso.read_mem_u8(0) != 0 or iso.read_mem_origin(0) != Origin.trusted
+            puts("FAIL: cross-isolate memory/provenance leak on run #{runs}")
+            return 33
+          end
+        end
+        st = iso.step()
+        if st != sbx.VmStatus.halted or iso.halt_value() != 1275
+          puts("FAIL: bench100 run #{runs} val=#{iso.halt_value()} trap=#{sbx.trap_name(iso.trap())}")
+          return 34
+        end
+        runs += 1
+      end
+      t1 = brk.hv_os_monotonic_ns()
+      total_us = (t1 - t0) / 1000
+      avg_us = total_us / 100
+      puts("BENCH100_OK isolates=100 total_us=#{total_us} avg_us=#{avg_us} zero_leak=true")
+      return 0
+    end
+  end
+  35
+end
+
+def run_script_mode(cfg: SandboxConfig) -> I32
+  if !verify_kernel_wall()
+    puts("VERDICT=FAIL_KERNEL_WALL")
+    return 40
+  end
+  if cfg.script_path.len == 0
+    puts("VERDICT=ERR_NO_SCRIPT")
+    return 41
+  end
+
+  r_src = read_guest_script(cfg.script_path)
+  match r_src
+  when .err(e_load)
+    puts("VERDICT=BROKER_DENIED_SCRIPT err=#{e_load.to_u16}")
+    return 42
+  when .ok(script_src)
+    r_img = sbx.assemble_hvsm(script_src)
+    match r_img
+    when .err(amsg)
+      puts("VERDICT=ASM_ERROR msg=#{amsg}")
+      return 43
+    when .ok(img)
+      iso = sbx.SandboxIsolate.new(16384)
+      pol = sbx.default_policy()
+      pol.fuel_limit = cfg.fuel_limit
+      pol.max_mem_bytes = 16384
+      pol.max_branch_q8 = cfg.max_branch_q8
+      pol.max_res_q8 = cfg.max_res_q8
+      pol.max_host_calls = 12
+      pol.allowed_caps = cfg.caps_mask
+
+      match iso.load(img.as_slice, pol)
+      when .err(ve)
+        puts("VERDICT=VERIFY_ERR err=#{sbx.verify_err_name(ve)}")
+        return 44
+      when .ok(_)
+        if cfg.ai_input.len > 0
+          _ = iso.seed_str(0, cfg.ai_input, Origin.ai_output, 0)
+        end
+        r_exec = run_isolate_with_broker(iso)
+        match r_exec
+        when .ok(_)
+          puts("VERDICT=OK val=#{iso.halt_value()} fuel=#{iso.fuel_used()} origin=#{sbx.origin_name(iso.halt_origin())} pc_q8=#{iso.halt_pc_q8()} res_q8=#{iso.halt_res_q8()}")
+          return 0
+        when .err(e_exec)
+          if iso.trap() == sbx.VmTrap.host_denied
+            puts("VERDICT=BROKER_BLOCKED err=#{e_exec.to_u16} fuel=#{iso.fuel_used()}")
+            return 2
+          end
+          puts("VERDICT=VM_TRAP trap=#{sbx.trap_name(iso.trap())} fuel=#{iso.fuel_used()}")
+          return 3
+        end
+      end
+    end
+  end
+  45
+end
+
+def main() -> I32
+  r_cfg = load_config()
+  match r_cfg
+  when .err(ec)
+    puts("FAIL: load_config err=#{ec.to_u16}")
+    return 1
+  when .ok(cfg)
+    if cfg.mode == "selftest"
+      return run_selftest()
+    elsif cfg.mode == "bench100"
+      return run_bench100()
+    elsif cfg.mode == "run"
+      return run_script_mode(cfg)
+    end
+    puts("FAIL: unknown HV_SANDBOX_MODE='#{cfg.mode}'")
+    return 1
+  end
+  1
+end

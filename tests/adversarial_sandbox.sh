@@ -27,6 +27,7 @@ cat > "$WORK/hostile_ffi_test.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -94,12 +95,20 @@ int main(void) {
         char rlbuf[64];
         if (syscall(__NR_readlinkat, AT_FDCWD, "/proc/self/exe", rlbuf, sizeof(rlbuf)) >= 0) escaped |= (1 << 12);
 #endif
+        /* Strict W^X: PROT_EXEC must be denied on both mmap() and mprotect(). */
+        void *rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (rwx != MAP_FAILED) { munmap(rwx, 4096); escaped |= (1 << 13); }
+        void *rw = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (rw != MAP_FAILED) {
+            if (mprotect(rw, 4096, PROT_READ | PROT_EXEC) == 0) escaped |= (1 << 14);
+            munmap(rw, 4096);
+        }
 
         if (escaped != 0) {
             fprintf(stderr, "FAIL: hostile C escaped! mask=0x%x\n", escaped);
             _exit(50);
         }
-        printf("PASS [1/10] Hostile C inside Target: default-deny seccomp allowlist blocked open, socket, io_uring, memfd, fork, execve, kill, cross-tgkill, ptrace, shmget, inotify, readlinkat (self-tgkill OK)\n");
+        printf("PASS [1/10] Hostile C inside Target: default-deny seccomp allowlist blocked open, socket, io_uring, memfd, fork, execve, kill, cross-tgkill, ptrace, shmget, inotify, readlinkat, mmap/mprotect PROT_EXEC (self-tgkill OK)\n");
         fflush(stdout);
         _exit(0);
     }

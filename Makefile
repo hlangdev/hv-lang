@@ -19,8 +19,10 @@ test: build
 	$(HLC) test -I . tests/hvbc_test.hln $(BUILD_DIR)/lib/hv_os.o
 	$(HLC) test -I . tests/flow_test.hln
 	$(HLC) test -I . tests/runtime_test.hln $(BUILD_DIR)/lib/hv_os.o
+	$(HLC) test -I . tests/guest_vm_test.hln
 	./tests/e2e_dual_plane.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
 	./tests/adversarial_sandbox.sh "$(BUILD_DIR)/bin/hvc" "$(BUILD_DIR)/lib/hv_os.o"
+	./tests/hybrid_sandbox_test.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
 
 install: build
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/hv-lang/runtime $(PREFIX)/share/hv-lang/std $(PREFIX)/share/hv-lang/lib

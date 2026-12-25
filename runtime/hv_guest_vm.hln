@@ -1,0 +1,1171 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# @[nogc] HV Guest Security VM (HVGM v1).
+# Runs verified 32-bit guest bytecode inside HV's kernel-sandboxed Target plane
+# with linear-time BLAKE3 verification, bounded linear memory, lossless 64-bit
+# dynamic provenance tags (Origin + Q8.8 pc_bits + Q8.8 res_bits) per register
+# and per memory byte, instruction fuel metering, bounded call stack, and
+# yield/resume capability traps backed by HV's Broker + DCA + meta policies.
+
+import "std/binary" as binary
+import "runtime/hv_types" as hvt
+import "runtime/hv_blake3" as b3
+
+@[repr(U16)]
+enum HostCap
+  fs_read = 1
+  fs_write = 2
+  fs_delete = 3
+  net_dial = 4
+  net_listen = 5
+  process_spawn = 6
+  crypto_sign = 7
+  env_read = 8
+  fs_stat = 9
+  fs_list_dir = 10
+  opaque_transform = 16
+end
+
+@[repr(U8)]
+enum HvgmOp
+  nop = 0x01
+  mov = 0x02
+  load_i16 = 0x03
+  load_u16 = 0x04
+  shl_or_u16 = 0x05
+  const_copy = 0x06
+  add = 0x10
+  sub = 0x11
+  mul = 0x12
+  div_s = 0x13
+  mod_s = 0x14
+  bit_and = 0x15
+  bit_or = 0x16
+  bit_xor = 0x17
+  shl = 0x18
+  shr_u = 0x19
+  cmp_lt = 0x1A
+  cmp_le = 0x1B
+  cmp_gt = 0x1C
+  cmp_ge = 0x1D
+  cmp_eq = 0x1E
+  cmp_ne = 0x1F
+  log_not = 0x20
+  mem_load_u8 = 0x24
+  mem_store_u8 = 0x25
+  mem_load_u64 = 0x26
+  mem_store_u64 = 0x27
+  jmp = 0x30
+  jz = 0x31
+  jnz = 0x32
+  call = 0x33
+  ret = 0x34
+  taint_widen = 0x38
+  get_origin = 0x39
+  host_call = 0x3A
+  halt = 0x3F
+end
+
+@[repr(U16)]
+enum VmVerifyErr
+  ok = 0
+  too_small = 1
+  bad_magic = 2
+  bad_version = 3
+  bad_hash = 4
+  code_limit = 5
+  const_limit = 6
+  bad_pages = 7
+  bad_entry = 8
+  section_oob = 9
+  bad_opcode = 10
+  bad_register = 11
+  jump_oob = 12
+  bad_origin = 13
+  bad_host_cap = 14
+  mem_limit_exceeded = 15
+end
+
+@[repr(U16)]
+enum VmTrap
+  none = 0
+  out_of_fuel = 1
+  mem_oob = 2
+  const_oob = 3
+  stack_overflow = 4
+  div_by_zero = 5
+  cap_denied = 6
+  host_call_limit = 7
+  branch_budget_exceeded = 8
+  residual_exceeded = 9
+  provenance_violation = 10
+  host_denied = 11
+  bad_state = 12
+  pc_oob = 13
+end
+
+@[repr(U8)]
+enum VmStatus
+  ready = 0
+  halted = 1
+  yield_host_call = 2
+  trapped = 3
+end
+
+# Exact 32-byte HVGM binary image header.
+@[repr(C)]
+struct HvgmHeader
+  magic: StaticArray[U8, 4]
+  version: U16
+  flags: U16
+  code_count: U32
+  const_size: U32
+  mem_pages: U16
+  entry_pc: U16
+  max_branch_q8: U16
+  max_res_q8: U16
+  blake3_prefix: U64
+end
+
+static_assert(sizeof[HvgmHeader]() == 32, "HvgmHeader must be exactly 32 bytes")
+
+struct HvgmLayout
+  header: HvgmHeader
+  code_off: Usize
+  const_off: Usize
+  total_len: Usize
+end
+
+struct VmPolicy
+  fuel_limit: U64
+  max_mem_bytes: U32
+  max_call_depth: U16
+  max_branch_q8: U16
+  max_res_q8: U16
+  max_host_calls: U32
+  allowed_caps: U32
+  max_path_origin: hvt.Origin
+end
+
+struct VmPendingCall
+  cap_id: U16
+  dst_reg: U8
+  pad0: U8
+  arg0_ptr: U32
+  arg0_len: U32
+  arg1_ptr: U32
+  arg1_len: U32
+  arg0_tag: U64
+  joined_tag: U64
+end
+
+struct GuestVm
+  regs: StaticArray[I64, 32]
+  rtags: StaticArray[U64, 32]
+  call_stack: StaticArray[U32, 64]
+  sp: U16
+  cur_pc_q8: U16
+  cur_pc_origin: hvt.Origin
+  max_path_origin: hvt.Origin
+  pc: U32
+  code_count: U32
+  const_off: Usize
+  const_size: U32
+  mem_size: Usize
+  fuel_limit: U64
+  fuel_remaining: U64
+  fuel_used: U64
+  host_calls_used: U32
+  max_host_calls: U32
+  max_call_depth: U16
+  eff_max_branch_q8: U16
+  eff_max_res_q8: U16
+  allowed_caps: U32
+  entry_pc: U32
+  status: VmStatus
+  trap: VmTrap
+  last_host_err: hvt.HvErr
+  halt_value: I64
+  halt_tag: U64
+  pending: VmPendingCall
+end
+
+struct VmSnapshotRegs
+  regs: StaticArray[I64, 32]
+  rtags: StaticArray[U64, 32]
+  call_stack: StaticArray[U32, 64]
+  sp: U16
+  cur_pc_q8: U16
+  cur_pc_origin: hvt.Origin
+  pc: U32
+  fuel_remaining: U64
+  fuel_used: U64
+  host_calls_used: U32
+  status: VmStatus
+  trap: VmTrap
+  last_host_err: hvt.HvErr
+  halt_value: I64
+  halt_tag: U64
+  pending: VmPendingCall
+end
+
+@[nogc]
+def hvgm_version() -> U16
+  0x0001
+end
+
+@[nogc]
+def hvgm_page_size() -> Usize
+  4096
+end
+
+@[nogc]
+def hvgm_max_pages() -> U16
+  16
+end
+
+@[nogc]
+def hvgm_max_code() -> U32
+  16384
+end
+
+@[nogc]
+def hvgm_max_const() -> U32
+  65536
+end
+
+@[nogc]
+def hvgm_max_call_depth() -> U16
+  64
+end
+
+@[nogc]
+def host_cap_bit(cap: HostCap) -> U32
+  1.to_u32 << (cap.to_u16 - 1).to_u32
+end
+
+@[nogc]
+def host_cap_bit_raw(cap_id: U16) -> U32
+  if cap_id == 0 or cap_id > 31
+    return 0
+  end
+  1.to_u32 << (cap_id - 1).to_u32
+end
+
+@[nogc]
+def default_policy() -> VmPolicy
+  p = VmPolicy.zero()
+  p.fuel_limit = 100000
+  p.max_mem_bytes = 65536
+  p.max_call_depth = 64
+  p.max_branch_q8 = 512
+  p.max_res_q8 = 0
+  p.max_host_calls = 16
+  p.allowed_caps = 0
+  p.max_path_origin = hvt.Origin.delegated
+  p
+end
+
+# Exact 64-bit dynamic provenance tag helpers:
+#   bits  0..7  : Origin (0..4)
+#   bits 16..31 : pc_bits_q8 (U16, 0xFFFF = unbounded)
+#   bits 32..47 : res_bits_q8 (U16, 0xFFFF = unbounded)
+@[nogc]
+def pack_tag(orig: hvt.Origin, pc_q8: U16, res_q8: U16) -> U64
+  orig.to_u8.to_u64 | (pc_q8.to_u64 << 16) | (res_q8.to_u64 << 32)
+end
+
+@[nogc]
+def tag_origin(t: U64) -> hvt.Origin
+  raw = (t & 0xFF).to_u8
+  if raw > hvt.Origin.net_untrusted.to_u8
+    return hvt.Origin.net_untrusted
+  end
+  hvt.Origin.from_raw(raw)
+end
+
+@[nogc]
+def tag_pc_q8(t: U64) -> U16
+  ((t >> 16) & 0xFFFF).to_u16
+end
+
+@[nogc]
+def tag_res_q8(t: U64) -> U16
+  ((t >> 32) & 0xFFFF).to_u16
+end
+
+@[nogc]
+def sat_add_q8(a: U16, b: U16) -> U16
+  if a == 0xFFFF or b == 0xFFFF
+    return 0xFFFF
+  end
+  s = a.to_u32 + b.to_u32
+  if s >= 0xFFFF
+    return 0xFFFF
+  end
+  s.to_u16
+end
+
+@[nogc]
+def max_u16(a: U16, b: U16) -> U16
+  if a >= b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def min_u16(a: U16, b: U16) -> U16
+  if a <= b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def tag_join(a: U64, b: U64) -> U64
+  oa = tag_origin(a)
+  ob = tag_origin(b)
+  oj = hvt.origin_join(oa, ob)
+  pj = max_u16(tag_pc_q8(a), tag_pc_q8(b))
+  rj = max_u16(tag_res_q8(a), tag_res_q8(b))
+  pack_tag(oj, pj, rj)
+end
+
+@[nogc]
+def tag_with_pc(t: U64, cur_pc_orig: hvt.Origin, cur_pc_q8: U16) -> U64
+  o = hvt.origin_join(tag_origin(t), cur_pc_orig)
+  p = max_u16(tag_pc_q8(t), cur_pc_q8)
+  r = tag_res_q8(t)
+  pack_tag(o, p, r)
+end
+
+@[nogc]
+def is_untrusted_origin(o: hvt.Origin) -> Bool
+  o == hvt.Origin.ai_output or o == hvt.Origin.net_untrusted
+end
+
+@[nogc]
+def encode_rrr(op: HvgmOp, dst: U8, src_a: U8, src_b: U8) -> U32
+  (op.to_u8.to_u32 << 24) | (dst.to_u32 << 16) | (src_a.to_u32 << 8) | src_b.to_u32
+end
+
+@[nogc]
+def encode_ri16(op: HvgmOp, dst: U8, imm16: U16) -> U32
+  (op.to_u8.to_u32 << 24) | (dst.to_u32 << 16) | imm16.to_u32
+end
+
+@[nogc]
+def encode_rs16(op: HvgmOp, dst: U8, simm16: I32) -> U32
+  imm = (simm16 & 0xFFFF).to_u16
+  encode_ri16(op, dst, imm)
+end
+
+@[nogc]
+def sign_extend_i16(v: U16) -> I64
+  if (v & 0x8000) != 0
+    return v.to_i64 - 65536
+  end
+  v.to_i64
+end
+
+@[nogc]
+def parse_header(img: Slice[U8]) -> HvgmHeader
+  hdr = HvgmHeader.zero()
+  if img.len < 32
+    return hdr
+  end
+  hdr.magic[0] = img[0]
+  hdr.magic[1] = img[1]
+  hdr.magic[2] = img[2]
+  hdr.magic[3] = img[3]
+  hdr.version = binary.get_u16_le(img, 4)
+  hdr.flags = binary.get_u16_le(img, 6)
+  hdr.code_count = binary.get_u32_le(img, 8)
+  hdr.const_size = binary.get_u32_le(img, 12)
+  hdr.mem_pages = binary.get_u16_le(img, 16)
+  hdr.entry_pc = binary.get_u16_le(img, 18)
+  hdr.max_branch_q8 = binary.get_u16_le(img, 20)
+  hdr.max_res_q8 = binary.get_u16_le(img, 22)
+  hdr.blake3_prefix = binary.get_u64_le(img, 24)
+  hdr
+end
+
+@[nogc]
+def is_valid_host_cap(cap_id: U16) -> Bool
+  (cap_id >= 1 and cap_id <= 10) or cap_id == 16
+end
+
+@[nogc]
+def host_cap_reads_arg1_payload(cap_id: U16) -> Bool
+  cap_id == HostCap.fs_write.to_u16 or cap_id == HostCap.net_dial.to_u16 or cap_id == HostCap.crypto_sign.to_u16 or cap_id == HostCap.opaque_transform.to_u16
+end
+
+@[nogc]
+def host_cap_has_path_arg0(cap_id: U16) -> Bool
+  cap_id == HostCap.fs_read.to_u16 or cap_id == HostCap.fs_write.to_u16 or cap_id == HostCap.fs_delete.to_u16 or cap_id == HostCap.fs_stat.to_u16 or cap_id == HostCap.fs_list_dir.to_u16 or cap_id == HostCap.net_dial.to_u16 or cap_id == HostCap.net_listen.to_u16 or cap_id == HostCap.env_read.to_u16 or cap_id == HostCap.process_spawn.to_u16
+end
+
+# Single-pass O(N) @[nogc] verifier over HVGM binary images.
+@[nogc]
+def verify_hvgm(img: Slice[U8], out_layout: Ptr[HvgmLayout]) -> VmVerifyErr
+  if img.len < 32
+    return VmVerifyErr.too_small
+  end
+  hdr = parse_header(img)
+  if hdr.magic[0] != 72 or hdr.magic[1] != 86 or hdr.magic[2] != 71 or hdr.magic[3] != 77
+    return VmVerifyErr.bad_magic
+  end
+  if hdr.version != hvgm_version()
+    return VmVerifyErr.bad_version
+  end
+  if hdr.code_count == 0 or hdr.code_count > hvgm_max_code()
+    return VmVerifyErr.code_limit
+  end
+  if hdr.const_size > hvgm_max_const()
+    return VmVerifyErr.const_limit
+  end
+  if hdr.mem_pages == 0 or hdr.mem_pages > hvgm_max_pages()
+    return VmVerifyErr.bad_pages
+  end
+  if hdr.entry_pc.to_u32 >= hdr.code_count
+    return VmVerifyErr.bad_entry
+  end
+
+  code_off: Usize = 32
+  code_bytes = hdr.code_count.to_usize * 4
+  if code_bytes > img.len - code_off
+    return VmVerifyErr.section_oob
+  end
+  const_off = code_off + code_bytes
+  if hdr.const_size.to_usize > img.len - const_off
+    return VmVerifyErr.section_oob
+  end
+  total_len = const_off + hdr.const_size.to_usize
+  # Reject trailing unhashed bytes appended past the verified HVGM payload.
+  if total_len != img.len
+    return VmVerifyErr.section_oob
+  end
+
+  # Verify BLAKE3 integrity prefix over payload bytes [32..total_len).
+  payload = img.slice(32, total_len)
+  actual_prefix = b3.hash_prefix_u64(payload)
+  if actual_prefix != hdr.blake3_prefix
+    return VmVerifyErr.bad_hash
+  end
+
+  # Single-pass instruction verification: opcodes, register indices, and branch/call targets.
+  i: Usize = 0
+  n = hdr.code_count.to_usize
+  while i < n
+    insn = binary.get_u32_le(img, code_off + i * 4)
+    op = ((insn >> 24) & 0xFF).to_u8
+    dst = ((insn >> 16) & 0xFF).to_u8
+    src_a = ((insn >> 8) & 0xFF).to_u8
+    src_b = (insn & 0xFF).to_u8
+    imm16 = (insn & 0xFFFF).to_u16
+
+    if op == HvgmOp.nop.to_u8 or op == HvgmOp.ret.to_u8
+      # No register operands.
+    elsif op == HvgmOp.mov.to_u8 or op == HvgmOp.log_not.to_u8 or op == HvgmOp.get_origin.to_u8
+      if dst >= 32 or src_a >= 32
+        return VmVerifyErr.bad_register
+      end
+    elsif op == HvgmOp.load_i16.to_u8 or op == HvgmOp.load_u16.to_u8 or op == HvgmOp.shl_or_u16.to_u8
+      if dst >= 32
+        return VmVerifyErr.bad_register
+      end
+    elsif op == HvgmOp.const_copy.to_u8
+      if dst >= 32 or src_a >= 32 or src_b >= 32
+        return VmVerifyErr.bad_register
+      end
+    elsif op >= HvgmOp.add.to_u8 and op <= HvgmOp.cmp_ne.to_u8
+      if dst >= 32 or src_a >= 32 or src_b >= 32
+        return VmVerifyErr.bad_register
+      end
+    elsif op == HvgmOp.mem_load_u8.to_u8 or op == HvgmOp.mem_store_u8.to_u8 or op == HvgmOp.mem_load_u64.to_u8 or op == HvgmOp.mem_store_u64.to_u8
+      if dst >= 32 or src_a >= 32
+        return VmVerifyErr.bad_register
+      end
+    elsif op == HvgmOp.jmp.to_u8 or op == HvgmOp.call.to_u8
+      rel = sign_extend_i16(imm16)
+      tgt = i.to_i64 + rel
+      if tgt < 0 or tgt >= n.to_i64
+        return VmVerifyErr.jump_oob
+      end
+    elsif op == HvgmOp.jz.to_u8 or op == HvgmOp.jnz.to_u8
+      if dst >= 32
+        return VmVerifyErr.bad_register
+      end
+      rel2 = sign_extend_i16(imm16)
+      tgt2 = i.to_i64 + rel2
+      if tgt2 < 0 or tgt2 >= n.to_i64
+        return VmVerifyErr.jump_oob
+      end
+    elsif op == HvgmOp.taint_widen.to_u8
+      if dst >= 32
+        return VmVerifyErr.bad_register
+      end
+      if imm16 > hvt.Origin.net_untrusted.to_u8.to_u16
+        return VmVerifyErr.bad_origin
+      end
+    elsif op == HvgmOp.host_call.to_u8
+      if dst >= 32
+        return VmVerifyErr.bad_register
+      end
+      if !is_valid_host_cap(imm16)
+        return VmVerifyErr.bad_host_cap
+      end
+    elsif op == HvgmOp.halt.to_u8
+      if dst >= 32
+        return VmVerifyErr.bad_register
+      end
+    else
+      return VmVerifyErr.bad_opcode
+    end
+    i += 1
+  end
+
+  out_layout.header = hdr
+  out_layout.code_off = code_off
+  out_layout.const_off = const_off
+  out_layout.total_len = total_len
+  VmVerifyErr.ok
+end
+
+@[nogc]
+def check_mem_range(addr_i64: I64, len_i64: I64, mem_size: Usize) -> Bool
+  if addr_i64 < 0 or len_i64 < 0
+    return false
+  end
+  a = addr_i64.to_u64
+  l = len_i64.to_u64
+  cap = mem_size.to_u64
+  if l > cap
+    return false
+  end
+  if a > cap - l
+    return false
+  end
+  true
+end
+
+@[nogc]
+def zero_mem_and_shadow(mem: Slice[U8], shadow: Slice[U64], count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    mem[i] = 0
+    shadow[i] = 0
+    i += 1
+  end
+end
+
+# Verify an HVGM image and initialize a GuestVm instance with caller-owned linear
+# memory and byte-level provenance shadow buffers.
+@[nogc]
+def vm_init(
+  vm: Ptr[GuestVm],
+  img: Slice[U8],
+  policy: Ptr[VmPolicy],
+  mem: Slice[U8],
+  shadow: Slice[U64],
+  out_layout: Ptr[HvgmLayout]
+) -> VmVerifyErr
+  verr = verify_hvgm(img, out_layout)
+  if verr != VmVerifyErr.ok
+    return verr
+  end
+
+  req_mem = out_layout.header.mem_pages.to_usize * hvgm_page_size()
+  if req_mem > policy.max_mem_bytes.to_usize or req_mem > mem.len or req_mem > shadow.len
+    return VmVerifyErr.mem_limit_exceeded
+  end
+
+  vm.* = GuestVm.zero()
+  vm.code_count = out_layout.header.code_count
+  vm.const_off = out_layout.const_off
+  vm.const_size = out_layout.header.const_size
+  vm.mem_size = req_mem
+  vm.fuel_limit = policy.fuel_limit
+  vm.fuel_remaining = policy.fuel_limit
+  vm.fuel_used = 0
+  vm.max_host_calls = policy.max_host_calls
+  cd = policy.max_call_depth
+  if cd == 0 or cd > hvgm_max_call_depth()
+    cd = hvgm_max_call_depth()
+  end
+  vm.max_call_depth = cd
+  vm.eff_max_branch_q8 = min_u16(policy.max_branch_q8, out_layout.header.max_branch_q8)
+  vm.eff_max_res_q8 = min_u16(policy.max_res_q8, out_layout.header.max_res_q8)
+  vm.allowed_caps = policy.allowed_caps
+  vm.cur_pc_origin = hvt.Origin.trusted
+  vm.max_path_origin = policy.max_path_origin
+  vm.entry_pc = out_layout.header.entry_pc.to_u32
+  vm.pc = vm.entry_pc
+  vm.status = VmStatus.ready
+  vm.trap = VmTrap.none
+  vm.last_host_err = hvt.HvErr.ok
+
+  zero_mem_and_shadow(mem, shadow, req_mem)
+  VmVerifyErr.ok
+end
+
+# Instant isolate reset (clears registers, call stack, fuel, linear memory, and
+# provenance shadow tags without re-verifying immutable bytecode).
+@[nogc]
+def vm_reset(vm: Ptr[GuestVm], mem: Slice[U8], shadow: Slice[U64]) -> Void
+  i: Usize = 0
+  while i < 32
+    vm.regs[i] = 0
+    vm.rtags[i] = 0
+    i += 1
+  end
+  ci: Usize = 0
+  while ci < 64
+    vm.call_stack[ci] = 0
+    ci += 1
+  end
+  vm.sp = 0
+  vm.cur_pc_q8 = 0
+  vm.cur_pc_origin = hvt.Origin.trusted
+  vm.pc = vm.entry_pc
+  vm.fuel_remaining = vm.fuel_limit
+  vm.fuel_used = 0
+  vm.host_calls_used = 0
+  vm.status = VmStatus.ready
+  vm.trap = VmTrap.none
+  vm.last_host_err = hvt.HvErr.ok
+  vm.halt_value = 0
+  vm.halt_tag = 0
+  vm.pending = VmPendingCall.zero()
+  zero_mem_and_shadow(mem, shadow, vm.mem_size)
+end
+
+# Seed guest linear memory with host input bytes and explicit initial provenance.
+@[nogc]
+def vm_seed_bytes(
+  vm: Ptr[GuestVm],
+  mem: Slice[U8],
+  shadow: Slice[U64],
+  addr: Usize,
+  data: Slice[U8],
+  orig: hvt.Origin,
+  res_q8: U16
+) -> VmTrap
+  if !check_mem_range(addr.to_i64, data.len.to_i64, vm.mem_size)
+    return VmTrap.mem_oob
+  end
+  t = pack_tag(orig, 0, res_q8)
+  i: Usize = 0
+  while i < data.len
+    mem[addr + i] = data[i]
+    shadow[addr + i] = t
+    i += 1
+  end
+  VmTrap.none
+end
+
+@[nogc]
+def vm_set_reg(vm: Ptr[GuestVm], reg: U8, val: I64, orig: hvt.Origin, pc_q8: U16, res_q8: U16) -> VmTrap
+  if reg >= 32
+    return VmTrap.bad_state
+  end
+  idx = reg.to_usize
+  vm.regs[idx] = val
+  vm.rtags[idx] = pack_tag(orig, pc_q8, res_q8)
+  VmTrap.none
+end
+
+# Save full VM execution state + linear memory + provenance shadow for rollback.
+@[nogc]
+def vm_snapshot_save(
+  vm: Ptr[GuestVm],
+  mem: Slice[U8],
+  shadow: Slice[U64],
+  out_regs: Ptr[VmSnapshotRegs],
+  snap_mem: Slice[U8],
+  snap_shadow: Slice[U64]
+) -> Bool
+  if snap_mem.len < vm.mem_size or snap_shadow.len < vm.mem_size
+    return false
+  end
+  i: Usize = 0
+  while i < 32
+    out_regs.regs[i] = vm.regs[i]
+    out_regs.rtags[i] = vm.rtags[i]
+    i += 1
+  end
+  ci: Usize = 0
+  while ci < 64
+    out_regs.call_stack[ci] = vm.call_stack[ci]
+    ci += 1
+  end
+  out_regs.sp = vm.sp
+  out_regs.cur_pc_q8 = vm.cur_pc_q8
+  out_regs.cur_pc_origin = vm.cur_pc_origin
+  out_regs.pc = vm.pc
+  out_regs.fuel_remaining = vm.fuel_remaining
+  out_regs.fuel_used = vm.fuel_used
+  out_regs.host_calls_used = vm.host_calls_used
+  out_regs.status = vm.status
+  out_regs.trap = vm.trap
+  out_regs.last_host_err = vm.last_host_err
+  out_regs.halt_value = vm.halt_value
+  out_regs.halt_tag = vm.halt_tag
+  out_regs.pending = vm.pending
+  m: Usize = 0
+  while m < vm.mem_size
+    snap_mem[m] = mem[m]
+    snap_shadow[m] = shadow[m]
+    m += 1
+  end
+  true
+end
+
+@[nogc]
+def vm_snapshot_restore(
+  vm: Ptr[GuestVm],
+  mem: Slice[U8],
+  shadow: Slice[U64],
+  in_regs: Ptr[VmSnapshotRegs],
+  snap_mem: Slice[U8],
+  snap_shadow: Slice[U64]
+) -> Bool
+  if snap_mem.len < vm.mem_size or snap_shadow.len < vm.mem_size
+    return false
+  end
+  i: Usize = 0
+  while i < 32
+    vm.regs[i] = in_regs.regs[i]
+    vm.rtags[i] = in_regs.rtags[i]
+    i += 1
+  end
+  ci: Usize = 0
+  while ci < 64
+    vm.call_stack[ci] = in_regs.call_stack[ci]
+    ci += 1
+  end
+  vm.sp = in_regs.sp
+  vm.cur_pc_q8 = in_regs.cur_pc_q8
+  vm.cur_pc_origin = in_regs.cur_pc_origin
+  vm.pc = in_regs.pc
+  vm.fuel_remaining = in_regs.fuel_remaining
+  vm.fuel_used = in_regs.fuel_used
+  vm.host_calls_used = in_regs.host_calls_used
+  vm.status = in_regs.status
+  vm.trap = in_regs.trap
+  vm.last_host_err = in_regs.last_host_err
+  vm.halt_value = in_regs.halt_value
+  vm.halt_tag = in_regs.halt_tag
+  vm.pending = in_regs.pending
+  m: Usize = 0
+  while m < vm.mem_size
+    mem[m] = snap_mem[m]
+    shadow[m] = snap_shadow[m]
+    m += 1
+  end
+  true
+end
+
+@[nogc]
+def set_trap(vm: Ptr[GuestVm], trap: VmTrap) -> VmStatus
+  vm.status = VmStatus.trapped
+  vm.trap = trap
+  VmStatus.trapped
+end
+
+@[nogc]
+def b2i(b: Bool) -> I64
+  if b
+    return 1
+  end
+  0
+end
+
+# Execute guest bytecode until clean halt, capability host_call yield, or trap.
+@[nogc]
+def vm_step_until_trap(
+  vm: Ptr[GuestVm],
+  img: Slice[U8],
+  mem: Slice[U8],
+  shadow: Slice[U64]
+) -> VmStatus
+  if vm.status != VmStatus.ready
+    return vm.status
+  end
+  if mem.len < vm.mem_size or shadow.len < vm.mem_size
+    return set_trap(vm, VmTrap.bad_state)
+  end
+
+  while true
+    if vm.fuel_remaining == 0
+      return set_trap(vm, VmTrap.out_of_fuel)
+    end
+    if vm.pc >= vm.code_count
+      return set_trap(vm, VmTrap.pc_oob)
+    end
+
+    vm.fuel_remaining -= 1
+    vm.fuel_used += 1
+
+    insn = binary.get_u32_le(img, 32 + vm.pc.to_usize * 4)
+    op = ((insn >> 24) & 0xFF).to_u8
+    dst = ((insn >> 16) & 0xFF).to_usize
+    src_a = ((insn >> 8) & 0xFF).to_usize
+    src_b = (insn & 0xFF).to_usize
+    imm16 = (insn & 0xFFFF).to_u16
+
+    if op == HvgmOp.nop.to_u8
+      vm.pc += 1
+    elsif op == HvgmOp.mov.to_u8
+      vm.regs[dst] = vm.regs[src_a]
+      vm.rtags[dst] = tag_with_pc(vm.rtags[src_a], vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.load_i16.to_u8
+      vm.regs[dst] = sign_extend_i16(imm16)
+      vm.rtags[dst] = pack_tag(vm.cur_pc_origin, vm.cur_pc_q8, 0)
+      vm.pc += 1
+    elsif op == HvgmOp.load_u16.to_u8
+      vm.regs[dst] = imm16.to_i64
+      vm.rtags[dst] = pack_tag(vm.cur_pc_origin, vm.cur_pc_q8, 0)
+      vm.pc += 1
+    elsif op == HvgmOp.shl_or_u16.to_u8
+      vm.regs[dst] = (vm.regs[dst] << 16) | imm16.to_i64
+      vm.rtags[dst] = tag_with_pc(vm.rtags[dst], vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.const_copy.to_u8
+      dst_addr = vm.regs[dst]
+      c_off = vm.regs[src_a]
+      c_len = vm.regs[src_b]
+      if !check_mem_range(c_off, c_len, vm.const_size.to_usize)
+        return set_trap(vm, VmTrap.const_oob)
+      end
+      if !check_mem_range(dst_addr, c_len, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+      ctag = tag_with_pc(tag_join(vm.rtags[dst], tag_join(vm.rtags[src_a], vm.rtags[src_b])), vm.cur_pc_origin, vm.cur_pc_q8)
+      da = dst_addr.to_usize
+      co = vm.const_off + c_off.to_usize
+      cl = c_len.to_usize
+      k: Usize = 0
+      while k < cl
+        mem[da + k] = img[co + k]
+        shadow[da + k] = ctag
+        k += 1
+      end
+      vm.pc += 1
+    elsif op >= HvgmOp.add.to_u8 and op <= HvgmOp.cmp_ne.to_u8
+      a = vm.regs[src_a]
+      b = vm.regs[src_b]
+      jt = tag_with_pc(tag_join(vm.rtags[src_a], vm.rtags[src_b]), vm.cur_pc_origin, vm.cur_pc_q8)
+      res: I64 = 0
+      if op == HvgmOp.add.to_u8
+        res = a + b
+      elsif op == HvgmOp.sub.to_u8
+        res = a - b
+      elsif op == HvgmOp.mul.to_u8
+        res = a * b
+      elsif op == HvgmOp.div_s.to_u8
+        if b == 0
+          return set_trap(vm, VmTrap.div_by_zero)
+        end
+        if a < 0 and (a + 1) == -9223372036854775807 and b == -1
+          res = a
+        else
+          res = a / b
+        end
+      elsif op == HvgmOp.mod_s.to_u8
+        if b == 0
+          return set_trap(vm, VmTrap.div_by_zero)
+        end
+        if a < 0 and (a + 1) == -9223372036854775807 and b == -1
+          res = 0
+        else
+          res = a % b
+        end
+      elsif op == HvgmOp.bit_and.to_u8
+        res = a & b
+      elsif op == HvgmOp.bit_or.to_u8
+        res = a | b
+      elsif op == HvgmOp.bit_xor.to_u8
+        res = a ^ b
+      elsif op == HvgmOp.shl.to_u8
+        sh = (b & 63).to_u64
+        res = (a.to_u64 << sh).to_i64
+      elsif op == HvgmOp.shr_u.to_u8
+        sh2 = (b & 63).to_u64
+        res = (a.to_u64 >> sh2).to_i64
+      elsif op == HvgmOp.cmp_lt.to_u8
+        res = b2i(a < b)
+      elsif op == HvgmOp.cmp_le.to_u8
+        res = b2i(a <= b)
+      elsif op == HvgmOp.cmp_gt.to_u8
+        res = b2i(a > b)
+      elsif op == HvgmOp.cmp_ge.to_u8
+        res = b2i(a >= b)
+      elsif op == HvgmOp.cmp_eq.to_u8
+        res = b2i(a == b)
+      else
+        res = b2i(a != b)
+      end
+      vm.regs[dst] = res
+      vm.rtags[dst] = jt
+      vm.pc += 1
+    elsif op == HvgmOp.log_not.to_u8
+      vm.regs[dst] = b2i(vm.regs[src_a] == 0)
+      vm.rtags[dst] = tag_with_pc(vm.rtags[src_a], vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.mem_load_u8.to_u8
+      addr = vm.regs[src_a]
+      if !check_mem_range(addr, 1, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+      au = addr.to_usize
+      vm.regs[dst] = mem[au].to_i64
+      # Join address tag with byte shadow tag to prevent lookup-table laundering.
+      vm.rtags[dst] = tag_with_pc(tag_join(shadow[au], vm.rtags[src_a]), vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.mem_store_u8.to_u8
+      addr2 = vm.regs[dst]
+      if !check_mem_range(addr2, 1, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+      au2 = addr2.to_usize
+      mem[au2] = (vm.regs[src_a] & 0xFF).to_u8
+      shadow[au2] = tag_with_pc(tag_join(vm.rtags[src_a], vm.rtags[dst]), vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.mem_load_u64.to_u8
+      addr3 = vm.regs[src_a]
+      if !check_mem_range(addr3, 8, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+      au3 = addr3.to_usize
+      vm.regs[dst] = binary.get_u64_le(mem, au3).to_i64
+      t8 = vm.rtags[src_a]
+      bi: Usize = 0
+      while bi < 8
+        t8 = tag_join(t8, shadow[au3 + bi])
+        bi += 1
+      end
+      vm.rtags[dst] = tag_with_pc(t8, vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.mem_store_u64.to_u8
+      addr4 = vm.regs[dst]
+      if !check_mem_range(addr4, 8, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+      au4 = addr4.to_usize
+      binary.put_u64_le(mem, au4, vm.regs[src_a].to_u64)
+      st8 = tag_with_pc(tag_join(vm.rtags[src_a], vm.rtags[dst]), vm.cur_pc_origin, vm.cur_pc_q8)
+      bj: Usize = 0
+      while bj < 8
+        shadow[au4 + bj] = st8
+        bj += 1
+      end
+      vm.pc += 1
+    elsif op == HvgmOp.jmp.to_u8
+      rel_j = sign_extend_i16(imm16)
+      vm.pc = (vm.pc.to_i64 + rel_j).to_u32
+    elsif op == HvgmOp.jz.to_u8 or op == HvgmOp.jnz.to_u8
+      ctag_b = vm.rtags[dst]
+      c_orig = tag_origin(ctag_b)
+      c_pc = tag_pc_q8(ctag_b)
+      vm.cur_pc_origin = hvt.origin_join(vm.cur_pc_origin, c_orig)
+      if c_pc > vm.cur_pc_q8
+        vm.cur_pc_q8 = c_pc
+      end
+      rel_b = sign_extend_i16(imm16)
+      if is_untrusted_origin(c_orig) or is_untrusted_origin(vm.cur_pc_origin)
+        if rel_b <= 0
+          # Data-dependent untrusted backward branch (loop): unbounded channel capacity.
+          vm.cur_pc_q8 = 0xFFFF
+        else
+          vm.cur_pc_q8 = sat_add_q8(vm.cur_pc_q8, 256)
+        end
+      end
+      take = false
+      if op == HvgmOp.jz.to_u8
+        take = (vm.regs[dst] == 0)
+      else
+        take = (vm.regs[dst] != 0)
+      end
+      if take
+        vm.pc = (vm.pc.to_i64 + rel_b).to_u32
+      else
+        vm.pc += 1
+      end
+    elsif op == HvgmOp.call.to_u8
+      if vm.sp >= vm.max_call_depth
+        return set_trap(vm, VmTrap.stack_overflow)
+      end
+      vm.call_stack[vm.sp.to_usize] = vm.pc + 1
+      vm.sp += 1
+      rel_c = sign_extend_i16(imm16)
+      vm.pc = (vm.pc.to_i64 + rel_c).to_u32
+    elsif op == HvgmOp.ret.to_u8
+      if vm.sp == 0
+        vm.halt_value = vm.regs[0]
+        vm.halt_tag = tag_with_pc(vm.rtags[0], vm.cur_pc_origin, vm.cur_pc_q8)
+        vm.status = VmStatus.halted
+        return VmStatus.halted
+      end
+      vm.sp -= 1
+      vm.pc = vm.call_stack[vm.sp.to_usize]
+    elsif op == HvgmOp.taint_widen.to_u8
+      cur_o = hvt.origin_join(tag_origin(vm.rtags[dst]), vm.cur_pc_origin)
+      tgt_o = hvt.Origin.from_raw(imm16.to_u8)
+      if tgt_o.to_u8 < cur_o.to_u8
+        # Narrowing provenance toward higher trust inside guest bytecode is forbidden.
+        return set_trap(vm, VmTrap.provenance_violation)
+      end
+      vm.rtags[dst] = pack_tag(tgt_o, max_u16(tag_pc_q8(vm.rtags[dst]), vm.cur_pc_q8), tag_res_q8(vm.rtags[dst]))
+      vm.pc += 1
+    elsif op == HvgmOp.get_origin.to_u8
+      vm.regs[dst] = tag_origin(vm.rtags[src_a]).to_u8.to_i64
+      vm.rtags[dst] = tag_with_pc(vm.rtags[src_a], vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.pc += 1
+    elsif op == HvgmOp.host_call.to_u8
+      cap_id = imm16
+      cap_mask = host_cap_bit_raw(cap_id)
+      if cap_mask == 0 or (vm.allowed_caps & cap_mask) == 0
+        return set_trap(vm, VmTrap.cap_denied)
+      end
+      if vm.host_calls_used >= vm.max_host_calls
+        return set_trap(vm, VmTrap.host_call_limit)
+      end
+
+      a0_ptr = vm.regs[1]
+      a0_len = vm.regs[2]
+      a1_ptr = vm.regs[3]
+      a1_len = vm.regs[4]
+      if !check_mem_range(a0_ptr, a0_len, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+      if !check_mem_range(a1_ptr, a1_len, vm.mem_size)
+        return set_trap(vm, VmTrap.mem_oob)
+      end
+
+      # Compute arg0 provenance (path/target) and reject embedded NUL bytes.
+      a0_tag = tag_with_pc(tag_join(vm.rtags[1], vm.rtags[2]), vm.cur_pc_origin, vm.cur_pc_q8)
+      p0u = a0_ptr.to_usize
+      l0u = a0_len.to_usize
+      is_path_cap = host_cap_has_path_arg0(cap_id)
+      s0: Usize = 0
+      while s0 < l0u
+        if is_path_cap and mem[p0u + s0] == 0
+          return set_trap(vm, VmTrap.provenance_violation)
+        end
+        a0_tag = tag_join(a0_tag, shadow[p0u + s0])
+        s0 += 1
+      end
+
+      # Join full call provenance across arg0, arg1 registers/payload, and active branch context.
+      jt_hc = tag_with_pc(tag_join(a0_tag, tag_join(vm.rtags[3], vm.rtags[4])), vm.cur_pc_origin, vm.cur_pc_q8)
+      if host_cap_reads_arg1_payload(cap_id)
+        p1u = a1_ptr.to_usize
+        l1u = a1_len.to_usize
+        s1: Usize = 0
+        while s1 < l1u
+          jt_hc = tag_join(jt_hc, shadow[p1u + s1])
+          s1 += 1
+        end
+      end
+
+      if tag_pc_q8(jt_hc) > vm.eff_max_branch_q8
+        return set_trap(vm, VmTrap.branch_budget_exceeded)
+      end
+      if tag_res_q8(jt_hc) > vm.eff_max_res_q8
+        return set_trap(vm, VmTrap.residual_exceeded)
+      end
+      if is_path_cap and tag_origin(a0_tag).to_u8 > vm.max_path_origin.to_u8
+        return set_trap(vm, VmTrap.provenance_violation)
+      end
+
+      vm.host_calls_used += 1
+      vm.pending.cap_id = cap_id
+      vm.pending.dst_reg = dst.to_u8
+      vm.pending.arg0_ptr = p0u.to_u32
+      vm.pending.arg0_len = l0u.to_u32
+      vm.pending.arg1_ptr = a1_ptr.to_u32
+      vm.pending.arg1_len = a1_len.to_u32
+      vm.pending.arg0_tag = a0_tag
+      vm.pending.joined_tag = jt_hc
+      vm.status = VmStatus.yield_host_call
+      return VmStatus.yield_host_call
+    elsif op == HvgmOp.halt.to_u8
+      vm.halt_value = vm.regs[dst]
+      vm.halt_tag = tag_with_pc(vm.rtags[dst], vm.cur_pc_origin, vm.cur_pc_q8)
+      vm.status = VmStatus.halted
+      return VmStatus.halted
+    else
+      return set_trap(vm, VmTrap.bad_state)
+    end
+  end
+
+  VmStatus.trapped
+end
+
+# Resume guest after a yielded host_call returning a scalar value.
+@[nogc]
+def vm_resume_ok(vm: Ptr[GuestVm], ret_val: I64, ret_orig: hvt.Origin, res_charge_q8: U16) -> Bool
+  if vm.status != VmStatus.yield_host_call
+    return false
+  end
+  dst = vm.pending.dst_reg.to_usize
+  in_res = tag_res_q8(vm.pending.joined_tag)
+  eff_res = sat_add_q8(in_res, res_charge_q8)
+  eff_orig = hvt.origin_join(hvt.origin_join(tag_origin(vm.pending.joined_tag), ret_orig), vm.cur_pc_origin)
+  vm.regs[dst] = ret_val
+  vm.rtags[dst] = pack_tag(eff_orig, vm.cur_pc_q8, eff_res)
+  vm.pc += 1
+  vm.status = VmStatus.ready
+  true
+end
+
+# Resume guest after a yielded host_call writing response bytes into guest arg1 buffer.
+@[nogc]
+def vm_resume_bytes(
+  vm: Ptr[GuestVm],
+  mem: Slice[U8],
+  shadow: Slice[U64],
+  data: Slice[U8],
+  ret_orig: hvt.Origin,
+  res_charge_q8: U16
+) -> Bool
+  if vm.status != VmStatus.yield_host_call
+    return false
+  end
+  dst_ptr = vm.pending.arg1_ptr.to_usize
+  dst_cap = vm.pending.arg1_len.to_usize
+  if data.len > dst_cap or !check_mem_range(dst_ptr.to_i64, data.len.to_i64, vm.mem_size)
+    _ = set_trap(vm, VmTrap.mem_oob)
+    return false
+  end
+  in_res = tag_res_q8(vm.pending.joined_tag)
+  eff_res = sat_add_q8(in_res, res_charge_q8)
+  eff_orig = hvt.origin_join(ret_orig, vm.cur_pc_origin)
+  if host_cap_reads_arg1_payload(vm.pending.cap_id)
+    eff_orig = hvt.origin_join(tag_origin(vm.pending.joined_tag), eff_orig)
+  end
+  out_tag = pack_tag(eff_orig, vm.cur_pc_q8, eff_res)
+  i: Usize = 0
+  while i < data.len
+    mem[dst_ptr + i] = data[i]
+    shadow[dst_ptr + i] = out_tag
+    i += 1
+  end
+  dst_reg = vm.pending.dst_reg.to_usize
+  vm.regs[dst_reg] = data.len.to_i64
+  vm.rtags[dst_reg] = out_tag
+  vm.pc += 1
+  vm.status = VmStatus.ready
+  true
+end
+
+# Fail closed when a Broker capability call returns an error (revoked, path_escape, denied).
+@[nogc]
+def vm_resume_err(vm: Ptr[GuestVm], err: hvt.HvErr) -> Void
+  vm.last_host_err = err
+  _ = set_trap(vm, VmTrap.host_denied)
+end

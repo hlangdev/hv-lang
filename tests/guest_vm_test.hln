@@ -1,0 +1,526 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and security invariant tests for the @[nogc] HVGM Guest Security VM,
+# linear-time BLAKE3 verifier, dynamic provenance shadow tags, anti-laundering
+# implicit-flow & address-taint rules, snapshot rollback, and .hvsm assembler.
+
+import "std/test" as t
+import "runtime/hv_types" as hvt
+import "runtime/hv_guest_vm" as gvm
+import "std/hv_sandbox" as sbx
+
+def join_lines(lines: Array[String]) -> String
+  out = ""
+  i: Usize = 0
+  while i < lines.len
+    out = "#{out}#{lines[i]}\n"
+    i += 1
+  end
+  out
+end
+
+def test_hvgm_abi_header_size() -> Void
+  t.assert_eq(sizeof[gvm.HvgmHeader](), 32, "HvgmHeader exact 32 bytes")
+end
+
+def test_verifier_rejects_malformed_and_tampered_images() -> Void
+  layout = gvm.HvgmLayout.zero()
+
+  # Truncated image
+  tiny = Array[U8].new()
+  tiny.push(72)
+  tiny.push(86)
+  t.assert_eq(gvm.verify_hvgm(tiny.as_slice, &layout).to_u16, gvm.VmVerifyErr.too_small.to_u16, "too_small")
+
+  # Valid baseline image
+  b = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, 0, 7))
+  _ = b.emit(gvm.encode_rrr(gvm.HvgmOp.halt, 0, 0, 0))
+  valid = b.finalize()
+  t.assert_eq(gvm.verify_hvgm(valid.as_slice, &layout).to_u16, gvm.VmVerifyErr.ok.to_u16, "valid verifies")
+
+  # Bad magic
+  bad_m = b.finalize()
+  bad_m[0] = 0
+  t.assert_eq(gvm.verify_hvgm(bad_m.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_magic.to_u16, "bad_magic")
+
+  # Bad version
+  bad_v = b.finalize()
+  bad_v[4] = 99
+  t.assert_eq(gvm.verify_hvgm(bad_v.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_version.to_u16, "bad_version")
+
+  # Single-bit BLAKE3 tamper
+  bad_h = b.finalize()
+  bad_h[32] = bad_h[32] ^ 0x01
+  t.assert_eq(gvm.verify_hvgm(bad_h.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_hash.to_u16, "bad_hash")
+
+  # Trailing unhashed bytes appended past verified payload
+  bad_trail = b.finalize()
+  bad_trail.push(0xDE)
+  t.assert_eq(gvm.verify_hvgm(bad_trail.as_slice, &layout).to_u16, gvm.VmVerifyErr.section_oob.to_u16, "rejects trailing bytes")
+
+  # Invalid opcode
+  b_op = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b_op.emit(0xFE000000.to_u32)
+  img_op = b_op.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_op.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_opcode.to_u16, "bad_opcode")
+
+  # Bad register index (>= 32)
+  b_reg = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b_reg.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, 33, 1))
+  img_reg = b_reg.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_reg.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_register.to_u16, "bad_register")
+
+  # Jump out of bounds
+  b_jmp = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b_jmp.emit(gvm.encode_rs16(gvm.HvgmOp.jmp, 0, 50))
+  img_jmp = b_jmp.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_jmp.as_slice, &layout).to_u16, gvm.VmVerifyErr.jump_oob.to_u16, "jump_oob")
+
+  # Call out of bounds (negative)
+  b_call = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b_call.emit(gvm.encode_rs16(gvm.HvgmOp.call, 0, -5))
+  img_call = b_call.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_call.as_slice, &layout).to_u16, gvm.VmVerifyErr.jump_oob.to_u16, "call_oob")
+
+  # Invalid memory pages
+  b_pg = sbx.HvgmBuilder.new(0, 512, 0)
+  _ = b_pg.emit(gvm.encode_rrr(gvm.HvgmOp.halt, 0, 0, 0))
+  img_pg = b_pg.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_pg.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_pages.to_u16, "bad_pages")
+
+  # Invalid host_call capability ID
+  b_cap = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b_cap.emit(gvm.encode_ri16(gvm.HvgmOp.host_call, 0, 99))
+  img_cap = b_cap.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_cap.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_host_cap.to_u16, "bad_host_cap")
+
+  # Invalid taint_widen origin
+  b_ori = sbx.HvgmBuilder.new(1, 512, 0)
+  _ = b_ori.emit(gvm.encode_ri16(gvm.HvgmOp.taint_widen, 0, 9))
+  img_ori = b_ori.finalize()
+  t.assert_eq(gvm.verify_hvgm(img_ori.as_slice, &layout).to_u16, gvm.VmVerifyErr.bad_origin.to_u16, "bad_origin")
+
+  # Policy memory limit exceeded
+  b_big = sbx.HvgmBuilder.new(8, 512, 0)
+  _ = b_big.emit(gvm.encode_rrr(gvm.HvgmOp.halt, 0, 0, 0))
+  img_big = b_big.finalize()
+  iso = sbx.SandboxIsolate.new(16384)
+  pol = sbx.default_policy()
+  pol.max_mem_bytes = 16384
+  match iso.load(img_big.as_slice, pol)
+  when .ok(_)
+    t.assert(false, "expected mem_limit_exceeded")
+  when .err(ve)
+    t.assert_eq(ve.to_u16, gvm.VmVerifyErr.mem_limit_exceeded.to_u16, "mem_limit_exceeded")
+  end
+end
+
+def test_alu_calls_memory_and_const_copy() -> Void
+  src = join_lines([
+    ".pages 2",
+    "const msg \"hello_hvgm\"",
+    "# Compute 6! via function call + loop, copy const to mem[128], test 64-bit load/store",
+    "load_u16 r1, 6",
+    "call fact",
+    "load_u16 r10, 64",
+    "mem_store_u64 r10, r0",
+    "mem_load_u64 r11, r10",
+    "load_u16 r12, 128",
+    "load_u16 r13, msg",
+    "load_u16 r14, msg.len",
+    "const_copy r12, r13, r14",
+    "halt r11",
+    "fact:",
+    "load_u16 r0, 1",
+    "load_u16 r2, 1",
+    "fact_loop:",
+    "cmp_le r3, r1, r2",
+    "jnz r3, fact_done",
+    "mul r0, r0, r1",
+    "sub r1, r1, r2",
+    "jmp fact_loop",
+    "fact_done:",
+    "ret"
+  ])
+  match sbx.assemble_hvsm(src)
+  when .err(msg)
+    t.assert(false, "assemble failed: #{msg}")
+  when .ok(img)
+    iso = sbx.SandboxIsolate.new(16384)
+    pol = sbx.default_policy()
+    match iso.load(img.as_slice, pol)
+    when .err(ve)
+      t.assert(false, "load failed: #{sbx.verify_err_name(ve)}")
+    when .ok(_)
+      st = iso.step()
+      t.assert_eq(st.to_u8, gvm.VmStatus.halted.to_u8, "halted")
+      t.assert_eq(iso.halt_value(), 720, "6! == 720")
+      t.assert_eq(iso.read_mem_str(128, 10), "hello_hvgm", "const_copy matches")
+      t.assert_eq(iso.halt_origin().to_u8, hvt.Origin.trusted.to_u8, "trusted result")
+    end
+  end
+end
+
+def test_resource_traps_fuel_stack_div_and_oob() -> Void
+  iso = sbx.SandboxIsolate.new(16384)
+
+  # 1. Infinite loop -> out_of_fuel
+  match sbx.assemble_hvsm("spin:\njmp spin\n")
+  when .err(_)
+    t.assert(false, "asm spin")
+  when .ok(img1)
+    p1 = sbx.default_policy()
+    p1.fuel_limit = 123
+    _ = iso.load(img1.as_slice, p1)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "spin trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.out_of_fuel.to_u16, "out_of_fuel")
+    t.assert_eq(iso.fuel_used(), 123, "exact fuel consumed")
+  end
+
+  # 2. Infinite recursion -> stack_overflow
+  match sbx.assemble_hvsm("rec:\ncall rec\nret\n")
+  when .err(_)
+    t.assert(false, "asm rec")
+  when .ok(img2)
+    p2 = sbx.default_policy()
+    p2.max_call_depth = 16
+    _ = iso.load(img2.as_slice, p2)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "rec trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.stack_overflow.to_u16, "stack_overflow")
+  end
+
+  # 3. Division by zero -> div_by_zero
+  match sbx.assemble_hvsm("load_u16 r1, 10\nload_u16 r2, 0\ndiv_s r0, r1, r2\nhalt r0\n")
+  when .err(_)
+    t.assert(false, "asm div0")
+  when .ok(img3)
+    p3 = sbx.default_policy()
+    _ = iso.load(img3.as_slice, p3)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "div0 trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.div_by_zero.to_u16, "div_by_zero")
+  end
+
+  # 4. Negative address & U64 overflow wraparound -> mem_oob
+  match sbx.assemble_hvsm("load_i16 r1, -4\nmem_load_u64 r0, r1\nhalt r0\n")
+  when .err(_)
+    t.assert(false, "asm oob")
+  when .ok(img4)
+    p4 = sbx.default_policy()
+    p4.max_mem_bytes = 16384
+    _ = iso.load(img4.as_slice, p4)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "neg addr trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.mem_oob.to_u16, "mem_oob")
+  end
+
+  # 5. Edge boundary u64 read starting 4 bytes before end of page -> mem_oob
+  match sbx.assemble_hvsm(".pages 1\nload_u16 r1, 4092\nmem_load_u64 r0, r1\nhalt r0\n")
+  when .err(_)
+    t.assert(false, "asm edge")
+  when .ok(img5)
+    p5 = sbx.default_policy()
+    _ = iso.load(img5.as_slice, p5)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "edge u64 trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.mem_oob.to_u16, "edge mem_oob")
+  end
+end
+
+def test_dynamic_provenance_and_anti_laundering() -> Void
+  iso = sbx.SandboxIsolate.new(16384)
+
+  # 1. Lookup-table address-taint anti-laundering:
+  # Put trusted identity table at mem[256..512), seed tainted byte 65 ('A') at mem[0],
+  # load table[mem[0]] -> result must STILL carry Origin.ai_output!
+  src_lut = join_lines([
+    ".pages 1",
+    "load_u16 r1, 256",
+    "load_u16 r2, 65",
+    "add r3, r1, r2",
+    "mem_store_u8 r3, r2",
+    "load_u16 r4, 0",
+    "mem_load_u8 r5, r4",
+    "add r6, r1, r5",
+    "mem_load_u8 r0, r6",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_lut)
+  when .err(m)
+    t.assert(false, "asm lut: #{m}")
+  when .ok(img_lut)
+    pol = sbx.default_policy()
+    _ = iso.load(img_lut.as_slice, pol)
+    _ = iso.seed_str(0, "A", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "lut halted")
+    t.assert_eq(iso.halt_value(), 65, "lut loaded 65")
+    t.assert_eq(iso.halt_origin().to_u8, hvt.Origin.ai_output.to_u8, "lookup table preserves ai_output taint")
+  end
+
+  # 2. Monotonic taint_widen: narrowing ai_output -> trusted traps provenance_violation
+  src_narrow = "load_u16 r1, 0\nmem_load_u8 r0, r1\ntaint_widen r0, trusted\nhalt r0\n"
+  match sbx.assemble_hvsm(src_narrow)
+  when .err(_)
+    t.assert(false, "asm narrow")
+  when .ok(img_nar)
+    pol2 = sbx.default_policy()
+    _ = iso.load(img_nar.as_slice, pol2)
+    _ = iso.seed_str(0, "X", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "narrow trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.provenance_violation.to_u16, "provenance_violation")
+  end
+
+  # 3. Unrolled untrusted forward branches (3.0 bits > 2.0 bit cap) trap branch_budget_exceeded
+  src_br = join_lines([
+    ".pages 1",
+    "const p \"/ok\"",
+    "load_u16 r5, 0",
+    "mem_load_u8 r6, r5",
+    "jz r6, b1",
+    "b1:",
+    "jz r6, b2",
+    "b2:",
+    "jz r6, b3",
+    "b3:",
+    "load_u16 r1, 64",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 128",
+    "load_u16 r4, 4",
+    "host_call r0, fs_write",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_br)
+  when .err(mb)
+    t.assert(false, "asm br: #{mb}")
+  when .ok(img_br)
+    pol3 = sbx.default_policy()
+    pol3.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_write)
+    pol3.max_branch_q8 = 512
+    _ = iso.load(img_br.as_slice, pol3)
+    _ = iso.seed_str(0, "K", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "branch budget trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.branch_budget_exceeded.to_u16, "branch_budget_exceeded")
+  end
+
+  # 4. Bounded untrusted branch (1.0 bit <= 2.0 bit cap) yields cleanly when policy permits ai_output path
+  src_ok_br = join_lines([
+    ".pages 1",
+    "const p \"/ok\"",
+    "load_u16 r5, 0",
+    "mem_load_u8 r6, r5",
+    "jz r6, b1",
+    "b1:",
+    "load_u16 r1, 64",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 128",
+    "load_u16 r4, 4",
+    "host_call r0, fs_write",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_ok_br)
+  when .err(_)
+    t.assert(false, "asm ok br")
+  when .ok(img_ok_br)
+    pol4 = sbx.default_policy()
+    pol4.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_write)
+    pol4.max_branch_q8 = 512
+    pol4.max_path_origin = hvt.Origin.ai_output
+    _ = iso.load(img_ok_br.as_slice, pol4)
+    _ = iso.seed_str(0, "K", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "bounded branch yields")
+    t.assert_eq(iso.pending_pc_q8(), 256, "1.0 bit charged")
+    t.assert_eq(iso.pending_origin().to_u8, hvt.Origin.ai_output.to_u8, "control-dependent origin preserved")
+    _ = iso.resume_ok(4, hvt.Origin.trusted, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "resumed and halted")
+
+    # Under default max_path_origin (delegated), control-dependent ai_output path traps provenance_violation
+    pol4_strict = sbx.default_policy()
+    pol4_strict.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_write)
+    pol4_strict.max_branch_q8 = 512
+    _ = iso.load(img_ok_br.as_slice, pol4_strict)
+    _ = iso.seed_str(0, "K", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "ai path trapped by default")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.provenance_violation.to_u16, "provenance_violation on ai path")
+  end
+
+  # 4b. Implicit-flow origin downgrade via load_u16 inside ai_output branch + loop must trap
+  src_downgrade = join_lines([
+    ".pages 1",
+    "const p \"/ok\"",
+    "load_u16 r5, 0",
+    "mem_load_u8 r6, r5",
+    "load_u16 r9, 0",
+    "jz r6, after_b",
+    "load_u16 r9, 5",
+    "after_b:",
+    "load_u16 r7, 1",
+    "spin_loop:",
+    "sub r9, r9, r7",
+    "jnz r9, spin_loop",
+    "load_u16 r1, 64",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 128",
+    "load_u16 r4, 4",
+    "host_call r0, fs_write",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_downgrade)
+  when .err(md)
+    t.assert(false, "asm downgrade: #{md}")
+  when .ok(img_dg)
+    pol_dg = sbx.default_policy()
+    pol_dg.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_write)
+    pol_dg.max_branch_q8 = 512
+    pol_dg.max_path_origin = hvt.Origin.ai_output
+    _ = iso.load(img_dg.as_slice, pol_dg)
+    _ = iso.seed_str(0, "Z", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "origin downgrade loop trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.branch_budget_exceeded.to_u16, "branch_budget_exceeded on downgraded reg loop")
+  end
+
+  # 4c. Embedded NUL byte in host_call path traps provenance_violation
+  src_nul = join_lines([
+    ".pages 1",
+    "const bad \"/ok\\x00/decoy\"",
+    "load_u16 r1, 64",
+    "load_u16 r10, bad",
+    "load_u16 r2, bad.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 128",
+    "load_u16 r4, 4",
+    "host_call r0, fs_read",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_nul)
+  when .err(mn)
+    t.assert(false, "asm nul: #{mn}")
+  when .ok(img_nul)
+    pol_nul = sbx.default_policy()
+    pol_nul.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+    _ = iso.load(img_nul.as_slice, pol_nul)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "nul path trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.provenance_violation.to_u16, "provenance_violation on nul path")
+  end
+
+  # 5. Opaque residual accumulation exceeding max_res_q8 traps residual_exceeded
+  src_res = join_lines([
+    ".pages 1",
+    "const p \"/out\"",
+    "load_u16 r1, 0",
+    "load_u16 r2, 4",
+    "load_u16 r3, 64",
+    "load_u16 r4, 16",
+    "host_call r5, opaque_transform",
+    "load_u16 r1, 64",
+    "mov r2, r5",
+    "load_u16 r3, 128",
+    "load_u16 r4, 16",
+    "host_call r6, opaque_transform",
+    "load_u16 r1, 256",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 128",
+    "mov r4, r6",
+    "host_call r0, fs_write",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_res)
+  when .err(mr)
+    t.assert(false, "asm res: #{mr}")
+  when .ok(img_res)
+    pol5 = sbx.default_policy()
+    pol5.allowed_caps = sbx.cap_bit(gvm.HostCap.opaque_transform) | sbx.cap_bit(gvm.HostCap.fs_write)
+    pol5.max_res_q8 = 1024
+    _ = iso.load(img_res.as_slice, pol5)
+    _ = iso.seed_str(0, "data", hvt.Origin.ai_output, 0)
+    # 1st opaque call (input res=0 <= 1024) yields; host charges +1024 -> output res=1024
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "opaque 1 yields")
+    _ = iso.resume_str("out1", hvt.Origin.ai_output, 1024)
+    # 2nd opaque call (input res=1024 <= 1024) yields; host charges +1024 -> output res=2048
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "opaque 2 yields")
+    _ = iso.resume_str("out2", hvt.Origin.ai_output, 1024)
+    # fs_write sees res=2048 > 1024 -> traps residual_exceeded!
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "res exceeded trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.residual_exceeded.to_u16, "residual_exceeded")
+  end
+end
+
+def test_caps_host_call_limit_snapshot_and_reset() -> Void
+  iso = sbx.SandboxIsolate.new(16384)
+
+  # 1. Host call limit
+  src_lim = join_lines([
+    ".pages 1",
+    "const p \"/a\"",
+    "load_u16 r1, 64",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 16",
+    "load_u16 r4, 8",
+    "host_call r5, fs_read",
+    "host_call r6, fs_read",
+    "halt r6"
+  ])
+  match sbx.assemble_hvsm(src_lim)
+  when .err(_)
+    t.assert(false, "asm lim")
+  when .ok(img_lim)
+    pol = sbx.default_policy()
+    pol.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+    pol.max_host_calls = 1
+    _ = iso.load(img_lim.as_slice, pol)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "1st call yields")
+    _ = iso.resume_str("ok", hvt.Origin.trusted, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "2nd call trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.host_call_limit.to_u16, "host_call_limit")
+  end
+
+  # 2. Snapshot save & restore (memory + provenance + registers)
+  src_mut = join_lines([
+    ".pages 1",
+    "load_u16 r1, 10",
+    "load_u16 r2, 0x77",
+    "mem_store_u8 r1, r2",
+    "halt r2"
+  ])
+  match sbx.assemble_hvsm(src_mut)
+  when .err(_)
+    t.assert(false, "asm mut")
+  when .ok(img_mut)
+    pol2 = sbx.default_policy()
+    _ = iso.load(img_mut.as_slice, pol2)
+    _ = iso.seed_str(10, "A", hvt.Origin.delegated, 0)
+    t.assert(iso.save_snapshot(), "snapshot saved")
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "mutated")
+    t.assert_eq(iso.read_mem_u8(10), 0x77, "byte mutated")
+    t.assert(iso.restore_snapshot(), "snapshot restored")
+    t.assert_eq(iso.read_mem_u8(10), 65, "original byte restored")
+    t.assert_eq(iso.read_mem_origin(10).to_u8, hvt.Origin.delegated.to_u8, "original origin restored")
+  end
+
+  # 3. 100-isolate sequential reset leaks zero bytes or taint
+  src_iso = "load_u16 r1, 0\nmem_load_u8 r0, r1\nload_u16 r2, 0xAB\nmem_store_u8 r1, r2\nhalt r0\n"
+  match sbx.assemble_hvsm(src_iso)
+  when .err(_)
+    t.assert(false, "asm iso")
+  when .ok(img_iso)
+    pol3 = sbx.default_policy()
+    _ = iso.load(img_iso.as_slice, pol3)
+    i: Usize = 0
+    while i < 100
+      iso.reset()
+      t.assert_eq(iso.read_mem_u8(0), 0, "clean mem before run")
+      t.assert_eq(iso.read_mem_origin(0).to_u8, hvt.Origin.trusted.to_u8, "clean shadow before run")
+      t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "iso run halted")
+      t.assert_eq(iso.halt_value(), 0, "guest saw zeroed memory")
+      i += 1
+    end
+  end
+end

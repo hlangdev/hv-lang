@@ -132,6 +132,31 @@ def test_shannon_entropy_q8() -> Void
   end
   e_uni = brk.shannon_entropy_q8(&uni[0], 256)
   t.assert(e_uni >= 2000 and e_uni <= 2048, "uniform 256-byte entropy ~ 8.0 bits/byte")
+
+  # Padded ciphertext dilution check: 256B high-entropy block + 2048B 'A' padding
+  # must still register high windowed entropy via max_windowed_entropy_q8.
+  padded = StaticArray[U8, 2304].zero()
+  p: Usize = 0
+  while p < 256
+    padded[p] = ((p * 73 + 41) & 0xFF).to_u8
+    p += 1
+  end
+  while p < 2304
+    padded[p] = 65
+    p += 1
+  end
+  e_whole = brk.shannon_entropy_q8(&padded[0], 2304)
+  e_win = brk.max_windowed_entropy_q8(&padded[0], 2304)
+  t.assert(e_whole < 700, "whole-buffer entropy is diluted by padding")
+  t.assert(e_win >= 2000 and e_win <= 2048, "windowed entropy catches padded ciphertext block")
+
+  nul_test = StaticArray[U8, 6].zero()
+  nul_test[0] = 65
+  nul_test[1] = 66
+  nul_test[2] = 0
+  nul_test[3] = 67
+  t.assert(brk.contains_nul_byte(&nul_test[0], 4), "contains_nul_byte detects embedded NUL")
+  t.assert(!brk.contains_nul_byte(&nul_test[0], 2), "contains_nul_byte clean prefix")
 end
 
 def test_verifier_rejects_malformed_headers_and_bounds() -> Void

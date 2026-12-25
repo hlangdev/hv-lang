@@ -1769,15 +1769,25 @@ static int hv_apply_linux_seccomp(void) {
         HV_ALLOW_SYSCALL(__NR_pselect6),
 #endif
 
-        /* Memory allocation & GC heap */
+        /* Memory allocation & GC heap (strict W^X: reject PROT_EXEC in Target) */
 #ifdef __NR_mmap
-        HV_ALLOW_SYSCALL(__NR_mmap),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[2]))),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_EXEC),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
 #ifdef __NR_munmap
         HV_ALLOW_SYSCALL(__NR_munmap),
 #endif
 #ifdef __NR_mprotect
-        HV_ALLOW_SYSCALL(__NR_mprotect),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[2]))),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_EXEC),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
 #endif
 #ifdef __NR_mremap
         HV_ALLOW_SYSCALL(__NR_mremap),
@@ -1807,7 +1817,9 @@ static int hv_apply_linux_seccomp(void) {
 #endif
 #ifdef __NR_tgkill
         /* Permit tgkill() strictly within our own thread group (pthread_kill / STW GC). */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 6),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]) + 4)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, self_tgid, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -1822,8 +1834,10 @@ static int hv_apply_linux_seccomp(void) {
 #endif
 #ifdef __NR_clone
         /* Permit in-process threads (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND) inheriting
-         * seccomp + Landlock; deny fork-style clone() and all namespace/ptrace/vfork flags. */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 8),
+         * seccomp + Landlock; deny fork-style clone(), high-word flags, and all namespace/ptrace/vfork flags. */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 10),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]) + 4)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 7),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[0]))),
         BPF_STMT(BPF_ALU | BPF_AND | BPF_K, (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND), 0, 4),

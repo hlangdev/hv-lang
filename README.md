@@ -26,6 +26,9 @@
 > [!NOTE]
 > AI has been used for codegen/docs throughout the project, but it is routinely audited by humans.
 
+> [!NOTE]
+> HV also uses the **H** standard library (`std/`) for pure userspace modules (strings, math, collections, parsers, encoding, hashing, compression, etc.). OS capability operations (filesystem, networking, processes, environment reads, and Broker-held crypto) go through HV's Broker-backed `std/hv` module inside `with_intent`, since direct ambient OS syscalls are blocked in the sandboxed Target.
+
 ## HV vs H: Choosing the Right Dialect
 
 HV shares H's core syntax, static `nil` safety, native LLVM/C11 codegen, and hybrid GC + `@[nogc]` model, so hot paths inside the Target still drop down to `@[nogc]` and raw pointers just like H. The difference is the execution model and target environment:
