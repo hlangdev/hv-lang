@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.0.3)"
+        description: "Release version (without leading v, e.g. 0.0.4)"
         required: true
-        default: "0.0.3"
+        default: "0.0.4"
 
 jobs:
   package-linux-x86_64:

@@ -4,6 +4,8 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-24
+
 ### Added
 - Precompiled `@[nogc]` runtime static archive (`libhv_runtime.a` on Unix, `hv_runtime.lib` on Windows) built with `--symbol-prefix _hvrt_` and linked automatically by `hvc build` on `--backend=llvm` (falling back to source compilation for `--backend=c11` or when the archive is absent), avoiding recompilation of the Broker, HVBC verifier/VM, BLAKE3, and Ed25519/AEAD on every build.
 - Optional Broker-only causal ledger audit streaming via `HV_LEDGER_OUT=<path>` (`HVLG\x04\x00\x00\x00` header followed by exact 64-byte `LedgerEntry` records), flushing on ring buffer fill (256 entries) and Broker exit so long-running intents never silently drop records.
