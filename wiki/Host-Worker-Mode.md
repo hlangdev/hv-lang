@@ -99,5 +99,7 @@ hvc build --attest --worker-entry mod_b worker.hlv -o libmod_b.a
 
 - Output ending in `.a` or `.lib` invokes `hlc --static-lib`. Any other extension invokes `hlc --shared`.
 - No `main` symbol is exported.
-- The entry function is exported as `<prefix>_run() -> I32`, which runs `hv_boot_and_run` with the worker's namespaced HVBC symbols.
+- The entry function is exported as `<prefix>_run() -> I32`, which runs `hv_rt_boot_and_run_with_note` from the precompiled `libhv_runtime.a` (`--symbol-prefix _hvrt_`, isolating internal `std/binary` and `hv_types` symbols from host or peer worker libraries) with the worker's namespaced HVBC symbols.
 - Embedded policy section accessors are exported as `<prefix>_hv_bc_ptr`, `<prefix>_hv_bc_len`, `<prefix>_hv_note_ptr`, and `<prefix>_hv_note_len` so multiple worker libraries can be linked into one binary without symbol collisions.
+
+For a real-world reference speaking the 16-byte `HVHM` binary IPC protocol from a plain-H host with native GUI/TUI dashboards, see `hl_prism` (`src/hv_host.hln` + `src/prism_worker.hlv`) in [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).

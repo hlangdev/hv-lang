@@ -8,7 +8,7 @@ The main difference is where your code runs and what privileges it holds.
 
 | Area | H (`.hln`) | HV (`.hlv`) |
 | :--- | :--- | :--- |
-| **Execution model** | Single process with direct OS access | Dual-plane executable: `@[nogc]` Broker supervisor plus kernel-sandboxed Target worker |
+| **Execution model** | Single process with direct OS access | Dual-plane executable: precompiled `@[nogc]` Broker supervisor (`libhv_runtime.a`) plus kernel-sandboxed Target worker |
 | **Memory model** | Default GC, `@[nogc]`, scoped arenas, `--no-gc`, `--freestanding` | Default GC and `@[nogc]` drop-downs preserved in Target; strictly `@[nogc]` static-arena Broker |
 | **Target environment** | Hosted OS userspace or bare-metal (`--freestanding`, zero libc) | Hosted OS userspace only (requires host kernel isolation) |
 | **C FFI** | Direct `extern "C"` | Rejected by default unless marked `@[opaque]` or built with `--allow-trusted-ffi` |
@@ -29,7 +29,7 @@ Pick **H** when you need:
 
 - Direct access to files, sockets, displays, GPUs, or hardware devices without Broker mediation.
 - Freestanding or bare-metal binaries (`--freestanding`) with no OS kernel underneath.
-- Multi-threaded GPU hosts that should not call `fork()` themselves. You can still delegate untrusted tasks to HV workers via [Host-Worker Mode](Host-Worker-Mode.md).
+- Multi-threaded GPU hosts that should not call `fork()` themselves. You can still delegate untrusted tasks to HV workers via [Host-Worker Mode](Host-Worker-Mode.md) (for example, `hl_prism`'s optional `prism_worker.hlv` in `hllibs`).
 
 ## When to Pick HV
 

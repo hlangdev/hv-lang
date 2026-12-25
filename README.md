@@ -45,11 +45,11 @@ Use **H** when you need direct OS/hardware access, GPUs, or freestanding bare-me
 
 - **Dual-plane Broker / Target isolation:** Single-source `.hlv` programs compile into an OS-sandboxed Target worker (`seccomp-bpf` + Landlock on Linux, Capsicum on FreeBSD, Seatbelt on macOS, Restricted Token + Job Object + Win32k lockdown on Windows) supervised by an `@[nogc]` Broker over IPC and shared memory
 - **Quantitative causal provenance:** Five-point origin join-semilattice (`trusted` -> `human_attested` -> `delegated` -> `ai_output` -> `net_untrusted`), Q8.8 Shannon branch-bit accounting (`pc_bits`), and `@[opaque]` residual capacity tracking (`res_bits`)
-- **Scoped capability envelopes:** `with_intent` blocks lower into Deterministic Capability Automata (`DCA`) with path scoping (`openat2` `RESOLVE_BENEATH` / `O_RESOLVE_BENEATH` / Win32 canonical + reparse-point checks), `net_allow` host allowlists, `egress_bytes_max` caps, and an append-only 64-byte Causal Ledger
-- **Copy-on-write staged commits:** `EffectMode.staged` filesystem writes stage into shadow descriptors (`FICLONE` on Linux, `clonefileat` on macOS, or scoped shadow siblings with atomic `renameat` / `MoveFileExA`) with in-flight Shannon entropy-delta inspection, discarding staged files on revocation or Target crash
-- **Out-of-band human presence:** `CausalAuth.live_human` gates high-impact operations behind a Broker-exclusive pre-fork `/dev/tty` handle (failing closed when headless; hardware FIDO2/CTAP2 planned)
-- **Verified HVBC policy engine:** Top-level `meta` blocks compile into loop-free 32-bit register bytecode (`.rodata.hv_bc`) verified in linear time at `_hv_entry`, paired with `.note.hv` BLAKE3 build lineage metadata
-- **H ecosystem interoperability:** Self-hosted compiler (`hvc`) written in `.hln` and built with `hlc` (LLVM or C11 backend), compatible with pure `.hln` modules and Broker-backed capability interfaces
+- **Scoped capability envelopes:** `with_intent` blocks lower into Deterministic Capability Automata (`DCA`) with path scoping (`openat2` `RESOLVE_BENEATH` / `O_RESOLVE_BENEATH` / Win32 canonical + reparse-point checks), Broker-scoped `Fs.stat` and `Fs.list_dir`, `net_allow` host allowlists (`tcp://`, `udp://`, `tls://`, and `Net.listen`), `egress_bytes_max` caps, Broker-held Ed25519/AEAD (`Crypto.sign`/`seal`/`unseal`), and an append-only 64-byte Causal Ledger with optional `HV_LEDGER_OUT` audit streaming
+- **Copy-on-write staged commits:** `EffectMode.staged` filesystem writes and deferred deletes stage into shadow descriptors (`FICLONE` on Linux, `copy_file_range` on FreeBSD, `clonefileat` on macOS, or scoped shadow siblings with atomic `renameat` / `MoveFileExA`) with read-your-own-writes and in-flight Shannon entropy-delta inspection, discarding staged files on revocation or Target crash
+- **Out-of-band human presence:** `CausalAuth.live_human` gates high-impact operations behind Broker-exclusive pre-fork channels (FIDO U2F HID touch presence on Linux `/dev/hidraw*` and FreeBSD `/dev/uhid*`, `/dev/tty` fallback, and non-inheritable Windows console handles; fails closed when headless; full CTAP2 credential verification planned)
+- **Verified HVBC policy engine:** Top-level `meta` blocks compile into loop-free 32-bit register bytecode (`.rodata.hv_bc`) verified in linear time at `_hv_entry`, paired with 192-byte `.note.hv` build metadata carrying a multi-file BLAKE3 source Merkle root and Ed25519 attestation signature
+- **H ecosystem interoperability:** Self-hosted compiler (`hvc`) written in `.hln` and built with `hlc` (linking the precompiled `@[nogc]` runtime archive on `--backend=llvm`, with `--backend=c11` fallback), compatible with pure `.hln` modules and Broker-backed capability interfaces
 
 ## Example
 
@@ -136,9 +136,10 @@ make install
 ## CLI
 
 ```sh
-hvc check <entry.hlv> [--explain-flow] [--policy=strict|audit] [--allow-trusted-ffi]
-hvc build <entry.hlv> [-o <bin>] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest]
-hvc inspect-bc <binary>
+hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]
+hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]
+hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]
+hvc keygen [-o <keyfile>]
 ```
 
 ## Documentation

@@ -41,23 +41,26 @@ Supported actions:
 - `Action.revoke(cid: U64, reason: String)` discards staged files for the intent and returns `HvErr.revoked`.
 - `Action.abort(reason: String)` discards staged files and terminates the Target (`SIGKILL` on POSIX, `TerminateProcess` with exit `137` on Windows).
 
-Floating-point literals in `meta` blocks (`0.5`, `1.4`) are lowered into Q8.8 fixed-point integers (`128`, `358`), so the Broker VM does not depend on FPU state.
+Floating-point literals in `meta` blocks (`0.5`, `1.4`) are lowered into Q8.8 fixed-point integers (`128`, `358`), so the Broker VM does not depend on FPU state. `meta` policy bodies support `if`/`elsif`/`else`, parenthesized subexpressions, unary `not`/`!`, `and`/`or`/`&&`/`||`, comparisons, and `+`/`-`/`*` arithmetic; the compiler rejects unknown event fields and duplicate handlers per `EventKind`.
 
 ## Exact ABI Sizes
 
-All core runtime records are verified with `static_assert` in `runtime/hv_types.hln`:
+All core runtime records are verified with `static_assert` in `runtime/hv_types.hln` and `runtime/hv_ipc.hln`:
 
 | Struct | Size (bytes) | Alignment / Notes |
 | :--- | ---: | :--- |
 | `LedgerEntry` | `64` | `@[align(64)]`, includes full 32-byte `payload_blake3` |
 | `HvbcHeader` | `32` | Magic `"HVBC"`, version `0x0004`, 64-bit LE `blake3_prefix` over payload |
 | `IntentDesc` | `32` | Capability mask, mode, auth tier, `max_ops`, `egress_bytes_max`, entropy limit, string offsets |
-| `DcaEdge` | `16` | `(intent_id, state_current, call_site_id, cap_kind, state_next, flags)` |
+| `DcaEdge` | `16` | `(intent_id, state_current, call_site_id, cap_kind, state_next, flags)` with Broker-authoritative `DcaEdge.flags` (`Origin`/`pc_bits`/`res_bits` floors, budget-exceeded bits, and `live_human` requirements) |
 | `HandlerEntry` | `16` | Event kind and instruction range `[pc_start, pc_end)` |
 | `NoteHv` | `192` | Magic `"HVNT"`, version `0x0004`, policy flags, `ffi_posture`, `attested`, source Merkle BLAKE3, HVBC BLAKE3, 32-byte Ed25519 pubkey, 64-byte Ed25519 signature over `[0..80)`, 16-byte reserved tail |
+| `FsStatInfo` | `24` | `@[repr(C)]` metadata returned by `Fs.stat` (`size`, `mtime`, `kind`, `mode`) |
+| `IpcReq` | `48` | Target-to-Broker IPC request envelope (`runtime/hv_ipc.hln`) |
+| `IpcResp` | `32` | Broker-to-Target IPC response envelope (`runtime/hv_ipc.hln`) |
 
 Notes on `--attest` and `Crypto`:
-- `build_note_hv_signed` in `compiler/hvbc_gen.hln` computes a BLAKE3 Merkle root over the entry `.hlv` file and all transitively imported `.hln` files, and embeds a full RFC 8032 Ed25519 public key and 64-byte signature over `.note.hv` bytes `[0..80)` when `--attest` is passed (using `--attest-key <file>`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed). `hvc keygen [-o <file>]` generates developer Ed25519 key files, and `hvc inspect-bc --verify-note [--pubkey <hex>]` plus `_hv_entry` verify the signature at inspect and boot time.
+- `build_note_hv_signed` in `compiler/hvbc_gen.hln` computes a BLAKE3 Merkle root over the entry `.hlv` file and all transitively imported `.hln` files, and embeds a full RFC 8032 Ed25519 public key and 64-byte signature over `.note.hv` bytes `[0..80)` when `--attest` is passed (using `--attest-key <file>`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed when unset). `hvc keygen [-o <file>]` generates developer Ed25519 key files, and `hvc inspect-bc --verify-note [--pubkey <hex>]` (including non-ELF tampered `.note.hv` fallback detection) plus `_hv_entry` verify the signature at inspect and boot time. Note that `_hv_entry` verifies against the embedded `.note.hv` public key rather than an external root of trust; signer authentication requires `--attest-key` and external verification with `--pubkey <hex>`.
 - `Crypto.sign` returns a 64-byte RFC 8032 Ed25519 signature (128 hex chars), `Crypto.public_key` returns the 32-byte Broker public key (64 hex chars), and `Crypto.seal` / `Crypto.unseal` provide RFC 8439 ChaCha20-Poly1305 AEAD using a Broker-held key loaded from `HV_BROKER_KEY_FILE` (or a CSPRNG ephemeral key when unset). Target code never receives raw key bytes.
 
 ## Linear-Time `@[nogc]` Verifier
@@ -80,7 +83,7 @@ The Broker tracks an exponentially weighted moving average (EWMA) of inter-reque
 
 HV separates build lineage (`.note.hv`) from runtime operator presence (`CausalAuth`).
 
-- On Linux (`hidraw`) and FreeBSD (`uhid` via `HV_FIDO_HID_DEV`), the Broker probes for a FIDO2/CTAP2 HID token (`0xF1D0` usage page) before `fork()`, duplicates the handle to a high Broker-only FD (`>= 64`, closed in the Target), and runs a CTAPHID user-presence touch exchange (`CTAPHID_INIT` -> `CTAPHID_WINK` -> `CTAPHID_MSG` bound to `causal_id`).
-- When no FIDO2 HID token is present on POSIX, the Broker falls back to its pre-fork Broker-only `/dev/tty` handle (closed in the Target), which an AI driver controlling `stdin`/`stdout` pipes cannot spoof.
-- On Windows, the Broker opens non-inheritable `CONIN$`/`CONOUT$` handles pre-fork for interactive confirmation.
+- On Linux (`/dev/hidraw*`) and FreeBSD (`HV_FIDO_HID_DEV=/dev/uhid*`), the Broker probes for a FIDO U2F HID token (`0xF1D0` usage page) before `fork()`, duplicates the handle to a high Broker-only FD (`>= 64`, closed in the Target), and runs a CTAPHID user-presence touch check (`CTAPHID_INIT` -> `CTAPHID_WINK` -> `CTAPHID_MSG` U2F `INS_REGISTER` checking the `0x05` touch-presence reply, not full CTAP2 CBOR `GetAssertion` credential/signature verification).
+- When no FIDO HID token is present on POSIX, the Broker falls back to its pre-fork Broker-only `/dev/tty` handle (closed in the Target), which an AI driver controlling `stdin`/`stdout` pipes cannot spoof.
+- On Windows, the Broker opens non-inheritable `CONIN$`/`CONOUT$` console handles pre-fork for interactive confirmation (Windows Hello / WebAuthn is not used).
 - When no interactive hardware token or controlling console exists (such as headless CI or daemon runs), the Broker fails closed and returns `HvErr.auth_unavailable`.

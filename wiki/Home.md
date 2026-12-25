@@ -8,14 +8,14 @@ The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the 
 
 | Page | What it covers |
 | :--- | :--- |
-| [Getting Started](Getting-Started.md) | Installing `hvc`, building from source, CLI commands, and build flags |
+| [Getting Started](Getting-Started.md) | Installing `hvc`, building `libhv_runtime.a` and `hvc` from source, CLI commands (`--format=json`, `--attest`), and env vars |
 | [HV vs H](HV-vs-H.md) | Differences between `.hln` and `.hlv` and when to use each |
-| [Dual-Plane and Sandbox](Dual-Plane-and-Sandbox.md) | `_hv_entry` boot steps, OS isolation matrix, and binary-safe I/O helpers |
-| [Provenance and Intents](Provenance-and-Intents.md) | `Origin` lattice, `pc_bits`, `res_bits`, `with_intent`, DCA, staged commits, and transitive FFI checks |
-| [HVBC and Policy Engine](HVBC-and-Policy-Engine.md) | `meta` blocks, loop-free bytecode, `@[nogc]` verifier rules, ABI layouts, cadence telemetry, and `CausalAuth` |
+| [Dual-Plane and Sandbox](Dual-Plane-and-Sandbox.md) | `_hv_entry` boot steps, default-deny Linux `seccomp-bpf` allowlist, OS isolation matrix, `Fs.stat`/`Fs.list_dir`, and binary-safe I/O helpers |
+| [Provenance and Intents](Provenance-and-Intents.md) | `Origin` lattice, `pc_bits`, `res_bits`, `with_intent`, Broker-authoritative `DcaEdge.flags`, 32-slot staged CoW + read-your-own-writes, `HV_LEDGER_OUT`, and transitive FFI checks |
+| [HVBC and Policy Engine](HVBC-and-Policy-Engine.md) | `meta` blocks, loop-free bytecode, `@[nogc]` verifier rules, exact ABI layouts, cadence telemetry, and `CausalAuth` |
 | [Host-Worker Mode](Host-Worker-Mode.md) | Spawning isolated HV workers from plain-H multi-threaded or GPU hosts and building `--worker-entry` libraries |
-| [Using hllibs](Using-hllibs.md) | Importing `hllibs` packages with `-I`, pure-H vs ambient I/O vs `extern "C"`, and `--allow-trusted-ffi` |
-| [Benchmarks](Benchmarks.md) | Synthetic 20-benchmark comparison against C, H, and V, plus dual-plane boot latency |
+| [Using hllibs](Using-hllibs.md) | Importing `hllibs` packages (32 total) with `-I`, pure-H vs ambient I/O vs `extern "C"`, and `--allow-trusted-ffi` |
+| [Benchmarks](Benchmarks.md) | Synthetic 20-benchmark `0.0.4` 14-language run (`0.996x` vs C, `89.6 ms` compile) and `0.0.1` dual-plane boot latency |
 
 ## Project Links
 

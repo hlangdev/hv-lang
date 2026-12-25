@@ -12,7 +12,8 @@ trusted (0) -> human_attested (1) -> delegated (2) -> ai_output (3) -> net_untru
 
 - Unannotated types default to `trusted` for compile-time literals.
 - Combining values with different origins takes `max(O1, O2)` (the least trusted origin).
-- Passing a more trusted value where a less trusted origin is expected is allowed. Narrowing back toward higher trust is a compile-time error unless routed through a `@[sanitizer]`.
+- Passing a more trusted value where a less trusted origin is expected is allowed. Implicit narrowing back toward higher trust (on returns, assignments, typed locals such as `x: String~trusted = ai`, or per-argument call sites) is a compile-time error unless routed through a `@[sanitizer]`.
+- Branch environments (`if`/`unless`/`match`) are cloned and joined pointwise on merge, `x = match ...` joins arm tail provenance, string interpolation (`"#{var}"`) and compound assignments (`+=`, etc.) propagate taint, and trusted loops stabilize via a 4-pass fixed point with loop-back DCA edges.
 
 ## Branch-Bit Accounting (`pc_bits`)
 
@@ -57,11 +58,11 @@ end
 
 When `hvc` checks or builds an `.hlv` file, `compiler/flow.hln` walks imported `.hln` modules recursively (up to depth 16, cycle-safe) across `.`, the entry file's directory, and every `-I` include path. It handles both quoted imports (`import "sub/codec" as c`) and bare unquoted H imports (`import codec`, `import foo/bar as b`).
 
-If any reachable `.hln` module declares an `extern "C"` function without `@[opaque]`, `hvc` rejects the build unless `--allow-trusted-ffi` is set.
+If any reachable `.hln` module declares an `extern "C"` function without `@[opaque]`, `hvc` rejects the build unless `--allow-trusted-ffi` is set. Under `--policy=strict`, `hvc build` also scans linked `.o`/`.a`/`.obj`/`.lib` inputs and rejects non-empty static constructor sections (ELF64 `.init_array`/`.preinit_array`/`.ctors`, Mach-O 64-bit `__mod_init_func`/`__mod_term_func`, and COFF `.CRT$XC*`).
 
 ## Intent Envelopes (`with_intent`)
 
-Capability calls (`Fs.read`, `Fs.read_bytes`, `Fs.write`, `Fs.write_bytes`, `Fs.delete`, `Net.send`, `Net.send_bytes`, `Net.dial`, `Net.listen`, `Net.listen_bytes`, `Env.get`, `Crypto.sign`, `Crypto.public_key`, `Crypto.seal`, `Crypto.unseal`, `Process.spawn`) must run inside a `with_intent` block. Nested calls inside arguments, binary expressions, conditions, and returns are analyzed recursively so nested `@[opaque]` calls and nested ambient capabilities cannot bypass checks. Ambient calls outside `with_intent` are rejected unless the enclosing function carries `@[ambient_caps(...)]` in non-strict mode.
+Capability calls (`Fs.read`, `Fs.read_bytes`, `Fs.stat`, `Fs.list_dir`, `Fs.write`, `Fs.write_bytes`, `Fs.delete`, `Net.send`, `Net.send_bytes`, `Net.dial`, `Net.listen`, `Net.listen_bytes`, `Env.get`, `Crypto.sign`, `Crypto.public_key`, `Crypto.seal`, `Crypto.unseal`, `Process.spawn`) must run inside a `with_intent` block (including inside `unless` and `with_arena` blocks). Nested calls inside arguments, binary expressions, conditions, and returns are analyzed recursively so nested `@[opaque]` calls and nested ambient capabilities cannot bypass checks. Ambient calls outside `with_intent` are rejected unless the enclosing function carries `@[ambient_caps(...)]` in non-strict mode.
 
 ```ruby
 with_intent(
@@ -93,23 +94,26 @@ Envelope parameters:
 | `egress_bytes_max` | Cumulative outbound byte cap across the intent lifetime. |
 | `auth` | Baseline authorization tier (`ambient`, `delegated`, or `live_human`). |
 
-## Deterministic Capability Automata (DCA)
+## Deterministic Capability Automata (DCA) and Broker-Authoritative `DcaEdge.flags`
 
-`hvc` lowers each capability call referencing `ctx` inside a `with_intent` block into a `DcaEdge` transition: `(intent_id, state_current, call_site_id, cap_kind) -> state_next`.
+`hvc` lowers each capability call referencing `ctx` inside a `with_intent` block into a `DcaEdge` transition: `(intent_id, state_current, call_site_id, cap_kind) -> state_next`, along with compiler-verified `DcaEdge.flags` packing `Origin` floors, `pc_bits`/`res_bits` floors, budget-exceeded bits, and `live_human` requirements.
 
-At runtime, the Broker tracks `dca_state` and `op_count` for each active intent. Calling an allowed capability out of sequence, forging a call-site ID, or exceeding `max_ops` fails the transition and triggers `Event.intent_violation`.
+At runtime, the Broker tracks `dca_state` and `op_count` for each active intent and enforces `DcaEdge.flags` authoritatively via `step_dca_ex`, so a compromised Target cannot bypass provenance or step-up requirements by forging `IpcReq` metadata. Calling an allowed capability out of sequence, forging a call-site ID, or exceeding `max_ops` fails the transition and triggers `Event.intent_violation`. Authorized transitions that return `HvErr.path_escape` or `HvErr.io_error` still advance `dca_state` uniformly across all `fs_*` handlers so error-handling paths inside `with_intent` stay valid.
 
 ## Staged CoW Commits and Entropy Checks
 
-Under `EffectMode.staged`, `Fs.write` and `Fs.write_bytes` write into isolated shadow files inside the scoped directory using extent-preserving 4 KiB CoW delta writes (`FICLONE` on Linux, `copy_file_range()` ZFS Block Cloning on FreeBSD, or `clonefileat` on macOS when supported, falling back to sibling shadow files) and truncate only at the end if the file shrank. Before accepting the staged write, the Broker calculates the pure-integer Q8.8 Shannon byte entropy of the new payload minus the baseline file (or `0.0` for new files).
+Under `EffectMode.staged`, each intent can stage up to **32 file operations** inside the Broker's `448 KiB` static arena:
 
+- `Fs.write` and `Fs.write_bytes` write into isolated shadow files inside the scoped directory using extent-preserving 4 KiB CoW delta writes (`FICLONE` on Linux, `copy_file_range()` ZFS Block Cloning on FreeBSD, or `clonefileat` on macOS when supported, falling back to sibling shadow files) and truncate only at the end if the file shrank. Before accepting the staged write, the Broker calculates the pure-integer Q8.8 Shannon byte entropy of the new payload minus the baseline file (or `0.0` for new files).
+- `Fs.delete` is deferred until commit, leaving the original file intact if the intent rolls back.
+- **Read-your-own-writes:** `Fs.read` and `Fs.read_bytes` inside an active `EffectMode.staged` intent observe uncommitted staged writes and treat staged deletes as absent before commit.
 - If `entropy_delta` exceeds `max_entropy_delta`, the Broker fires `Event.entropy_spike`. A `meta` handler returning `Action.revoke` discards all staged files and returns `HvErr.revoked` to the Target.
-- Calling `commit_intent(ctx)` (or reaching the end of the `with_intent` block cleanly without an early return or error) fires `Event.pre_commit`, then promotes each staged file atomically with `renameat` + directory `fsync` (or `MoveFileExA` on Windows).
+- Calling `commit_intent(ctx)` (or reaching the end of the `with_intent` block cleanly without an early return or error) fires `Event.pre_commit`, then promotes each staged write atomically with `renameat` + directory `fsync` (or `MoveFileExA` on Windows) and applies deferred staged deletes.
 - If the Target crashes or disconnects before commit, the Broker unlinks all staged files and leaves the originals untouched.
 
 On POSIX filesystems without transactional multi-file rename, staged promotion is atomic per file rather than across multiple files as a single database-style transaction.
 
-## Causal Commit Ledger
+## Causal Commit Ledger and Audit Streaming
 
 Before executing a capability request (or Broker-relayed host IPC message), the Broker appends a 64-byte `LedgerEntry` to its private static arena:
 
@@ -117,3 +121,5 @@ Before executing a capability request (or Broker-relayed host IPC message), the 
 - `intent_id` (`U32`), `dca_state` (`U16`), and packed `origin_and_status` (`U16`) record execution context.
 - `pc_bits_q8` (`U16`), `res_bits_q8` (`U16`), and `entropy_delta_q8` (`I16`) store the quantitative metrics.
 - `payload_blake3` (`StaticArray[U8, 32]`) holds the full 256-bit BLAKE3 digest of the payload or arguments.
+
+Setting `HV_LEDGER_OUT=<path>` enables optional Broker-only causal ledger streaming: `_hv_entry` writes an 8-byte `HVLG\x04\x00\x00\x00` file header followed by exact 64-byte `LedgerEntry` records, flushing whenever the 256-entry ring buffer fills and again on Broker exit so long-running intents never silently drop audit records.
