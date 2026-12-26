@@ -1207,6 +1207,9 @@ int32_t hv_os_stage_write(
     uint32_t stage_cap
 ) {
     if (hv_win_extract_rel(prefix, full_path, out_rel, (size_t)rel_cap) != 0) return -2;
+    char dest_check[HV_MAX_PATH_LEN];
+    int drc = hv_win_build_scoped_path(dir_fd, out_rel, dest_check, sizeof(dest_check));
+    if (drc != 0) return drc;
     int sn = snprintf(out_stage, (size_t)stage_cap, ".hv_stage.%lu.%llu",
                       (unsigned long)GetCurrentProcessId(), (unsigned long long)causal_id);
     if (sn <= 0 || (uint32_t)sn >= stage_cap) return -1;
@@ -1232,7 +1235,8 @@ int32_t hv_os_stage_write(
 int32_t hv_os_promote_staged(int32_t dir_fd, const char *stage_name, const char *target_rel) {
     char stage_full[HV_MAX_PATH_LEN], target_full[HV_MAX_PATH_LEN];
     if (hv_win_build_scoped_path(dir_fd, stage_name, stage_full, sizeof(stage_full)) != 0) return -1;
-    if (hv_win_build_scoped_path(dir_fd, target_rel, target_full, sizeof(target_full)) != 0) return -1;
+    int trc = hv_win_build_scoped_path(dir_fd, target_rel, target_full, sizeof(target_full));
+    if (trc != 0) return trc;
     if (!MoveFileExA(stage_full, target_full, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return -1;
     }
@@ -1436,6 +1440,9 @@ int32_t hv_os_stage_begin(
     uint32_t stage_cap
 ) {
     if (hv_win_extract_rel(prefix, full_path, out_rel, (size_t)rel_cap) != 0) return -2;
+    char dest_check[HV_MAX_PATH_LEN];
+    int drc = hv_win_build_scoped_path(dir_fd, out_rel, dest_check, sizeof(dest_check));
+    if (drc != 0) return drc;
     int sn = snprintf(out_stage, (size_t)stage_cap, ".hv_stage.%lu.%llu",
                       (unsigned long)GetCurrentProcessId(), (unsigned long long)causal_id);
     if (sn <= 0 || (uint32_t)sn >= stage_cap) return -1;
@@ -3114,6 +3121,20 @@ static int hv_open_dir_component(int cur_fd, const char *seg) {
 /* Walk every intermediate directory component under root_dir_fd with O_NOFOLLOW | O_DIRECTORY.
  * Returns 0 on success (out_parent_fd == root_dir_fd if no subdirs; caller closes out_parent_fd
  * only when out_parent_fd != root_dir_fd), -2 on symlink/escape, -1 on I/O error. */
+static int hv_errno_is_path_escape(int e) {
+    if (e == EXDEV || e == ELOOP) return 1;
+#ifdef EMLINK
+    if (e == EMLINK) return 1; /* FreeBSD openat(O_NOFOLLOW) on symlink */
+#endif
+#ifdef ENOTCAPABLE
+    if (e == ENOTCAPABLE) return 1; /* FreeBSD O_RESOLVE_BENEATH escape */
+#endif
+#ifdef EFTYPE
+    if (e == EFTYPE) return 1;
+#endif
+    return 0;
+}
+
 static int hv_resolve_parent_beneath(
     int root_dir_fd,
     const char *rel,
@@ -3152,7 +3173,7 @@ static int hv_resolve_parent_beneath(
         int next_fd = hv_open_dir_component(cur, seg);
         if (cur != root_dir_fd) close(cur);
         if (next_fd < 0) {
-            if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) return -2;
+            if (hv_errno_is_path_escape(errno) || errno == ENOTDIR) return -2;
             return -1;
         }
         cur = next_fd;
@@ -3218,7 +3239,7 @@ int64_t hv_os_read_scoped(int32_t dir_fd, const char *prefix, const char *full_p
     }
     int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) {
-        if (errno == EXDEV || errno == ELOOP) return -2;
+        if (hv_errno_is_path_escape(errno)) return -2;
         return -1;
     }
     size_t total = 0;
@@ -3476,7 +3497,7 @@ int64_t hv_os_read_raw_at(int32_t dir_fd, const char *rel, uint8_t *out_buf, uin
     if (!rel || rel[0] == '\0') return -1;
     int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) {
-        if (errno == EXDEV || errno == ELOOP) return -2;
+        if (hv_errno_is_path_escape(errno)) return -2;
         return -1;
     }
     size_t total = 0;
@@ -3560,7 +3581,7 @@ int64_t hv_os_list_dir_scoped(int32_t dir_fd, const char *prefix, const char *fu
         dfd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     }
     if (dfd < 0) {
-        if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) return -2;
+        if (hv_errno_is_path_escape(errno) || errno == ENOTDIR) return -2;
         return -1;
     }
     DIR *dp = fdopendir(dfd);
@@ -3605,7 +3626,7 @@ int32_t hv_os_open_read_scoped(int32_t dir_fd, const char *prefix, const char *f
     if (hv_extract_rel_path(prefix, full_path, rel, sizeof(rel)) != 0) return -2;
     int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) {
-        if (errno == EXDEV || errno == ELOOP) return -2;
+        if (hv_errno_is_path_escape(errno)) return -2;
         return -1;
     }
     struct stat st;
@@ -3619,7 +3640,7 @@ int32_t hv_os_open_read_raw_at(int32_t dir_fd, const char *rel, uint64_t *out_si
     if (!rel || rel[0] == '\0') return -1;
     int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) {
-        if (errno == EXDEV || errno == ELOOP) return -2;
+        if (hv_errno_is_path_escape(errno)) return -2;
         return -1;
     }
     struct stat st;

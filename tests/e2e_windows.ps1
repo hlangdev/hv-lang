@@ -218,10 +218,13 @@ end
 
     # 5. Pinned HV_TRUST_PUBKEY mismatch & signed ledger verification + tamper exit 126
     $env:HV_TRUST_PUBKEY = $pubB
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
-        & $e2eExe 2>$null | Out-Null
+        & $e2eExe 2>&1 | Out-Null
         $wrongRc = $LASTEXITCODE
     } finally {
+        $ErrorActionPreference = $prevEap
         Remove-Item Env:HV_TRUST_PUBKEY -ErrorAction SilentlyContinue
     }
     if ($wrongRc -ne 126) { throw "Expected exit 126 on wrong HV_TRUST_PUBKEY, got $wrongRc" }
@@ -236,8 +239,15 @@ end
     $bytes = [System.IO.File]::ReadAllBytes($tampLedger)
     $bytes[40] = $bytes[40] -bxor 1
     [System.IO.File]::WriteAllBytes($tampLedger, $bytes)
-    & $hvcPath inspect-ledger --verify $tampLedger 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 126) { throw "Expected exit 126 on tampered ledger, got $LASTEXITCODE" }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $hvcPath inspect-ledger --verify $tampLedger 2>&1 | Out-Null
+        $tampRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($tampRc -ne 126) { throw "Expected exit 126 on tampered ledger, got $tampRc" }
     Write-Host "PASS [5/7] Pinned HV_TRUST_PUBKEY mismatch & signed HVCP ledger tamper caught (exit=126)"
 
     # 6. Multi-file .hlv module import + negative narrowing rejection + hvc test

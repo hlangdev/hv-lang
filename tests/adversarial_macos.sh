@@ -35,6 +35,14 @@ extern int32_t hv_os_fork_target(void);
 extern int32_t hv_os_lockdown_target(void);
 extern int32_t hv_os_wait_target(void);
 
+/* Standalone C test does not link the H runtime; stub unused TLS symbols referenced by hv_os.o. */
+void *hl_tls_connect(int64_t fd, const char *host, int32_t insecure, char *err_buf, size_t err_cap) {
+    (void)fd; (void)host; (void)insecure; (void)err_buf; (void)err_cap; return NULL;
+}
+int64_t hl_tls_write(void *conn, const uint8_t *buf, size_t len) { (void)conn; (void)buf; (void)len; return -1; }
+int64_t hl_tls_read(void *conn, uint8_t *buf, size_t len) { (void)conn; (void)buf; (void)len; return -1; }
+void hl_tls_close(void *conn) { (void)conn; }
+
 int main(void) {
     if (hv_os_ipc_init() != 0) { fprintf(stderr, "ipc_init failed\n"); return 1; }
     int32_t pid = hv_os_fork_target();
