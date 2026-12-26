@@ -17,34 +17,52 @@ struct IntentCtx
   active: Bool
 end
 
-# Monotonic dynamic provenance floor (strictly widening; Broker DcaEdge.flags
-# static floors still dominate so dynamic calls can never downgrade trust).
-hv_dyn_origin: U8 = 0
-hv_dyn_pc_q8: U16 = 0
-hv_dyn_res_q8: U16 = 0
-
+# Monotonic thread-local dynamic provenance floor (strictly widening; Broker
+# DcaEdge.flags static floors still dominate so dynamic calls never downgrade trust).
 def hv_set_dynamic_flow(orig: hvt.Origin, pc_q8: U16, res_q8: U16) -> Void
-  hv_dyn_origin = orig.to_u8
-  hv_dyn_pc_q8 = pc_q8
-  hv_dyn_res_q8 = res_q8
+  brk.hv_os_dyn_flow_set(orig.to_u8, pc_q8, res_q8)
 end
 
 def hv_clear_dynamic_flow() -> Void
-  hv_dyn_origin = 0
-  hv_dyn_pc_q8 = 0
-  hv_dyn_res_q8 = 0
+  brk.hv_os_dyn_flow_clear()
 end
 
 def apply_dynamic_flow(req: Ptr[brk.IpcReq]) -> Void
-  if hv_dyn_origin > req.origin
-    req.origin = hv_dyn_origin
+  d_orig = brk.hv_os_dyn_flow_origin()
+  d_pc = brk.hv_os_dyn_flow_pc_q8()
+  d_res = brk.hv_os_dyn_flow_res_q8()
+  if d_orig > req.origin
+    req.origin = d_orig
   end
-  if hv_dyn_pc_q8 > req.pc_bits_q8
-    req.pc_bits_q8 = hv_dyn_pc_q8
+  if d_pc > req.pc_bits_q8
+    req.pc_bits_q8 = d_pc
   end
-  if hv_dyn_res_q8 > req.res_bits_q8
-    req.res_bits_q8 = hv_dyn_res_q8
+  if d_res > req.res_bits_q8
+    req.res_bits_q8 = d_res
   end
+end
+
+def hv_str_starts_with(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  sp = s.cstr
+  pp = prefix.cstr
+  i: Usize = 0
+  while i < prefix.len
+    if sp[i] != pp[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def hv_put_u32_le(dst: Ptr[U8], off: Usize, v: U32) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+  dst[off + 2] = ((v >> 16) & 0xFF).to_u8
+  dst[off + 3] = ((v >> 24) & 0xFF).to_u8
 end
 
 def hv_err_from_u16(code: U16) -> hvt.HvErr
@@ -55,6 +73,8 @@ def hv_err_from_u16(code: U16) -> hvt.HvErr
 end
 
 def hv_enter_intent(intent_id: U32) -> result.Result[IntentCtx, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.enter_intent.to_u16
   req.intent_id = intent_id
@@ -72,6 +92,8 @@ def hv_enter_intent(intent_id: U32) -> result.Result[IntentCtx, hvt.HvErr]
 end
 
 def hv_commit_intent(ctx: IntentCtx) -> result.Result[hvt.Unit, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.commit_intent.to_u16
   req.intent_id = ctx.intent_id
@@ -89,6 +111,8 @@ def hv_commit_intent(ctx: IntentCtx) -> result.Result[hvt.Unit, hvt.HvErr]
 end
 
 def hv_exit_intent(ctx: IntentCtx, clean: Bool) -> Void
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.exit_intent.to_u16
   req.intent_id = ctx.intent_id
@@ -101,6 +125,8 @@ def hv_exit_intent(ctx: IntentCtx, clean: Bool) -> Void
 end
 
 def hv_sanitizer_note(name: String, intent_id: U32) -> Void
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   n = name.len
@@ -133,45 +159,15 @@ def fs_read_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
-  shm = brk.hv_os_shm_ptr()
-  shm_cap = brk.hv_os_shm_size().to_usize
-  if path.len == 0 or path.len + 1 >= shm_cap
-    return result.Result[String, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+  rb = fs_read_bytes_call_ex(ctx, path, call_site_id, orig, pc_bits_q8, res_bits_q8, max_res_q8, max_pc_q8, enforce_pc)
+  out_s = ""
+  match rb
+  when .err(e)
+    return result.Result[String, hvt.HvErr].err(e)
+  when .ok(bytes)
+    out_s = bytes.as_slice.to_string
   end
-  pp = path.cstr
-  i: Usize = 0
-  while i < path.len
-    shm[i] = pp[i]
-    i += 1
-  end
-  shm[path.len] = 0
-
-  req = brk.IpcReq.zero()
-  req.op = brk.IpcOp.fs_read.to_u16
-  req.call_site_id = call_site_id
-  req.intent_id = ctx.intent_id
-  req.origin = orig.to_u8
-  req.pc_bits_q8 = pc_bits_q8
-  req.res_bits_q8 = res_bits_q8
-  apply_dynamic_flow(&req)
-  req.max_res_q8 = max_res_q8
-  req.max_pc_q8 = max_pc_q8
-  if enforce_pc
-    req.flags = 1
-  end
-  req.path_len = path.len.to_u32
-
-  resp = brk.IpcResp.zero()
-  if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
-    return result.Result[String, hvt.HvErr].err(hvt.HvErr.ipc_error)
-  end
-  if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
-    return result.Result[String, hvt.HvErr].err(hvt.HvErr.ipc_error)
-  end
-  if resp.err_code != hvt.HvErr.ok.to_u16
-    return result.Result[String, hvt.HvErr].err(hv_err_from_u16(resp.err_code))
-  end
-  result.Result[String, hvt.HvErr].ok(String.from_bytes(shm, resp.data_len.to_usize))
+  result.Result[String, hvt.HvErr].ok(out_s)
 end
 
 def fs_read_call(
@@ -198,52 +194,7 @@ def fs_write_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[hvt.Unit, hvt.HvErr]
-  shm = brk.hv_os_shm_ptr()
-  shm_cap = brk.hv_os_shm_size().to_usize
-  if path.len == 0 or path.len + 1 + content.len >= shm_cap
-    return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.invalid_argument)
-  end
-  pp = path.cstr
-  i: Usize = 0
-  while i < path.len
-    shm[i] = pp[i]
-    i += 1
-  end
-  shm[path.len] = 0
-  cp = content.cstr
-  j: Usize = 0
-  while j < content.len
-    shm[path.len + 1 + j] = cp[j]
-    j += 1
-  end
-
-  req = brk.IpcReq.zero()
-  req.op = brk.IpcOp.fs_write.to_u16
-  req.call_site_id = call_site_id
-  req.intent_id = ctx.intent_id
-  req.origin = orig.to_u8
-  req.pc_bits_q8 = pc_bits_q8
-  req.res_bits_q8 = res_bits_q8
-  apply_dynamic_flow(&req)
-  req.max_res_q8 = max_res_q8
-  req.max_pc_q8 = max_pc_q8
-  if enforce_pc
-    req.flags = 1
-  end
-  req.path_len = path.len.to_u32
-  req.data_len = content.len.to_u32
-
-  resp = brk.IpcResp.zero()
-  if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
-    return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
-  end
-  if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
-    return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
-  end
-  if resp.err_code != hvt.HvErr.ok.to_u16
-    return result.Result[hvt.Unit, hvt.HvErr].err(hv_err_from_u16(resp.err_code))
-  end
-  result.Result[hvt.Unit, hvt.HvErr].ok(hvt.Unit.zero())
+  fs_write_bytes_call_ex(ctx, path, content.slice(0, content.len), call_site_id, orig, pc_bits_q8, res_bits_q8, max_res_q8, max_pc_q8, enforce_pc)
 end
 
 def fs_write_call(
@@ -270,6 +221,8 @@ def fs_delete_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[hvt.Unit, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if path.len == 0 or path.len + 1 >= shm_cap
@@ -335,52 +288,15 @@ def net_send_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
-  shm = brk.hv_os_shm_ptr()
-  shm_cap = brk.hv_os_shm_size().to_usize
-  if host_port.len == 0 or host_port.len + 1 + payload.len >= shm_cap
-    return result.Result[String, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+  nb = net_send_bytes_call_ex(ctx, host_port, payload.slice(0, payload.len), call_site_id, orig, pc_bits_q8, res_bits_q8, max_res_q8, max_pc_q8, enforce_pc)
+  out_n = ""
+  match nb
+  when .err(e)
+    return result.Result[String, hvt.HvErr].err(e)
+  when .ok(bytes)
+    out_n = bytes.as_slice.to_string
   end
-  hp = host_port.cstr
-  i: Usize = 0
-  while i < host_port.len
-    shm[i] = hp[i]
-    i += 1
-  end
-  shm[host_port.len] = 0
-  dp = payload.cstr
-  j: Usize = 0
-  while j < payload.len
-    shm[host_port.len + 1 + j] = dp[j]
-    j += 1
-  end
-
-  req = brk.IpcReq.zero()
-  req.op = brk.IpcOp.net_send.to_u16
-  req.call_site_id = call_site_id
-  req.intent_id = ctx.intent_id
-  req.origin = orig.to_u8
-  req.pc_bits_q8 = pc_bits_q8
-  req.res_bits_q8 = res_bits_q8
-  apply_dynamic_flow(&req)
-  req.max_res_q8 = max_res_q8
-  req.max_pc_q8 = max_pc_q8
-  if enforce_pc
-    req.flags = 1
-  end
-  req.path_len = host_port.len.to_u32
-  req.data_len = payload.len.to_u32
-
-  resp = brk.IpcResp.zero()
-  if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
-    return result.Result[String, hvt.HvErr].err(hvt.HvErr.ipc_error)
-  end
-  if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
-    return result.Result[String, hvt.HvErr].err(hvt.HvErr.ipc_error)
-  end
-  if resp.err_code != hvt.HvErr.ok.to_u16
-    return result.Result[String, hvt.HvErr].err(hv_err_from_u16(resp.err_code))
-  end
-  result.Result[String, hvt.HvErr].ok(String.from_bytes(shm, resp.data_len.to_usize))
+  result.Result[String, hvt.HvErr].ok(out_n)
 end
 
 def net_send_call(
@@ -407,6 +323,8 @@ def env_get_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if key.len == 0 or key.len + 1 >= shm_cap
@@ -471,6 +389,8 @@ def crypto_sign_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if msg.len + 2 >= shm_cap
@@ -535,6 +455,8 @@ def crypto_pubkey_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.crypto_pubkey.to_u16
@@ -574,6 +496,8 @@ def crypto_seal_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if plaintext.len + 32 >= shm_cap
@@ -634,6 +558,8 @@ def crypto_unseal_call_ex(
   when .ok(bytes)
     raw = bytes
   end
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if raw.len < 28 or raw.len + 2 >= shm_cap
@@ -685,6 +611,8 @@ def net_listen_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[String, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if bind_host_port.len == 0 or bind_host_port.len + 1 + reply.len >= shm_cap
@@ -743,6 +671,8 @@ def net_listen_bytes_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[Array[U8], hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if bind_host_port.len == 0 or bind_host_port.len + 1 + reply.len >= shm_cap
@@ -807,6 +737,8 @@ def process_spawn_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[I32, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if prog.len == 0 or prog.len + 1 + arg1.len + 1 >= shm_cap
@@ -856,6 +788,126 @@ def process_spawn_call_ex(
   result.Result[I32, hvt.HvErr].ok(resp.aux0.to_i32)
 end
 
+def process_spawn_argv_env_call_ex(
+  ctx: IntentCtx,
+  prog: String,
+  args: Array[String],
+  env_pairs: Array[String],
+  call_site_id: U16,
+  orig: hvt.Origin,
+  pc_bits_q8: U16,
+  res_bits_q8: U16,
+  max_res_q8: U16,
+  max_pc_q8: U16,
+  enforce_pc: Bool
+) -> result.Result[I32, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
+  shm = brk.hv_os_shm_ptr()
+  shm_cap = brk.hv_os_shm_size().to_usize
+  if prog.len == 0 or prog.len >= 1024 or args.len > 64 or env_pairs.len > 64
+    return result.Result[I32, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+  end
+  pp = prog.cstr
+  i: Usize = 0
+  while i < prog.len
+    shm[i] = pp[i]
+    i += 1
+  end
+  shm[prog.len] = 0
+  base = prog.len + 1
+  off: Usize = 0
+  if base + 8 >= shm_cap
+    return result.Result[I32, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+  end
+  hv_put_u32_le(shm, base + off, args.len.to_u32)
+  off += 4
+  ai: Usize = 0
+  while ai < args.len
+    a = args[ai]
+    if base + off + 4 + a.len + 4 >= shm_cap
+      return result.Result[I32, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+    end
+    hv_put_u32_le(shm, base + off, a.len.to_u32)
+    off += 4
+    ap = a.cstr
+    k: Usize = 0
+    while k < a.len
+      shm[base + off + k] = ap[k]
+      k += 1
+    end
+    off += a.len
+    ai += 1
+  end
+  if base + off + 4 >= shm_cap
+    return result.Result[I32, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+  end
+  hv_put_u32_le(shm, base + off, env_pairs.len.to_u32)
+  off += 4
+  ei: Usize = 0
+  while ei < env_pairs.len
+    ep_s = env_pairs[ei]
+    if base + off + 4 + ep_s.len + 1 >= shm_cap
+      return result.Result[I32, hvt.HvErr].err(hvt.HvErr.invalid_argument)
+    end
+    hv_put_u32_le(shm, base + off, ep_s.len.to_u32)
+    off += 4
+    ep = ep_s.cstr
+    k2: Usize = 0
+    while k2 < ep_s.len
+      shm[base + off + k2] = ep[k2]
+      k2 += 1
+    end
+    off += ep_s.len
+    ei += 1
+  end
+
+  req = brk.IpcReq.zero()
+  req.op = brk.IpcOp.process_spawn.to_u16
+  req.call_site_id = call_site_id
+  req.intent_id = ctx.intent_id
+  req.origin = orig.to_u8
+  req.pc_bits_q8 = pc_bits_q8
+  req.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req)
+  req.max_res_q8 = max_res_q8
+  req.max_pc_q8 = max_pc_q8
+  req.flags = 8
+  if enforce_pc
+    req.flags = req.flags | 1
+  end
+  req.path_len = prog.len.to_u32
+  req.data_len = off.to_u32
+
+  resp = brk.IpcResp.zero()
+  if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
+    return result.Result[I32, hvt.HvErr].err(hvt.HvErr.ipc_error)
+  end
+  if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+    return result.Result[I32, hvt.HvErr].err(hvt.HvErr.ipc_error)
+  end
+  if resp.err_code != hvt.HvErr.ok.to_u16
+    return result.Result[I32, hvt.HvErr].err(hv_err_from_u16(resp.err_code))
+  end
+  result.Result[I32, hvt.HvErr].ok(resp.aux0.to_i32)
+end
+
+def process_spawn_argv_call_ex(
+  ctx: IntentCtx,
+  prog: String,
+  args: Array[String],
+  call_site_id: U16,
+  orig: hvt.Origin,
+  pc_bits_q8: U16,
+  res_bits_q8: U16,
+  max_res_q8: U16,
+  max_pc_q8: U16,
+  enforce_pc: Bool
+) -> result.Result[I32, hvt.HvErr]
+  empty_env = Array[String].new()
+  process_spawn_argv_env_call_ex(ctx, prog, args, empty_env, call_site_id, orig, pc_bits_q8, res_bits_q8, max_res_q8, max_pc_q8, enforce_pc)
+end
+
 def process_spawn_call(
   ctx: IntentCtx,
   prog: String,
@@ -869,7 +921,8 @@ def process_spawn_call(
   process_spawn_call_ex(ctx, prog, arg1, call_site_id, orig, pc_bits_q8, res_bits_q8, max_res_q8, 0xFFFF, false)
 end
 
-# Binary-safe Slice[U8] capability helpers (preserve embedded NUL bytes).
+# Binary-safe Slice[U8] capability helpers (preserve embedded NUL bytes and transparently
+# stream payloads exceeding 64 KiB / 128 KiB via Broker chunked IPC).
 def fs_read_bytes_call_ex(
   ctx: IntentCtx,
   path: String,
@@ -881,6 +934,8 @@ def fs_read_bytes_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[Array[U8], hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if path.len == 0 or path.len + 1 >= shm_cap
@@ -904,8 +959,9 @@ def fs_read_bytes_call_ex(
   apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
+  req.flags = 2
   if enforce_pc
-    req.flags = 1
+    req.flags = req.flags | 1
   end
   req.path_len = path.len.to_u32
 
@@ -925,6 +981,27 @@ def fs_read_bytes_call_ex(
   while k < n
     out.push(shm[k])
     k += 1
+  end
+  while resp.reserved1 == 1
+    creq = brk.IpcReq.zero()
+    creq.op = brk.IpcOp.stream_read_next.to_u16
+    creq.intent_id = ctx.intent_id
+    resp = brk.IpcResp.zero()
+    if brk.hv_os_target_send(bitcast[Ptr[U8]](&creq), sizeof[brk.IpcReq]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if resp.err_code != hvt.HvErr.ok.to_u16
+      return result.Result[Array[U8], hvt.HvErr].err(hv_err_from_u16(resp.err_code))
+    end
+    cn = resp.data_len.to_usize
+    ck: Usize = 0
+    while ck < cn
+      out.push(shm[ck])
+      ck += 1
+    end
   end
   result.Result[Array[U8], hvt.HvErr].ok(out)
 end
@@ -953,9 +1030,11 @@ def fs_write_bytes_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[hvt.Unit, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
-  if path.len == 0 or path.len + 1 + data.len >= shm_cap
+  if path.len == 0 or path.len >= 1024 or path.len + 2 >= shm_cap or data.len > (16 * 1024 * 1024)
     return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.invalid_argument)
   end
   pp = path.cstr
@@ -965,37 +1044,111 @@ def fs_write_bytes_call_ex(
     i += 1
   end
   shm[path.len] = 0
-  j: Usize = 0
-  while j < data.len
-    shm[path.len + 1 + j] = data[j]
-    j += 1
+
+  # Fast single-shot path when path + payload fits comfortably in shared memory.
+  if path.len + 1 + data.len < shm_cap
+    j: Usize = 0
+    while j < data.len
+      shm[path.len + 1 + j] = data[j]
+      j += 1
+    end
+    req = brk.IpcReq.zero()
+    req.op = brk.IpcOp.fs_write.to_u16
+    req.call_site_id = call_site_id
+    req.intent_id = ctx.intent_id
+    req.origin = orig.to_u8
+    req.pc_bits_q8 = pc_bits_q8
+    req.res_bits_q8 = res_bits_q8
+    apply_dynamic_flow(&req)
+    req.max_res_q8 = max_res_q8
+    req.max_pc_q8 = max_pc_q8
+    if enforce_pc
+      req.flags = 1
+    end
+    req.path_len = path.len.to_u32
+    req.data_len = data.len.to_u32
+
+    resp = brk.IpcResp.zero()
+    if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
+      return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+      return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if resp.err_code != hvt.HvErr.ok.to_u16
+      return result.Result[hvt.Unit, hvt.HvErr].err(hv_err_from_u16(resp.err_code))
+    end
+    return result.Result[hvt.Unit, hvt.HvErr].ok(hvt.Unit.zero())
   end
 
-  req = brk.IpcReq.zero()
-  req.op = brk.IpcOp.fs_write.to_u16
-  req.call_site_id = call_site_id
-  req.intent_id = ctx.intent_id
-  req.origin = orig.to_u8
-  req.pc_bits_q8 = pc_bits_q8
-  req.res_bits_q8 = res_bits_q8
-  apply_dynamic_flow(&req)
-  req.max_res_q8 = max_res_q8
-  req.max_pc_q8 = max_pc_q8
+  # Chunked streaming write for payloads exceeding the 128 KiB shared-memory ring.
+  first_len: Usize = 65536
+  if first_len > data.len
+    first_len = data.len
+  end
+  j0: Usize = 0
+  while j0 < first_len
+    shm[path.len + 1 + j0] = data[j0]
+    j0 += 1
+  end
+  req0 = brk.IpcReq.zero()
+  req0.op = brk.IpcOp.fs_write.to_u16
+  req0.call_site_id = call_site_id
+  req0.intent_id = ctx.intent_id
+  req0.origin = orig.to_u8
+  req0.pc_bits_q8 = pc_bits_q8
+  req0.res_bits_q8 = res_bits_q8
+  apply_dynamic_flow(&req0)
+  req0.max_res_q8 = max_res_q8
+  req0.max_pc_q8 = max_pc_q8
+  req0.flags = 2
   if enforce_pc
-    req.flags = 1
+    req0.flags = req0.flags | 1
   end
-  req.path_len = path.len.to_u32
-  req.data_len = data.len.to_u32
+  req0.path_len = path.len.to_u32
+  req0.data_len = first_len.to_u32
+  req0.aux0 = data.len.to_u64
 
-  resp = brk.IpcResp.zero()
-  if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
+  resp0 = brk.IpcResp.zero()
+  if brk.hv_os_target_send(bitcast[Ptr[U8]](&req0), sizeof[brk.IpcReq]().to_u32) != 0
     return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
   end
-  if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+  if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp0), sizeof[brk.IpcResp]().to_u32) != 0
     return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
   end
-  if resp.err_code != hvt.HvErr.ok.to_u16
-    return result.Result[hvt.Unit, hvt.HvErr].err(hv_err_from_u16(resp.err_code))
+  if resp0.err_code != hvt.HvErr.ok.to_u16
+    return result.Result[hvt.Unit, hvt.HvErr].err(hv_err_from_u16(resp0.err_code))
+  end
+
+  off = first_len
+  while off < data.len
+    chunk = data.len - off
+    if chunk > 65536
+      chunk = 65536
+    end
+    jc: Usize = 0
+    while jc < chunk
+      shm[jc] = data[off + jc]
+      jc += 1
+    end
+    wreq = brk.IpcReq.zero()
+    wreq.op = brk.IpcOp.stream_write_next.to_u16
+    wreq.intent_id = ctx.intent_id
+    wreq.data_len = chunk.to_u32
+    if off + chunk >= data.len
+      wreq.flags = 4
+    end
+    wresp = brk.IpcResp.zero()
+    if brk.hv_os_target_send(bitcast[Ptr[U8]](&wreq), sizeof[brk.IpcReq]().to_u32) != 0
+      return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if brk.hv_os_target_recv(bitcast[Ptr[U8]](&wresp), sizeof[brk.IpcResp]().to_u32) != 0
+      return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if wresp.err_code != hvt.HvErr.ok.to_u16
+      return result.Result[hvt.Unit, hvt.HvErr].err(hv_err_from_u16(wresp.err_code))
+    end
+    off += chunk
   end
   result.Result[hvt.Unit, hvt.HvErr].ok(hvt.Unit.zero())
 end
@@ -1025,11 +1178,14 @@ def net_send_bytes_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[Array[U8], hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
-  if host_port.len == 0 or host_port.len + 1 + payload.len >= shm_cap
+  if host_port.len == 0 or host_port.len >= 1024 or payload.len > (16 * 1024 * 1024)
     return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.invalid_argument)
   end
+  is_udp = hv_str_starts_with(host_port, "udp://")
   hp = host_port.cstr
   i: Usize = 0
   while i < host_port.len
@@ -1037,12 +1193,61 @@ def net_send_bytes_call_ex(
     i += 1
   end
   shm[host_port.len] = 0
-  j: Usize = 0
-  while j < payload.len
-    shm[host_port.len + 1 + j] = payload[j]
-    j += 1
+
+  if is_udp
+    if host_port.len + 1 + payload.len >= shm_cap
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.invalid_argument)
+    end
+    j: Usize = 0
+    while j < payload.len
+      shm[host_port.len + 1 + j] = payload[j]
+      j += 1
+    end
+    req_u = brk.IpcReq.zero()
+    req_u.op = brk.IpcOp.net_send.to_u16
+    req_u.call_site_id = call_site_id
+    req_u.intent_id = ctx.intent_id
+    req_u.origin = orig.to_u8
+    req_u.pc_bits_q8 = pc_bits_q8
+    req_u.res_bits_q8 = res_bits_q8
+    apply_dynamic_flow(&req_u)
+    req_u.max_res_q8 = max_res_q8
+    req_u.max_pc_q8 = max_pc_q8
+    if enforce_pc
+      req_u.flags = 1
+    end
+    req_u.path_len = host_port.len.to_u32
+    req_u.data_len = payload.len.to_u32
+    resp_u = brk.IpcResp.zero()
+    if brk.hv_os_target_send(bitcast[Ptr[U8]](&req_u), sizeof[brk.IpcReq]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp_u), sizeof[brk.IpcResp]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if resp_u.err_code != hvt.HvErr.ok.to_u16
+      return result.Result[Array[U8], hvt.HvErr].err(hv_err_from_u16(resp_u.err_code))
+    end
+    out_u = Array[U8].new()
+    nu = resp_u.data_len.to_usize
+    ku: Usize = 0
+    while ku < nu
+      out_u.push(shm[ku])
+      ku += 1
+    end
+    return result.Result[Array[U8], hvt.HvErr].ok(out_u)
   end
 
+  # Streaming-capable TCP/TLS path (handles > 64 KiB outbound payloads AND > 64 KiB responses).
+  first_n = payload.len
+  if first_n > 65536
+    first_n = 65536
+  end
+  jn: Usize = 0
+  while jn < first_n
+    shm[host_port.len + 1 + jn] = payload[jn]
+    jn += 1
+  end
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.net_send.to_u16
   req.call_site_id = call_site_id
@@ -1053,11 +1258,16 @@ def net_send_bytes_call_ex(
   apply_dynamic_flow(&req)
   req.max_res_q8 = max_res_q8
   req.max_pc_q8 = max_pc_q8
+  req.flags = 2
   if enforce_pc
-    req.flags = 1
+    req.flags = req.flags | 1
+  end
+  if first_n >= payload.len
+    req.flags = req.flags | 4
   end
   req.path_len = host_port.len.to_u32
-  req.data_len = payload.len.to_u32
+  req.data_len = first_n.to_u32
+  req.aux0 = payload.len.to_u64
 
   resp = brk.IpcResp.zero()
   if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
@@ -1069,12 +1279,65 @@ def net_send_bytes_call_ex(
   if resp.err_code != hvt.HvErr.ok.to_u16
     return result.Result[Array[U8], hvt.HvErr].err(hv_err_from_u16(resp.err_code))
   end
+
+  off = first_n
+  while off < payload.len
+    chunk = payload.len - off
+    if chunk > 65536
+      chunk = 65536
+    end
+    jc2: Usize = 0
+    while jc2 < chunk
+      shm[jc2] = payload[off + jc2]
+      jc2 += 1
+    end
+    nreq = brk.IpcReq.zero()
+    nreq.op = brk.IpcOp.stream_net_write.to_u16
+    nreq.intent_id = ctx.intent_id
+    nreq.data_len = chunk.to_u32
+    if off + chunk >= payload.len
+      nreq.flags = 4
+    end
+    resp = brk.IpcResp.zero()
+    if brk.hv_os_target_send(bitcast[Ptr[U8]](&nreq), sizeof[brk.IpcReq]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if resp.err_code != hvt.HvErr.ok.to_u16
+      return result.Result[Array[U8], hvt.HvErr].err(hv_err_from_u16(resp.err_code))
+    end
+    off += chunk
+  end
+
   out = Array[U8].new()
   n = resp.data_len.to_usize
   k: Usize = 0
   while k < n
     out.push(shm[k])
     k += 1
+  end
+  while resp.reserved1 == 1
+    rreq = brk.IpcReq.zero()
+    rreq.op = brk.IpcOp.stream_net_read.to_u16
+    rreq.intent_id = ctx.intent_id
+    resp = brk.IpcResp.zero()
+    if brk.hv_os_target_send(bitcast[Ptr[U8]](&rreq), sizeof[brk.IpcReq]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if brk.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[brk.IpcResp]().to_u32) != 0
+      return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)
+    end
+    if resp.err_code != hvt.HvErr.ok.to_u16
+      return result.Result[Array[U8], hvt.HvErr].err(hv_err_from_u16(resp.err_code))
+    end
+    rn2 = resp.data_len.to_usize
+    kr: Usize = 0
+    while kr < rn2
+      out.push(shm[kr])
+      kr += 1
+    end
   end
   result.Result[Array[U8], hvt.HvErr].ok(out)
 end
@@ -1103,6 +1366,8 @@ def fs_stat_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[hvt.FsStatInfo, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if path.len == 0 or path.len + 1 >= shm_cap
@@ -1165,6 +1430,8 @@ def fs_list_dir_call_ex(
   max_pc_q8: U16,
   enforce_pc: Bool
 ) -> result.Result[Array[String], hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if path.len == 0 or path.len + 1 >= shm_cap
@@ -1224,6 +1491,8 @@ end
 
 # Host-Broker framed IPC helpers for embeddable worker binaries spawned by a plain-H host.
 def host_send(msg_type: U32, data: Slice[U8]) -> result.Result[hvt.Unit, hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   shm_cap = brk.hv_os_shm_size().to_usize
   if data.len > 65536 or data.len > shm_cap
@@ -1252,6 +1521,8 @@ def host_send(msg_type: U32, data: Slice[U8]) -> result.Result[hvt.Unit, hvt.HvE
 end
 
 def host_recv(out_msg_type: Ptr[U32]) -> result.Result[Array[U8], hvt.HvErr]
+  brk.hv_os_ipc_lock()
+  defer brk.hv_os_ipc_unlock()
   shm = brk.hv_os_shm_ptr()
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.host_recv.to_u16

@@ -4,6 +4,24 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-26
+
+### Added
+- **Pinned signer verification & host-worker attestation:** `_hv_entry` enforces optional `HV_TRUST_PUBKEY` (64-hex Ed25519 public key), exiting with code `126` on mismatch, malformed key, or unattested binary; added `hv_host.spawn_verified` (`std/hv_host.hln`) and `hv_os_host_spawn_verified` (`runtime/hv_host.h`, `runtime/hv_os.c`).
+- **CTAP2 CBOR `GetAssertion` + Ed25519 verification:** Added CTAPHID (`0x90`, keepalive `0xBB`, continuation packets) and CBOR `authenticatorGetAssertion` (`0x02`) wire framing in `runtime/hv_os.c`, paired with `UP` flag (`0x01`) and Ed25519 signature verification over `authData || clientDataHash` in `runtime/hv_broker.hln` (`HV_FIDO_PUBKEY`, `HV_FIDO_CRED_ID`, `HV_FIDO_RP_ID`, falling back to U2F touch presence when unconfigured; tested via live `socketpair` CTAPHID+CBOR mock and Ed25519 unit vectors without physical USB hardware in CI).
+- **Transparent chunked streaming IPC beyond `128 KiB`:** Added `stream_read_next`, `stream_write_next`, `stream_net_write`, and `stream_net_read` in `runtime/hv_ipc.hln`, `runtime/hv_os.c`, `runtime/hv_broker.hln`, and `std/hv.hln` for `Fs.read*`, `Fs.write*` (with 256-byte cross-chunk overlap windowed entropy inspection), and `Net.send*`.
+- **Multi-argument process spawning:** Added `Process.spawn_argv` and `Process.spawn_argv_env` (`compiler/parser.hln`, `compiler/emit.hln`, `std/hv.hln`, `runtime/hv_broker.hln`, `runtime/hv_os.c`) with Broker-side `HV_*` environment scrubbing before child `exec`.
+- **Multi-file `.hlv` module imports:** Added recursive `.hlv` import resolution and lowering in `compiler/flow.hln` and `compiler/emit.hln`, preserving cross-module `T~Origin`, `@[sanitizer]`, `@[sensitive]`, `@[auth]`, `@[max_branch_bits]`, `@[max_residual_bits]`, `@[opaque]`, globally rebased `intent_id`s, `.note.hv` source Merkle inclusion, and both `--backend=llvm` and `--backend=c11`.
+- **Signed ledger checkpoints & `hvc inspect-ledger`:** Added `HV_LEDGER_SIGN=1` / `HV_LEDGER_CHECKPOINT=<path>` 160-byte Ed25519-signed `"HVCP"` checkpoint sidecar (`<ledger>.sig`) over the running BLAKE3 entry chain while preserving the `8B + N*64B` `.hvlg` layout, plus `hvc inspect-ledger [--json] [--verify] [--sig <file>] [--pubkey <hex>]` (`compiler/hvbc_gen.hln`, `compiler/main.hln`).
+- **`hvc run` and `hvc test` subcommands:** Added build-and-run (`hvc run`) and dual-plane test discovery/execution (`hvc test <file.hlv|dir>`) in `compiler/emit.hln` and `compiler/main.hln`.
+- **Direct `.hlv` -> `HVGM` guest compiler:** Added `compiler/guest_emit.hln` plus `hvc build-guest` and `hvc inspect-guest` (`compiler/main.hln`) compiling a safe pure/integer `.hlv` subset (multi-function recursion via linear-memory stack `r31`, control flow, arithmetic/bitwise/logic, linear memory ops, `const_copy`, `taint_widen`, `get_origin`, `host_*` calls, `@[max_branch_bits]`, `@[max_residual_bits]`) directly to verified `HVGM` v1 bytecode.
+- **TCB fuzzing & cross-platform adversarial CI suites:** Added deterministic TCB fuzzing (`tests/fuzz_tcb_test.hln` covering `verify_hvbc`, `verify_note_hv`, `verify_hvgm`, SSRF IP guard, CTAP2 Ed25519, and `build-guest`), extended `tests/e2e_dual_plane.sh` with E2E 26–34, added `tests/adversarial_macos.sh` (Seatbelt `(target self)`) and `tests/e2e_windows.ps1` (Job Object `ActiveProcessLimit=1`, NTFS junction/ADS/drive-letter blocks, streaming I/O, signed ledger, guest VM), extended `tests/adversarial_sandbox.sh` for FreeBSD Capsicum and macOS dispatch, and wired all suites into `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+
+### Fixed
+- **Target multi-threaded IPC & provenance safety:** Added a Target-side IPC mutex (`pthread_mutex_t` / `SRWLOCK`) around shared-memory IPC round-trips and moved dynamic provenance widening (`hv_set_dynamic_flow` / `hv_clear_dynamic_flow`) into thread-local storage (`_Thread_local` / `__declspec(thread)`) (`runtime/hv_os.c`, `runtime/hv_ipc.hln`, `std/hv.hln`).
+- **DNS-rebinding / SSRF IP guard:** Filtered post-resolution IPs on domain-name `net_allow` targets in `runtime/hv_os.c`, rejecting loopback, RFC 1918, CGNAT, link-local / cloud IMDS, multicast/reserved, IPv6 ULA/link-local, and IPv4-mapped private addresses while continuing to allow explicit IP literals and `localhost`.
+- **`.note.hv` attestation downgrade validation:** Hardened `verify_note_hv` (`runtime/hv_verifier.hln`) to validate flag bounds, reserved bytes, and reject non-zero `ed25519_pubkey` or `ed25519_sig` bytes when `attested == 0` (caught by `tests/fuzz_tcb_test.hln`).
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

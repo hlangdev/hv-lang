@@ -1,0 +1,1288 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Direct compiler from a safe pure/integer subset of HV (.hlv) source files to
+# verified HVGM v1 Guest Security VM bytecode (`hvc build-guest` & `hvc inspect-guest`).
+
+import "std/fs" as fs
+import "std/hex" as hex
+import "std/binary" as binary
+import "std/process" as proc
+import "runtime/hv_types" as hvt
+import "runtime/hv_guest_vm" as gvm
+import "std/hv_sandbox" as sbx
+import "compiler/lexer" as lex
+import "compiler/parser" as par
+
+class GuestFuncSlot
+  name: String
+  pc: U32
+  param_count: Usize
+
+  def initialize(@name: String, @pc: U32, @param_count: Usize)
+  end
+end
+
+class GuestCallFixup
+  pc: U32
+  callee: String
+  line: I64
+
+  def initialize(@pc: U32, @callee: String, @line: I64)
+  end
+end
+
+class GuestLocal
+  name: String
+  reg: U8
+
+  def initialize(@name: String, @reg: U8)
+  end
+end
+
+class GuestCompileResult
+  errors: Array[String]
+  hvgm_bytes: Array[U8]
+  code_count: U32
+  const_size: U32
+  entry_pc: U16
+  mem_pages: U16
+  max_branch_q8: U16
+  max_res_q8: U16
+
+  def initialize()
+    @errors = Array[String].new()
+    @hvgm_bytes = Array[U8].new()
+    @code_count = 0
+    @const_size = 0
+    @entry_pc = 0
+    @mem_pages = 2
+    @max_branch_q8 = 512
+    @max_res_q8 = 0
+  end
+end
+
+def unescape_guest_string(raw: String) -> Array[U8]
+  out = Array[U8].new()
+  p = raw.cstr
+  n = raw.len
+  i: Usize = 0
+  while i < n
+    c = p[i]
+    if c == 92 and i + 1 < n
+      i += 1
+      e = p[i]
+      if e == 110
+        out.push(10)
+      elsif e == 114
+        out.push(13)
+      elsif e == 116
+        out.push(9)
+      elsif e == 92
+        out.push(92)
+      elsif e == 34
+        out.push(34)
+      elsif e == 48
+        out.push(0)
+      else
+        out.push(e)
+      end
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out
+end
+
+def parse_origin_const(name: String) -> I32
+  if name == "trusted" or name == "Origin.trusted"
+    return 0
+  elsif name == "human_attested" or name == "Origin.human_attested"
+    return 1
+  elsif name == "delegated" or name == "Origin.delegated"
+    return 2
+  elsif name == "ai_output" or name == "Origin.ai_output"
+    return 3
+  elsif name == "net_untrusted" or name == "Origin.net_untrusted"
+    return 4
+  end
+  -1
+end
+
+def parse_host_cap_const(name: String) -> I32
+  if name == "fs_read" or name == "HostCap.fs_read" or name == "Cap.fs_read"
+    return gvm.HostCap.fs_read.to_u16.to_i32
+  elsif name == "fs_write" or name == "HostCap.fs_write" or name == "Cap.fs_write"
+    return gvm.HostCap.fs_write.to_u16.to_i32
+  elsif name == "fs_delete" or name == "HostCap.fs_delete" or name == "Cap.fs_delete"
+    return gvm.HostCap.fs_delete.to_u16.to_i32
+  elsif name == "net_dial" or name == "HostCap.net_dial" or name == "Cap.net_dial"
+    return gvm.HostCap.net_dial.to_u16.to_i32
+  elsif name == "net_listen" or name == "HostCap.net_listen" or name == "Cap.net_listen"
+    return gvm.HostCap.net_listen.to_u16.to_i32
+  elsif name == "process_spawn" or name == "HostCap.process_spawn" or name == "Cap.process_spawn"
+    return gvm.HostCap.process_spawn.to_u16.to_i32
+  elsif name == "crypto_sign" or name == "HostCap.crypto_sign" or name == "Cap.crypto_sign"
+    return gvm.HostCap.crypto_sign.to_u16.to_i32
+  elsif name == "env_read" or name == "HostCap.env_read" or name == "Cap.env_read"
+    return gvm.HostCap.env_read.to_u16.to_i32
+  elsif name == "fs_stat" or name == "HostCap.fs_stat"
+    return gvm.HostCap.fs_stat.to_u16.to_i32
+  elsif name == "fs_list_dir" or name == "HostCap.fs_list_dir"
+    return gvm.HostCap.fs_list_dir.to_u16.to_i32
+  elsif name == "opaque_transform" or name == "HostCap.opaque_transform"
+    return gvm.HostCap.opaque_transform.to_u16.to_i32
+  end
+  -1
+end
+
+def parse_int_lit_i64(s: String) -> I64
+  p = s.cstr
+  n = s.len
+  if n == 0
+    return 0
+  end
+  neg = false
+  i: Usize = 0
+  if p[0] == 45
+    neg = true
+    i = 1
+  end
+  val: U64 = 0
+  if i + 2 <= n and p[i] == 48 and (p[i + 1] == 120 or p[i + 1] == 88)
+    i += 2
+    while i < n
+      c = p[i]
+      if c == 95
+        i += 1
+      elsif (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        d: U64 = 0
+        if c >= 48 and c <= 57
+          d = (c - 48).to_u64
+        elsif c >= 97 and c <= 102
+          d = (c - 97 + 10).to_u64
+        else
+          d = (c - 65 + 10).to_u64
+        end
+        val = (val << 4) | d
+        i += 1
+      else
+        break
+      end
+    end
+  elsif i + 2 <= n and p[i] == 48 and (p[i + 1] == 98 or p[i + 1] == 66)
+    i += 2
+    while i < n
+      c = p[i]
+      if c == 95
+        i += 1
+      elsif c == 48 or c == 49
+        val = (val << 1) | (c - 48).to_u64
+        i += 1
+      else
+        break
+      end
+    end
+  else
+    while i < n
+      c = p[i]
+      if c == 95
+        i += 1
+      elsif c >= 48 and c <= 57
+        val = val * 10 + (c - 48).to_u64
+        i += 1
+      else
+        break
+      end
+    end
+  end
+  if neg
+    return 0 - val.to_i64
+  end
+  val.to_i64
+end
+
+class ExprCursor
+  toks: Array[lex.Tok]
+  pos: Usize
+  line: I64
+
+  def initialize(@toks: Array[lex.Tok], @line: I64)
+    @pos = 0
+  end
+
+  def at_eof() -> Bool
+    @pos >= @toks.len or @toks[@pos].kind == lex.TokKind.eof
+  end
+
+  def peek() -> lex.Tok
+    if @pos >= @toks.len
+      return lex.Tok.new(lex.TokKind.eof, "", @line, 1, 0, 0)
+    end
+    @toks[@pos]
+  end
+
+  def peek_next() -> lex.Tok
+    if @pos + 1 >= @toks.len
+      return lex.Tok.new(lex.TokKind.eof, "", @line, 1, 0, 0)
+    end
+    @toks[@pos + 1]
+  end
+
+  def next_tok() -> lex.Tok
+    t = self.peek()
+    if @pos < @toks.len
+      @pos += 1
+    end
+    t
+  end
+
+  def skip_newlines() -> Void
+    while !self.at_eof() and self.peek().kind == lex.TokKind.newline
+      @pos += 1
+    end
+  end
+end
+
+class GuestCompiler
+  prog: par.HvProgram
+  builder: sbx.HvgmBuilder
+  errors: Array[String]
+  funcs: Array[GuestFuncSlot]
+  fixups: Array[GuestCallFixup]
+  locals: Array[GuestLocal]
+  next_local_reg: U8
+  cur_func_is_entry: Bool
+  mem_pages: U16
+
+  def initialize(@prog: par.HvProgram, @mem_pages: U16, max_branch_q8: U16, max_res_q8: U16)
+    @builder = sbx.HvgmBuilder.new(mem_pages, max_branch_q8, max_res_q8)
+    @errors = Array[String].new()
+    @funcs = Array[GuestFuncSlot].new()
+    @fixups = Array[GuestCallFixup].new()
+    @locals = Array[GuestLocal].new()
+    @next_local_reg = 7
+    @cur_func_is_entry = false
+  end
+
+  def add_err(line: I64, msg: String) -> Void
+    @errors.push("line #{line}: #{msg}")
+  end
+
+  def emit_load_imm(dst: U8, val: I64) -> Void
+    if val >= 0 and val <= 65535
+      _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, dst, val.to_u16))
+    elsif val >= -32768 and val < 0
+      _ = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.load_i16, dst, val.to_i32))
+    else
+      u = val.to_u64
+      w3 = ((u >> 48) & 0xFFFF).to_u16
+      w2 = ((u >> 32) & 0xFFFF).to_u16
+      w1 = ((u >> 16) & 0xFFFF).to_u16
+      w0 = (u & 0xFFFF).to_u16
+      if w3 == 0 and w2 == 0
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, dst, w1))
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.shl_or_u16, dst, w0))
+      else
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.load_u16, dst, w3))
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.shl_or_u16, dst, w2))
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.shl_or_u16, dst, w1))
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.shl_or_u16, dst, w0))
+      end
+    end
+  end
+
+  def find_local(name: String) -> I32
+    i: Usize = 0
+    while i < @locals.len
+      if @locals[i].name == name
+        return @locals[i].reg.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def alloc_local(name: String, line: I64) -> U8
+    ex = self.find_local(name)
+    if ex >= 0
+      return ex.to_u8
+    end
+    if @next_local_reg > 22
+      self.add_err(line, "guest function exceeds 16 local variable registers (r7..r22) at '#{name}'")
+      return 22
+    end
+    r = @next_local_reg
+    @next_local_reg += 1
+    @locals.push(GuestLocal.new(name, r))
+    r
+  end
+
+  def find_user_func(name: String) -> par.HvFuncDecl?
+    i: Usize = 0
+    while i < @prog.funcs.len
+      if @prog.funcs[i].name == name
+        return @prog.funcs[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def emit_push_reg(reg: U8, scratch: U8) -> Void
+    self.emit_load_imm(scratch, 8)
+    _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.sub, 31, 31, scratch))
+    _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mem_store_u64, 31, reg, 0))
+  end
+
+  def emit_pop_reg(reg: U8, scratch: U8) -> Void
+    _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mem_load_u64, reg, 31, 0))
+    self.emit_load_imm(scratch, 8)
+    _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.add, 31, 31, scratch))
+  end
+
+  def check_temp(t: U8, line: I64) -> U8
+    if t > 29
+      self.add_err(line, "guest expression nesting exceeds temporary register budget")
+      return 29
+    end
+    t
+  end
+
+  def compile_expr_str(raw: String, dst: U8, temp_base: U8, line: I64) -> Void
+    toks = lex.lex_source(raw)
+    cur = ExprCursor.new(toks, line)
+    cur.skip_newlines()
+    if dst == 0
+      # Never hold intermediate LHS values in r0 because user calls clobber r0.
+      r_out = self.check_temp(temp_base, line)
+      self.compile_or(cur, r_out, r_out + 1)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, 0, r_out, 0))
+    else
+      self.compile_or(cur, dst, temp_base)
+    end
+  end
+
+  def compile_or(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_and(cur, dst, tb)
+    while !cur.at_eof()
+      t = cur.peek()
+      if t.lexeme == "or" or t.lexeme == "||"
+        _ = cur.next_tok()
+        r2 = self.check_temp(tb, cur.line)
+        self.compile_and(cur, r2, r2 + 1)
+        # Logical OR: (dst != 0) | (r2 != 0)
+        z = self.check_temp(tb + 1, cur.line)
+        self.emit_load_imm(z, 0)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, dst, dst, z))
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, r2, r2, z))
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_or, dst, dst, r2))
+      else
+        break
+      end
+    end
+  end
+
+  def compile_and(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_bit_or(cur, dst, tb)
+    while !cur.at_eof()
+      t = cur.peek()
+      if t.lexeme == "and" or t.lexeme == "&&"
+        _ = cur.next_tok()
+        r2 = self.check_temp(tb, cur.line)
+        self.compile_bit_or(cur, r2, r2 + 1)
+        z = self.check_temp(tb + 1, cur.line)
+        self.emit_load_imm(z, 0)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, dst, dst, z))
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, r2, r2, z))
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_and, dst, dst, r2))
+      else
+        break
+      end
+    end
+  end
+
+  def compile_bit_or(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_bit_xor(cur, dst, tb)
+    while !cur.at_eof() and cur.peek().lexeme == "|"
+      _ = cur.next_tok()
+      r2 = self.check_temp(tb, cur.line)
+      self.compile_bit_xor(cur, r2, r2 + 1)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_or, dst, dst, r2))
+    end
+  end
+
+  def compile_bit_xor(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_bit_and(cur, dst, tb)
+    while !cur.at_eof() and cur.peek().lexeme == "^"
+      _ = cur.next_tok()
+      r2 = self.check_temp(tb, cur.line)
+      self.compile_bit_and(cur, r2, r2 + 1)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_xor, dst, dst, r2))
+    end
+  end
+
+  def compile_bit_and(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_cmp(cur, dst, tb)
+    while !cur.at_eof() and cur.peek().lexeme == "&"
+      _ = cur.next_tok()
+      r2 = self.check_temp(tb, cur.line)
+      self.compile_cmp(cur, r2, r2 + 1)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_and, dst, dst, r2))
+    end
+  end
+
+  def compile_cmp(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_shift(cur, dst, tb)
+    while !cur.at_eof()
+      op_s = cur.peek().lexeme
+      op = gvm.HvgmOp.nop
+      if op_s == "=="
+        op = gvm.HvgmOp.cmp_eq
+      elsif op_s == "!="
+        op = gvm.HvgmOp.cmp_ne
+      elsif op_s == "<"
+        op = gvm.HvgmOp.cmp_lt
+      elsif op_s == "<="
+        op = gvm.HvgmOp.cmp_le
+      elsif op_s == ">"
+        op = gvm.HvgmOp.cmp_gt
+      elsif op_s == ">="
+        op = gvm.HvgmOp.cmp_ge
+      else
+        break
+      end
+      _ = cur.next_tok()
+      r2 = self.check_temp(tb, cur.line)
+      self.compile_shift(cur, r2, r2 + 1)
+      _ = @builder.emit(gvm.encode_rrr(op, dst, dst, r2))
+    end
+  end
+
+  def compile_shift(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_add(cur, dst, tb)
+    while !cur.at_eof()
+      t0 = cur.peek()
+      t1 = cur.peek_next()
+      if t0.kind == lex.TokKind.lt and t1.kind == lex.TokKind.lt
+        _ = cur.next_tok()
+        _ = cur.next_tok()
+        r2 = self.check_temp(tb, cur.line)
+        self.compile_add(cur, r2, r2 + 1)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.shl, dst, dst, r2))
+      elsif t0.kind == lex.TokKind.gt and t1.kind == lex.TokKind.gt
+        _ = cur.next_tok()
+        _ = cur.next_tok()
+        r2 = self.check_temp(tb, cur.line)
+        self.compile_add(cur, r2, r2 + 1)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.shr_u, dst, dst, r2))
+      else
+        break
+      end
+    end
+  end
+
+  def compile_add(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_mul(cur, dst, tb)
+    while !cur.at_eof()
+      op_s = cur.peek().lexeme
+      if op_s == "+" or op_s == "-"
+        _ = cur.next_tok()
+        r2 = self.check_temp(tb, cur.line)
+        self.compile_mul(cur, r2, r2 + 1)
+        if op_s == "+"
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.add, dst, dst, r2))
+        else
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.sub, dst, dst, r2))
+        end
+      else
+        break
+      end
+    end
+  end
+
+  def compile_mul(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    self.compile_unary(cur, dst, tb)
+    while !cur.at_eof()
+      op_s = cur.peek().lexeme
+      if op_s == "*" or op_s == "/" or op_s == "%"
+        _ = cur.next_tok()
+        r2 = self.check_temp(tb, cur.line)
+        self.compile_unary(cur, r2, r2 + 1)
+        if op_s == "*"
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mul, dst, dst, r2))
+        elsif op_s == "/"
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.div_s, dst, dst, r2))
+        else
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mod_s, dst, dst, r2))
+        end
+      else
+        break
+      end
+    end
+  end
+
+  def compile_unary(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    t = cur.peek()
+    if t.lexeme == "-"
+      _ = cur.next_tok()
+      r2 = self.check_temp(tb, cur.line)
+      self.compile_unary(cur, r2, r2 + 1)
+      self.emit_load_imm(dst, 0)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.sub, dst, dst, r2))
+      return
+    elsif t.lexeme == "!" or t.lexeme == "not"
+      _ = cur.next_tok()
+      self.compile_unary(cur, dst, tb)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.log_not, dst, dst, 0))
+      return
+    elsif t.lexeme == "~"
+      _ = cur.next_tok()
+      self.compile_unary(cur, dst, tb)
+      m1 = self.check_temp(tb, cur.line)
+      self.emit_load_imm(m1, -1)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_xor, dst, dst, m1))
+      return
+    end
+    self.compile_primary(cur, dst, tb)
+  end
+
+  def parse_dotted_name(cur: ExprCursor, first: String) -> String
+    full = first
+    while !cur.at_eof() and cur.peek().kind == lex.TokKind.dot
+      _ = cur.next_tok()
+      nxt = cur.next_tok()
+      full = "#{full}.#{nxt.lexeme}"
+    end
+    full
+  end
+
+  def compile_host_call_helper(cap_id: U16, cur: ExprCursor, dst: U8, tb: U8, expect_args: Usize) -> Void
+    # Evaluate up to 4 args into temporaries, then move into r1..r4 before host_call.
+    if expect_args > 4
+      self.add_err(cur.line, "internal: host_call max 4 register args")
+      return
+    end
+    arg_regs = Array[U8].new()
+    ai: Usize = 0
+    while ai < expect_args
+      if ai > 0 and cur.peek().kind == lex.TokKind.comma
+        _ = cur.next_tok()
+      end
+      tr = self.check_temp(tb + ai.to_u8, cur.line)
+      self.compile_or(cur, tr, tr + 1)
+      arg_regs.push(tr)
+      ai += 1
+    end
+    if cur.peek().kind == lex.TokKind.rparen
+      _ = cur.next_tok()
+    end
+    # Zero unused r1..r4 slots, then move evaluated args into r1..r4.
+    mi: Usize = 0
+    while mi < 4
+      reg_idx = (1 + mi).to_u8
+      if mi < arg_regs.len
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, reg_idx, arg_regs[mi], 0))
+      else
+        self.emit_load_imm(reg_idx, 0)
+      end
+      mi += 1
+    end
+    _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.host_call, dst, cap_id))
+  end
+
+  def compile_call(name: String, cur: ExprCursor, dst: U8, tb: U8) -> Void
+    # Consume '(' already confirmed by caller.
+    _ = cur.next_tok()
+    if name == "mem_load_u8"
+      r_a = self.check_temp(tb, cur.line)
+      self.compile_or(cur, r_a, r_a + 1)
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mem_load_u8, dst, r_a, 0))
+      return
+    elsif name == "mem_load_u64"
+      r_a = self.check_temp(tb, cur.line)
+      self.compile_or(cur, r_a, r_a + 1)
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mem_load_u64, dst, r_a, 0))
+      return
+    elsif name == "mem_store_u8"
+      r_a = self.check_temp(tb, cur.line)
+      self.compile_or(cur, r_a, r_a + 1)
+      if cur.peek().kind == lex.TokKind.comma
+        _ = cur.next_tok()
+      end
+      r_v = self.check_temp(tb + 1, cur.line)
+      self.compile_or(cur, r_v, r_v + 1)
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mem_store_u8, r_a, r_v, 0))
+      self.emit_load_imm(dst, 0)
+      return
+    elsif name == "mem_store_u64"
+      r_a = self.check_temp(tb, cur.line)
+      self.compile_or(cur, r_a, r_a + 1)
+      if cur.peek().kind == lex.TokKind.comma
+        _ = cur.next_tok()
+      end
+      r_v = self.check_temp(tb + 1, cur.line)
+      self.compile_or(cur, r_v, r_v + 1)
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mem_store_u64, r_a, r_v, 0))
+      self.emit_load_imm(dst, 0)
+      return
+    elsif name == "const_copy"
+      r_dst_addr = self.check_temp(tb, cur.line)
+      self.compile_or(cur, r_dst_addr, r_dst_addr + 1)
+      if cur.peek().kind == lex.TokKind.comma
+        _ = cur.next_tok()
+      end
+      st = cur.next_tok()
+      if st.kind != lex.TokKind.string_lit
+        self.add_err(cur.line, "const_copy(dst_addr, \"...\") requires a string literal as second argument")
+      else
+        coff = @builder.add_const_str(st.lexeme)
+        r_off = self.check_temp(tb + 1, cur.line)
+        r_len = self.check_temp(tb + 2, cur.line)
+        self.emit_load_imm(r_off, coff.to_i64)
+        self.emit_load_imm(r_len, st.lexeme.len.to_i64)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.const_copy, r_dst_addr, r_off, r_len))
+        self.emit_load_imm(dst, st.lexeme.len.to_i64)
+      end
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      return
+    elsif name == "taint_widen"
+      self.compile_or(cur, dst, tb)
+      if cur.peek().kind == lex.TokKind.comma
+        _ = cur.next_tok()
+      end
+      ot = cur.next_tok()
+      oval: I32 = -1
+      if ot.kind == lex.TokKind.int_lit
+        oval = parse_int_lit_i64(ot.lexeme).to_i32
+      else
+        oname = self.parse_dotted_name(cur, ot.lexeme)
+        oval = parse_origin_const(oname)
+      end
+      if oval < 0 or oval > 4
+        self.add_err(cur.line, "taint_widen requires Origin (0..4 or Origin.*)")
+      else
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.taint_widen, dst, oval.to_u16))
+      end
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      return
+    elsif name == "get_origin"
+      r_a = self.check_temp(tb, cur.line)
+      self.compile_or(cur, r_a, r_a + 1)
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.get_origin, dst, r_a, 0))
+      return
+    elsif name == "host_call"
+      ct = cur.next_tok()
+      cap_v: I32 = -1
+      if ct.kind == lex.TokKind.int_lit
+        cap_v = parse_int_lit_i64(ct.lexeme).to_i32
+      else
+        cname = self.parse_dotted_name(cur, ct.lexeme)
+        cap_v = parse_host_cap_const(cname)
+      end
+      if cap_v < 0 or !gvm.is_valid_host_cap(cap_v.to_u16)
+        self.add_err(cur.line, "host_call: invalid HostCap '#{ct.lexeme}'")
+        return
+      end
+      if cur.peek().kind == lex.TokKind.comma
+        _ = cur.next_tok()
+      end
+      self.compile_host_call_helper(cap_v.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_fs_read"
+      self.compile_host_call_helper(gvm.HostCap.fs_read.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_fs_write"
+      self.compile_host_call_helper(gvm.HostCap.fs_write.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_fs_delete"
+      self.compile_host_call_helper(gvm.HostCap.fs_delete.to_u16, cur, dst, tb, 2)
+      return
+    elsif name == "host_fs_stat"
+      self.compile_host_call_helper(gvm.HostCap.fs_stat.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_fs_list_dir"
+      self.compile_host_call_helper(gvm.HostCap.fs_list_dir.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_net_dial"
+      self.compile_host_call_helper(gvm.HostCap.net_dial.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_env_get"
+      self.compile_host_call_helper(gvm.HostCap.env_read.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_crypto_sign"
+      self.compile_host_call_helper(gvm.HostCap.crypto_sign.to_u16, cur, dst, tb, 4)
+      return
+    elsif name == "host_opaque"
+      self.compile_host_call_helper(gvm.HostCap.opaque_transform.to_u16, cur, dst, tb, 4)
+      return
+    end
+
+    # User-defined function call within the same guest .hlv module.
+    uf = self.find_user_func(name)
+    if uf == nil
+      self.add_err(cur.line, "unknown guest function or builtin '#{name}'")
+      return
+    end
+    # Evaluate arguments into temporaries first.
+    arg_regs = Array[U8].new()
+    if cur.peek().kind != lex.TokKind.rparen
+      while !cur.at_eof()
+        if arg_regs.len >= 6
+          self.add_err(cur.line, "guest function call '#{name}' exceeds 6 arguments")
+          break
+        end
+        tr = self.check_temp(tb + arg_regs.len.to_u8, cur.line)
+        self.compile_or(cur, tr, tr + 1)
+        arg_regs.push(tr)
+        if cur.peek().kind == lex.TokKind.comma
+          _ = cur.next_tok()
+        else
+          break
+        end
+      end
+    end
+    if cur.peek().kind == lex.TokKind.rparen
+      _ = cur.next_tok()
+    end
+    if arg_regs.len != uf.params.len
+      self.add_err(cur.line, "call to '#{name}': expected #{uf.params.len} arg(s), got #{arg_regs.len}")
+      return
+    end
+
+    # Spill active caller locals (r7..<next_local_reg) and live temporaries (r23..<tb, skipping dst)
+    # onto the linear-memory stack via r31 so callees cannot clobber in-flight subexpressions.
+    sp_scratch: U8 = 30
+    saved_n = @locals.len
+    si: Usize = 0
+    while si < saved_n
+      self.emit_push_reg(@locals[si].reg, sp_scratch)
+      si += 1
+    end
+    saved_temps = Array[U8].new()
+    tr_save: U8 = 23
+    while tr_save < tb
+      if tr_save != dst
+        self.emit_push_reg(tr_save, sp_scratch)
+        saved_temps.push(tr_save)
+      end
+      tr_save += 1
+    end
+    # Move evaluated arguments into r1..rN.
+    ai: Usize = 0
+    while ai < arg_regs.len
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, (1 + ai).to_u8, arg_regs[ai], 0))
+      ai += 1
+    end
+    # Emit placeholder call patched after all functions are laid out.
+    cpc = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.call, 0, 0))
+    @fixups.push(GuestCallFixup.new(cpc, name, cur.line))
+    # Restore live temporaries and caller locals in reverse order.
+    ti = saved_temps.len
+    while ti > 0
+      ti -= 1
+      self.emit_pop_reg(saved_temps[ti], sp_scratch)
+    end
+    ri = saved_n
+    while ri > 0
+      ri -= 1
+      self.emit_pop_reg(@locals[ri].reg, sp_scratch)
+    end
+    if dst != 0
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, dst, 0, 0))
+    end
+  end
+
+  def compile_primary(cur: ExprCursor, dst: U8, tb: U8) -> Void
+    t = cur.peek()
+    if t.kind == lex.TokKind.lparen
+      _ = cur.next_tok()
+      self.compile_or(cur, dst, tb)
+      if cur.peek().kind == lex.TokKind.rparen
+        _ = cur.next_tok()
+      end
+      return
+    elsif t.kind == lex.TokKind.int_lit
+      _ = cur.next_tok()
+      self.emit_load_imm(dst, parse_int_lit_i64(t.lexeme))
+      return
+    elsif t.kind == lex.TokKind.ident or t.kind == lex.TokKind.type_ident
+      _ = cur.next_tok()
+      if t.lexeme == "true"
+        self.emit_load_imm(dst, 1)
+        return
+      elsif t.lexeme == "false"
+        self.emit_load_imm(dst, 0)
+        return
+      end
+      full_name = self.parse_dotted_name(cur, t.lexeme)
+      if cur.peek().kind == lex.TokKind.lparen
+        self.compile_call(full_name, cur, dst, tb)
+        return
+      end
+      ov = parse_origin_const(full_name)
+      if ov >= 0
+        self.emit_load_imm(dst, ov.to_i64)
+        return
+      end
+      cv = parse_host_cap_const(full_name)
+      if cv >= 0
+        self.emit_load_imm(dst, cv.to_i64)
+        return
+      end
+      lreg = self.find_local(full_name)
+      if lreg < 0
+        self.add_err(cur.line, "undefined variable '#{full_name}' in guest function")
+        self.emit_load_imm(dst, 0)
+        return
+      end
+      if dst != lreg.to_u8
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, dst, lreg.to_u8, 0))
+      end
+      return
+    end
+    self.add_err(cur.line, "unsupported expression token '#{t.lexeme}' in guest .hlv subset")
+    _ = cur.next_tok()
+    self.emit_load_imm(dst, 0)
+  end
+
+  def emit_func_ret() -> Void
+    if @cur_func_is_entry
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.halt, 0, 0, 0))
+    else
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.ret, 0, 0, 0))
+    end
+  end
+
+  def compile_stmts(stmts: Array[par.FlowStmt], want_tail_r0: Bool) -> Bool
+    returned = false
+    i: Usize = 0
+    while i < stmts.len
+      st = stmts[i]
+      is_last = (i + 1 == stmts.len)
+      if st.kind == par.FlowStmtKind.assign_stmt
+        lreg = self.alloc_local(st.target_var, st.line)
+        if st.is_compound_assign
+          self.compile_expr_str(st.rhs_raw, 23, 24, st.line)
+          if st.compound_op == "+="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.add, lreg, lreg, 23))
+          elsif st.compound_op == "-="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.sub, lreg, lreg, 23))
+          elsif st.compound_op == "*="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mul, lreg, lreg, 23))
+          elsif st.compound_op == "/="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.div_s, lreg, lreg, 23))
+          elsif st.compound_op == "%="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mod_s, lreg, lreg, 23))
+          end
+        else
+          self.compile_expr_str(st.rhs_raw, lreg, 23, st.line)
+        end
+        if is_last and want_tail_r0
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, 0, lreg, 0))
+        end
+      elsif st.kind == par.FlowStmtKind.return_stmt
+        if st.rhs_raw.len > 0
+          self.compile_expr_str(st.rhs_raw, 0, 23, st.line)
+        else
+          self.emit_load_imm(0, 0)
+        end
+        self.emit_func_ret()
+        returned = true
+      elsif st.kind == par.FlowStmtKind.expr_stmt
+        if is_last and want_tail_r0
+          self.compile_expr_str(st.rhs_raw, 0, 23, st.line)
+        else
+          self.compile_expr_str(st.rhs_raw, 23, 24, st.line)
+        end
+      elsif st.kind == par.FlowStmtKind.if_stmt or st.kind == par.FlowStmtKind.unless_stmt
+        self.compile_expr_str(st.cond_raw, 23, 24, st.line)
+        j_op = gvm.HvgmOp.jz
+        if st.kind == par.FlowStmtKind.unless_stmt
+          j_op = gvm.HvgmOp.jnz
+        end
+        j_pc = @builder.emit(gvm.encode_rs16(j_op, 23, 0))
+        _ = self.compile_stmts(st.body, is_last and want_tail_r0)
+        if st.else_body.len > 0
+          jmp_end = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jmp, 0, 0))
+          else_pc = @builder.current_pc()
+          @builder.patch(j_pc, gvm.encode_rs16(j_op, 23, (else_pc.to_i64 - j_pc.to_i64).to_i32))
+          _ = self.compile_stmts(st.else_body, is_last and want_tail_r0)
+          end_pc = @builder.current_pc()
+          @builder.patch(jmp_end, gvm.encode_rs16(gvm.HvgmOp.jmp, 0, (end_pc.to_i64 - jmp_end.to_i64).to_i32))
+        else
+          end_pc = @builder.current_pc()
+          @builder.patch(j_pc, gvm.encode_rs16(j_op, 23, (end_pc.to_i64 - j_pc.to_i64).to_i32))
+        end
+      elsif st.kind == par.FlowStmtKind.while_stmt
+        loop_pc = @builder.current_pc()
+        self.compile_expr_str(st.cond_raw, 23, 24, st.line)
+        jz_exit = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jz, 23, 0))
+        _ = self.compile_stmts(st.body, false)
+        back_pc = @builder.current_pc()
+        _ = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jmp, 0, (loop_pc.to_i64 - back_pc.to_i64).to_i32))
+        after_pc = @builder.current_pc()
+        @builder.patch(jz_exit, gvm.encode_rs16(gvm.HvgmOp.jz, 23, (after_pc.to_i64 - jz_exit.to_i64).to_i32))
+      elsif st.kind == par.FlowStmtKind.match_stmt
+        scr_reg: U8 = 23
+        self.compile_expr_str(st.scrutinee_raw, scr_reg, 24, st.line)
+        out_reg: U8 = 0
+        assign_target = (st.target_var.len > 0)
+        if assign_target
+          out_reg = self.alloc_local(st.target_var, st.line)
+        end
+        end_jmps = Array[U32].new()
+        ai: Usize = 0
+        while ai < st.arms.len
+          arm = st.arms[ai]
+          if arm.is_else
+            _ = self.compile_stmts(arm.body, assign_target or (is_last and want_tail_r0))
+            if assign_target and out_reg != 0
+              _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, out_reg, 0, 0))
+            end
+          else
+            self.compile_expr_str(arm.pattern_raw, 24, 25, arm.line)
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_eq, 24, scr_reg, 24))
+            jz_next = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jz, 24, 0))
+            _ = self.compile_stmts(arm.body, assign_target or (is_last and want_tail_r0))
+            if assign_target and out_reg != 0
+              _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, out_reg, 0, 0))
+            end
+            ej = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jmp, 0, 0))
+            end_jmps.push(ej)
+            nxt_pc = @builder.current_pc()
+            @builder.patch(jz_next, gvm.encode_rs16(gvm.HvgmOp.jz, 24, (nxt_pc.to_i64 - jz_next.to_i64).to_i32))
+          end
+          ai += 1
+        end
+        mend_pc = @builder.current_pc()
+        ei: Usize = 0
+        while ei < end_jmps.len
+          jp = end_jmps[ei]
+          @builder.patch(jp, gvm.encode_rs16(gvm.HvgmOp.jmp, 0, (mend_pc.to_i64 - jp.to_i64).to_i32))
+          ei += 1
+        end
+      else
+        self.add_err(st.line, "statement kind not supported in guest HVGM subset (with_intent/for/arena belong in the Target host)")
+      end
+      i += 1
+    end
+    returned
+  end
+
+  def compile_func(fn_decl: par.HvFuncDecl, is_entry: Bool) -> Void
+    @locals = Array[GuestLocal].new()
+    @next_local_reg = 7
+    @cur_func_is_entry = is_entry
+    fpc = @builder.current_pc()
+    @funcs.push(GuestFuncSlot.new(fn_decl.name, fpc, fn_decl.params.len))
+    if is_entry
+      @builder.set_entry(fpc.to_u16)
+      # Initialize guest linear-memory stack pointer r31 = mem_pages * 4096.
+      self.emit_load_imm(31, @mem_pages.to_i64 * 4096)
+    end
+    # Copy parameters from r1..rN into local registers r7..
+    if fn_decl.params.len > 6
+      self.add_err(fn_decl.line, "guest function '#{fn_decl.name}' exceeds 6 parameters")
+      return
+    end
+    pi: Usize = 0
+    while pi < fn_decl.params.len
+      lr = self.alloc_local(fn_decl.params[pi].name, fn_decl.params[pi].line)
+      _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, lr, (1 + pi).to_u8, 0))
+      # If parameter carries a provenance annotation (e.g. I64~ai_output), apply taint_widen on entry.
+      if fn_decl.params[pi].has_origin and fn_decl.params[pi].origin.to_u8 > 0
+        _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.taint_widen, lr, fn_decl.params[pi].origin.to_u8.to_u16))
+      end
+      pi += 1
+    end
+    ended = self.compile_stmts(fn_decl.body, true)
+    if !ended
+      self.emit_func_ret()
+    end
+  end
+
+  def patch_call_fixups() -> Void
+    fi: Usize = 0
+    while fi < @fixups.len
+      fx = @fixups[fi]
+      target_pc: I64 = -1
+      si: Usize = 0
+      while si < @funcs.len
+        if @funcs[si].name == fx.callee
+          target_pc = @funcs[si].pc.to_i64
+          break
+        end
+        si += 1
+      end
+      if target_pc < 0
+        self.add_err(fx.line, "unresolved guest function '#{fx.callee}'")
+      else
+        rel = target_pc - fx.pc.to_i64
+        @builder.patch(fx.pc, gvm.encode_rs16(gvm.HvgmOp.call, 0, rel.to_i32))
+      end
+      fi += 1
+    end
+  end
+
+  def compile(entry_name: String) -> GuestCompileResult
+    out = GuestCompileResult.new()
+    if @prog.externs.len > 0
+      self.add_err(@prog.externs[0].line, "extern \"C\" declarations are forbidden inside HVGM guest modules")
+    end
+    entry_idx: I64 = -1
+    i: Usize = 0
+    while i < @prog.funcs.len
+      if @prog.funcs[i].name == entry_name
+        entry_idx = i.to_i64
+        break
+      end
+      i += 1
+    end
+    if entry_idx < 0
+      self.add_err(0, "guest entry function '#{entry_name}' not found")
+      out.errors = @errors
+      return out
+    end
+
+    # Compile entry function first so entry_pc == 0, then all helpers.
+    self.compile_func(@prog.funcs[entry_idx.to_usize], true)
+    j: Usize = 0
+    while j < @prog.funcs.len
+      if j.to_i64 != entry_idx
+        self.compile_func(@prog.funcs[j], false)
+      end
+      j += 1
+    end
+    self.patch_call_fixups()
+
+    if @errors.len > 0
+      out.errors = @errors
+      return out
+    end
+
+    img = @builder.finalize()
+    layout = gvm.HvgmLayout.zero()
+    verr = gvm.verify_hvgm(img.as_slice, &layout)
+    if verr != gvm.VmVerifyErr.ok
+      self.add_err(0, "internal HVGM verification failed (#{sbx.verify_err_name(verr)})")
+      out.errors = @errors
+      return out
+    end
+    out.hvgm_bytes = img
+    out.code_count = layout.header.code_count
+    out.const_size = layout.header.const_size
+    out.entry_pc = layout.header.entry_pc
+    out.mem_pages = layout.header.mem_pages
+    out.max_branch_q8 = layout.header.max_branch_q8
+    out.max_res_q8 = layout.header.max_res_q8
+    out
+  end
+end
+
+def compile_guest_source(
+  src: String,
+  entry_name: String,
+  mem_pages: U16,
+  override_branch_bits: I64,
+  override_res_bits: I64
+) -> GuestCompileResult
+  out = GuestCompileResult.new()
+  prog = par.parse_source(src)
+  if prog.errors.len > 0
+    out.errors = prog.errors
+    return out
+  end
+  # Derive default provenance caps from entry function attributes if present.
+  mb_q8: U16 = 512
+  mr_q8: U16 = 0
+  fi: Usize = 0
+  while fi < prog.funcs.len
+    if prog.funcs[fi].name == entry_name
+      if prog.funcs[fi].has_max_branch
+        raw_b = prog.funcs[fi].max_branch_bits.to_u32 * 256
+        if raw_b >= 0xFFFF
+          mb_q8 = 0xFFFF
+        else
+          mb_q8 = raw_b.to_u16
+        end
+      end
+      if prog.funcs[fi].has_max_residual
+        raw_r = prog.funcs[fi].max_residual_bits.to_u32 * 256
+        if raw_r >= 0xFFFF
+          mr_q8 = 0xFFFF
+        else
+          mr_q8 = raw_r.to_u16
+        end
+      end
+      break
+    end
+    fi += 1
+  end
+  if override_branch_bits >= 0
+    rb = override_branch_bits.to_u32 * 256
+    if rb >= 0xFFFF
+      mb_q8 = 0xFFFF
+    else
+      mb_q8 = rb.to_u16
+    end
+  end
+  if override_res_bits >= 0
+    rr = override_res_bits.to_u32 * 256
+    if rr >= 0xFFFF
+      mr_q8 = 0xFFFF
+    else
+      mr_q8 = rr.to_u16
+    end
+  end
+  pages = mem_pages
+  if pages == 0
+    pages = 2
+  elsif pages > 16
+    pages = 16
+  end
+  gc = GuestCompiler.new(prog, pages, mb_q8, mr_q8)
+  gc.compile(entry_name)
+end
+
+def hvgm_op_name(op: U8) -> String
+  if op == gvm.HvgmOp.nop.to_u8
+    return "nop"
+  elsif op == gvm.HvgmOp.mov.to_u8
+    return "mov"
+  elsif op == gvm.HvgmOp.load_i16.to_u8
+    return "load_i16"
+  elsif op == gvm.HvgmOp.load_u16.to_u8
+    return "load_u16"
+  elsif op == gvm.HvgmOp.shl_or_u16.to_u8
+    return "shl_or_u16"
+  elsif op == gvm.HvgmOp.const_copy.to_u8
+    return "const_copy"
+  elsif op == gvm.HvgmOp.add.to_u8
+    return "add"
+  elsif op == gvm.HvgmOp.sub.to_u8
+    return "sub"
+  elsif op == gvm.HvgmOp.mul.to_u8
+    return "mul"
+  elsif op == gvm.HvgmOp.div_s.to_u8
+    return "div_s"
+  elsif op == gvm.HvgmOp.mod_s.to_u8
+    return "mod_s"
+  elsif op == gvm.HvgmOp.bit_and.to_u8
+    return "bit_and"
+  elsif op == gvm.HvgmOp.bit_or.to_u8
+    return "bit_or"
+  elsif op == gvm.HvgmOp.bit_xor.to_u8
+    return "bit_xor"
+  elsif op == gvm.HvgmOp.shl.to_u8
+    return "shl"
+  elsif op == gvm.HvgmOp.shr_u.to_u8
+    return "shr_u"
+  elsif op == gvm.HvgmOp.cmp_lt.to_u8
+    return "cmp_lt"
+  elsif op == gvm.HvgmOp.cmp_le.to_u8
+    return "cmp_le"
+  elsif op == gvm.HvgmOp.cmp_gt.to_u8
+    return "cmp_gt"
+  elsif op == gvm.HvgmOp.cmp_ge.to_u8
+    return "cmp_ge"
+  elsif op == gvm.HvgmOp.cmp_eq.to_u8
+    return "cmp_eq"
+  elsif op == gvm.HvgmOp.cmp_ne.to_u8
+    return "cmp_ne"
+  elsif op == gvm.HvgmOp.log_not.to_u8
+    return "log_not"
+  elsif op == gvm.HvgmOp.mem_load_u8.to_u8
+    return "mem_load_u8"
+  elsif op == gvm.HvgmOp.mem_store_u8.to_u8
+    return "mem_store_u8"
+  elsif op == gvm.HvgmOp.mem_load_u64.to_u8
+    return "mem_load_u64"
+  elsif op == gvm.HvgmOp.mem_store_u64.to_u8
+    return "mem_store_u64"
+  elsif op == gvm.HvgmOp.jmp.to_u8
+    return "jmp"
+  elsif op == gvm.HvgmOp.jz.to_u8
+    return "jz"
+  elsif op == gvm.HvgmOp.jnz.to_u8
+    return "jnz"
+  elsif op == gvm.HvgmOp.call.to_u8
+    return "call"
+  elsif op == gvm.HvgmOp.ret.to_u8
+    return "ret"
+  elsif op == gvm.HvgmOp.taint_widen.to_u8
+    return "taint_widen"
+  elsif op == gvm.HvgmOp.get_origin.to_u8
+    return "get_origin"
+  elsif op == gvm.HvgmOp.host_call.to_u8
+    return "host_call"
+  elsif op == gvm.HvgmOp.halt.to_u8
+    return "halt"
+  end
+  "op(0x#{op})"
+end
+
+def inspect_guest_file(path: String) -> I32
+  r = fs.read_bytes(path)
+  raw = Array[U8].new()
+  match r
+  when .err(msg)
+    proc.eputs("hvc inspect-guest: failed to read '#{path}': #{msg}")
+    return 1
+  when .ok(bytes)
+    raw = bytes
+  end
+  layout = gvm.HvgmLayout.zero()
+  verr = gvm.verify_hvgm(raw.as_slice, &layout)
+  if verr != gvm.VmVerifyErr.ok
+    proc.eputs("hvc inspect-guest: HVGM verification FAILED (#{sbx.verify_err_name(verr)})")
+    return 126
+  end
+  puts("=== HVGM v#{layout.header.version} (#{path}, VERIFIED OK) ===")
+  puts("  code_count    : #{layout.header.code_count} instructions")
+  puts("  const_size    : #{layout.header.const_size} bytes")
+  puts("  mem_pages     : #{layout.header.mem_pages} (#{layout.header.mem_pages.to_u32 * 4096} bytes)")
+  puts("  entry_pc      : #{layout.header.entry_pc}")
+  puts("  max_branch_q8 : #{layout.header.max_branch_q8}")
+  puts("  max_res_q8    : #{layout.header.max_res_q8}")
+  puts("  blake3_prefix : #{layout.header.blake3_prefix}")
+  pc: Usize = 0
+  while pc < layout.header.code_count.to_usize
+    insn = binary.get_u32_le(raw.as_slice, 32 + pc * 4)
+    op = ((insn >> 24) & 0xFF).to_u8
+    dst = ((insn >> 16) & 0xFF).to_u8
+    sa = ((insn >> 8) & 0xFF).to_u8
+    sb = (insn & 0xFF).to_u8
+    imm16 = (insn & 0xFFFF).to_u16
+    nm = hvgm_op_name(op)
+    if op == gvm.HvgmOp.load_i16.to_u8 or op == gvm.HvgmOp.jmp.to_u8 or op == gvm.HvgmOp.jz.to_u8 or op == gvm.HvgmOp.jnz.to_u8 or op == gvm.HvgmOp.call.to_u8
+      puts("  #{pc}: #{nm} r#{dst}, #{gvm.sign_extend_i16(imm16)}")
+    elsif op == gvm.HvgmOp.load_u16.to_u8 or op == gvm.HvgmOp.shl_or_u16.to_u8 or op == gvm.HvgmOp.taint_widen.to_u8 or op == gvm.HvgmOp.host_call.to_u8
+      puts("  #{pc}: #{nm} r#{dst}, #{imm16}")
+    else
+      puts("  #{pc}: #{nm} r#{dst}, r#{sa}, r#{sb}")
+    end
+    pc += 1
+  end
+  0
+end

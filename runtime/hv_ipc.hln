@@ -56,7 +56,74 @@ extern "C" def hv_os_env_get(name: Ptr[U8], out_buf: Ptr[U8], max_len: U32) -> I
 extern "C" def hv_os_spawn_exec(prog: Ptr[U8], arg1: Ptr[U8]) -> I32 = "hv_os_spawn_exec"
 extern "C" def hv_os_random_bytes(out_buf: Ptr[U8], len: U32) -> I32 = "hv_os_random_bytes"
 extern "C" def hv_os_load_broker_key(out_seed: Ptr[U8]) -> I32 = "hv_os_load_broker_key"
+extern "C" def hv_os_ipc_lock() -> Void = "hv_os_ipc_lock"
+extern "C" def hv_os_ipc_unlock() -> Void = "hv_os_ipc_unlock"
+extern "C" def hv_os_dyn_flow_set(orig: U8, pc_q8: U16, res_q8: U16) -> Void = "hv_os_dyn_flow_set"
+extern "C" def hv_os_dyn_flow_clear() -> Void = "hv_os_dyn_flow_clear"
+extern "C" def hv_os_dyn_flow_origin() -> U8 = "hv_os_dyn_flow_origin"
+extern "C" def hv_os_dyn_flow_pc_q8() -> U16 = "hv_os_dyn_flow_pc_q8"
+extern "C" def hv_os_dyn_flow_res_q8() -> U16 = "hv_os_dyn_flow_res_q8"
+extern "C" def hv_os_get_trust_pubkey(out_pk: Ptr[U8]) -> I32 = "hv_os_get_trust_pubkey"
+extern "C" def hv_os_check_resolved_ip_allowed(host: Ptr[U8], resolved_ip: Ptr[U8]) -> I32 = "hv_os_check_resolved_ip_allowed"
 extern "C" def hv_os_ledger_write(entries_ptr: Ptr[U8], byte_len: U32) -> I32 = "hv_os_ledger_write"
+extern "C" def hv_os_ledger_has_sig() -> I32 = "hv_os_ledger_has_sig"
+extern "C" def hv_os_ledger_sig_write(buf: Ptr[U8], byte_len: U32) -> I32 = "hv_os_ledger_sig_write"
+extern "C" def hv_os_open_read_scoped(dir_fd: I32, prefix: Ptr[U8], full_path: Ptr[U8], out_size: Ptr[U64]) -> I32 = "hv_os_open_read_scoped"
+extern "C" def hv_os_open_read_raw_at(dir_fd: I32, rel_path: Ptr[U8], out_size: Ptr[U64]) -> I32 = "hv_os_open_read_raw_at"
+extern "C" def hv_os_read_fd_chunk(sfd: I32, out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_read_fd_chunk"
+extern "C" def hv_os_close_stream_fd(sfd: I32) -> Void = "hv_os_close_stream_fd"
+extern "C" def hv_os_stage_begin(
+  dir_fd: I32,
+  prefix: Ptr[U8],
+  full_path: Ptr[U8],
+  causal_id: U64,
+  out_rel: Ptr[U8],
+  rel_cap: U32,
+  out_stage: Ptr[U8],
+  stage_cap: U32
+) -> I32 = "hv_os_stage_begin"
+extern "C" def hv_os_stage_write_chunk(sfd: I32, data: Ptr[U8], len: U32) -> I32 = "hv_os_stage_write_chunk"
+extern "C" def hv_os_stage_finish(sfd: I32) -> I32 = "hv_os_stage_finish"
+extern "C" def hv_os_stage_abort(dir_fd: I32, sfd: I32, stage_name: Ptr[U8]) -> Void = "hv_os_stage_abort"
+extern "C" def hv_os_net_dial_begin(allow_csv: Ptr[U8], host_port: Ptr[U8]) -> I32 = "hv_os_net_dial_begin"
+extern "C" def hv_os_net_stream_write(slot: I32, data: Ptr[U8], len: U32) -> I32 = "hv_os_net_stream_write"
+extern "C" def hv_os_net_stream_finish_write(slot: I32) -> I32 = "hv_os_net_stream_finish_write"
+extern "C" def hv_os_net_stream_read(slot: I32, out_buf: Ptr[U8], max_len: U32) -> I64 = "hv_os_net_stream_read"
+extern "C" def hv_os_net_stream_close(slot: I32) -> Void = "hv_os_net_stream_close"
+extern "C" def hv_os_spawn_exec_packed(prog: Ptr[U8], packed: Ptr[U8], packed_len: U32) -> I32 = "hv_os_spawn_exec_packed"
+extern "C" def hv_os_load_fido_cred(
+  out_rp_id: Ptr[U8],
+  rp_cap: U32,
+  out_cred_id: Ptr[U8],
+  cred_cap: U32,
+  out_cred_len: Ptr[U32],
+  out_ed25519_pk: Ptr[U8]
+) -> I32 = "hv_os_load_fido_cred"
+extern "C" def hv_os_fido_ctap2_assert(
+  client_hash32: Ptr[U8],
+  rp_id: Ptr[U8],
+  cred_id: Ptr[U8],
+  cred_len: U32,
+  out_auth_data: Ptr[U8],
+  auth_cap: U32,
+  out_auth_len: Ptr[U32],
+  out_sig: Ptr[U8],
+  sig_cap: U32,
+  out_sig_len: Ptr[U32]
+) -> I32 = "hv_os_fido_ctap2_assert"
+extern "C" def hv_os_ctap2_roundtrip_on_fd(
+  fd: I32,
+  client_hash32: Ptr[U8],
+  rp_id: Ptr[U8],
+  cred_id: Ptr[U8],
+  cred_len: U32,
+  out_auth_data: Ptr[U8],
+  auth_cap: U32,
+  out_auth_len: Ptr[U32],
+  out_sig: Ptr[U8],
+  sig_cap: U32,
+  out_sig_len: Ptr[U32]
+) -> I32 = "hv_os_ctap2_roundtrip_on_fd"
 extern "C" def hv_os_broker_has_host() -> I32 = "hv_os_broker_has_host"
 extern "C" def hv_os_broker_host_send(msg_type: U32, data: Ptr[U8], len: U32) -> I32 = "hv_os_broker_host_send"
 extern "C" def hv_os_broker_host_recv(out_msg_type: Ptr[U32], out_buf: Ptr[U8], cap: U32) -> I64 = "hv_os_broker_host_recv"
@@ -93,6 +160,10 @@ enum IpcOp
   net_listen = 18
   fs_stat = 19
   fs_list_dir = 20
+  stream_read_next = 21
+  stream_write_next = 22
+  stream_net_write = 23
+  stream_net_read = 24
 end
 
 # Fixed 48-byte IPC request header over SOCK_SEQPACKET (payload lives in shared-memory SPSC buffer).

@@ -65,12 +65,16 @@ jobs:
       - name: Build hvc and OS runtime shim
         run: make build
 
-      - name: Run unit tests and check examples
+      - name: Run unit, fuzz, adversarial Seatbelt, and hybrid sandbox tests
         run: |
           hlc test -I . tests/hvbc_test.hln build/lib/hv_os.o
           hlc test -I . tests/flow_test.hln
           hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
           hlc test -I . tests/guest_vm_test.hln
+          hlc test -I . tests/fuzz_tcb_test.hln build/lib/hv_os.o
+          chmod +x tests/adversarial_macos.sh tests/hybrid_sandbox_test.sh
+          ./tests/adversarial_macos.sh build/bin/hvc build/lib/hv_os.o
+          ./tests/hybrid_sandbox_test.sh build/bin/hvc hlc
           ./build/bin/hvc check --explain-flow examples/service_guard.hlv
           ./build/bin/hvc build --attest examples/staged_demo.hlv -o build/staged_demo
           ./build/bin/hvc inspect-bc build/staged_demo
@@ -129,6 +133,11 @@ jobs:
           & hlc.exe test -I . tests\runtime_test.hln build\lib\hv_os.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & hlc.exe test -I . tests\guest_vm_test.hln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & hlc.exe test -I . tests\fuzz_tcb_test.hln build\lib\hv_os.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File tests\e2e_windows.ps1 -Hvc build\bin\hvc.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           & .\build\bin\hvc.exe --version

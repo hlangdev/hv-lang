@@ -329,12 +329,27 @@ def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
     i += 1
   end
   att = binary.get_u16_le(note, 10)
+  pflags = binary.get_u16_le(note, 6)
+  ffi_p = binary.get_u16_le(note, 8)
+  rsv = binary.get_u32_le(note, 12)
+  if pflags > 1 or ffi_p > 1 or rsv != 0 or att > 1
+    return hvt.VerifyErr.bad_hash
+  end
   if att == 1
     pubkey = note.slice(80, 112)
     signed_hdr = note.slice(0, 80)
     sig = note.slice(112, 176)
     if !cry.ed25519_verify(pubkey, signed_hdr, sig)
       return hvt.VerifyErr.bad_hash
+    end
+  else
+    # Reject downgrade attacks flipping attested=1 -> 0 on a signed manifest.
+    zi: Usize = 80
+    while zi < 176
+      if note[zi] != 0
+        return hvt.VerifyErr.bad_hash
+      end
+      zi += 1
     end
   end
   hvt.VerifyErr.ok

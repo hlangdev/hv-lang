@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# `hvc` — Compiler and bytecode inspection CLI for HV ("H Vigil").
+# `hvc` — Compiler, runner, test harness, and bytecode/ledger inspector CLI for HV ("H Vigil").
 
 import "std/fs" as fs
 import "std/process" as proc
@@ -10,13 +10,19 @@ import "compiler/parser" as par
 import "compiler/flow" as flw
 import "compiler/hvbc_gen" as bcg
 import "compiler/emit" as em
+import "compiler/guest_emit" as gem
 
 def print_usage() -> Void
-  puts("hvc 0.1.0 — HV (\"H Vigil\") Compiler & Policy Inspector")
+  puts("hvc 0.1.1 — HV (\"H Vigil\") Compiler & Policy Inspector")
   puts("Usage:")
   puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]")
+  puts("  hvc run <entry.hlv> [build flags...] [-- <args...>]")
+  puts("  hvc test <file.hlv|dir> [build flags...]")
   puts("  hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]")
   puts("  hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]")
+  puts("  hvc inspect-ledger <file.hvlg> [--json] [--verify] [--sig <file.sig>] [--pubkey <hex>]")
+  puts("  hvc build-guest <entry.hlv> [-o <out.hvgm>] [--mem-pages <1..16>] [--max-branch-bits <N>] [--max-residual-bits <N>] [--entry <fn>] [--explain]")
+  puts("  hvc inspect-guest <file.hvgm>")
   puts("  hvc keygen [-o <keyfile>]")
 end
 
@@ -60,6 +66,79 @@ def str_ends_with(s: String, suffix: String) -> Bool
   true
 end
 
+def parse_pos_int(s: String) -> I64
+  if s.len == 0
+    return -1
+  end
+  p = s.cstr
+  v: I64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = p[i]
+    if c < 48 or c > 57
+      return -1
+    end
+    v = v * 10 + (c - 48).to_i64
+    i += 1
+  end
+  v
+end
+
+def str_less_cli(a: String, b: String) -> Bool
+  ap = a.cstr
+  bp = b.cstr
+  lim = a.len
+  if b.len < lim
+    lim = b.len
+  end
+  k: Usize = 0
+  while k < lim
+    if ap[k] < bp[k]
+      return true
+    elsif ap[k] > bp[k]
+      return false
+    end
+    k += 1
+  end
+  a.len < b.len
+end
+
+def collect_test_files(target: String, out: Array[String]) -> Void
+  if fs.is_dir(target)
+    lr = fs.list_names(target)
+    match lr
+    when .ok(names)
+      # Sort deterministically
+      if names.len > 1
+        i: Usize = 0
+        while i < names.len
+          j = i + 1
+          while j < names.len
+            if str_less_cli(names[j], names[i])
+              tmp = names[i]
+              names[i] = names[j]
+              names[j] = tmp
+            end
+            j += 1
+          end
+          i += 1
+        end
+      end
+      ni: Usize = 0
+      while ni < names.len
+        nm = names[ni]
+        if str_ends_with(nm, "_test.hlv")
+          out.push("#{target}/#{nm}")
+        end
+        ni += 1
+      end
+    when .err(_)
+    end
+  else
+    out.push(target)
+  end
+end
+
 def main() -> I32
   argv = proc.args()
   if argv.len < 2
@@ -73,7 +152,7 @@ def main() -> I32
     return 0
   end
   if cmd == "--version" or cmd == "-V"
-    puts("hvc 0.1.0")
+    puts("hvc 0.1.1")
     return 0
   end
 
@@ -130,7 +209,153 @@ def main() -> I32
     return bcg.inspect_binary_file_full(bc_path, require_note, expected_pk)
   end
 
-  if cmd != "check" and cmd != "build"
+  if cmd == "inspect-ledger"
+    if argv.len < 3
+      proc.eputs("hvc inspect-ledger: missing <file.hvlg> path")
+      return 1
+    end
+    l_path = ""
+    l_json = false
+    l_verify = false
+    l_sig = ""
+    l_pk = ""
+    li: Usize = 2
+    while li < argv.len
+      la = argv[li]
+      if la == "--json" or la == "--format=json"
+        l_json = true
+        li += 1
+      elsif la == "--verify"
+        l_verify = true
+        li += 1
+      elsif la == "--sig" and li + 1 < argv.len
+        l_sig = argv[li + 1]
+        l_verify = true
+        li += 2
+      elsif str_starts_with(la, "--sig=")
+        l_sig = str_tail(la, 6)
+        l_verify = true
+        li += 1
+      elsif la == "--pubkey" and li + 1 < argv.len
+        l_pk = argv[li + 1]
+        l_verify = true
+        li += 2
+      elsif str_starts_with(la, "--pubkey=")
+        l_pk = str_tail(la, 9)
+        l_verify = true
+        li += 1
+      elsif !str_starts_with(la, "-") and l_path.len == 0
+        l_path = la
+        li += 1
+      else
+        proc.eputs("hvc inspect-ledger: unrecognized argument '#{la}'")
+        return 1
+      end
+    end
+    if l_path.len == 0
+      proc.eputs("hvc inspect-ledger: missing <file.hvlg> path")
+      return 1
+    end
+    return bcg.inspect_ledger_file(l_path, l_json, l_verify, l_sig, l_pk)
+  end
+
+  if cmd == "inspect-guest"
+    if argv.len < 3
+      proc.eputs("hvc inspect-guest: missing <file.hvgm> path")
+      return 1
+    end
+    return gem.inspect_guest_file(argv[2])
+  end
+
+  if cmd == "build-guest"
+    g_entry_file = ""
+    g_out = "guest.hvgm"
+    g_entry_fn = "main"
+    g_pages: U16 = 2
+    g_max_b: I64 = -1
+    g_max_r: I64 = -1
+    g_explain = false
+    gi: Usize = 2
+    while gi < argv.len
+      ga = argv[gi]
+      if ga == "-o" and gi + 1 < argv.len
+        g_out = argv[gi + 1]
+        gi += 2
+      elsif ga == "--entry" and gi + 1 < argv.len
+        g_entry_fn = argv[gi + 1]
+        gi += 2
+      elsif str_starts_with(ga, "--entry=")
+        g_entry_fn = str_tail(ga, 8)
+        gi += 1
+      elsif ga == "--mem-pages" and gi + 1 < argv.len
+        pv_g = parse_pos_int(argv[gi + 1])
+        if pv_g < 1 or pv_g > 16
+          proc.eputs("hvc build-guest: --mem-pages must be 1..16")
+          return 1
+        end
+        g_pages = pv_g.to_u16
+        gi += 2
+      elsif str_starts_with(ga, "--mem-pages=")
+        pv_g2 = parse_pos_int(str_tail(ga, 12))
+        if pv_g2 < 1 or pv_g2 > 16
+          proc.eputs("hvc build-guest: --mem-pages must be 1..16")
+          return 1
+        end
+        g_pages = pv_g2.to_u16
+        gi += 1
+      elsif ga == "--max-branch-bits" and gi + 1 < argv.len
+        g_max_b = parse_pos_int(argv[gi + 1])
+        gi += 2
+      elsif str_starts_with(ga, "--max-branch-bits=")
+        g_max_b = parse_pos_int(str_tail(ga, 18))
+        gi += 1
+      elsif ga == "--max-residual-bits" and gi + 1 < argv.len
+        g_max_r = parse_pos_int(argv[gi + 1])
+        gi += 2
+      elsif str_starts_with(ga, "--max-residual-bits=")
+        g_max_r = parse_pos_int(str_tail(ga, 20))
+        gi += 1
+      elsif ga == "--explain"
+        g_explain = true
+        gi += 1
+      elsif !str_starts_with(ga, "-") and g_entry_file.len == 0
+        g_entry_file = ga
+        gi += 1
+      else
+        proc.eputs("hvc build-guest: unrecognized argument '#{ga}'")
+        return 1
+      end
+    end
+    if g_entry_file.len == 0
+      proc.eputs("hvc build-guest: missing <entry.hlv> source file")
+      return 1
+    end
+    gsrc_opt = fs.read_file(g_entry_file)
+    if gsrc_opt == nil
+      proc.eputs("hvc build-guest: cannot read '#{g_entry_file}'")
+      return 1
+    end
+    gres = gem.compile_guest_source(gsrc_opt, g_entry_fn, g_pages, g_max_b, g_max_r)
+    if gres.errors.len > 0
+      gei: Usize = 0
+      while gei < gres.errors.len
+        proc.eputs("#{g_entry_file}: guest compile error: #{gres.errors[gei]}")
+        gei += 1
+      end
+      return 1
+    end
+    if !fs.write_bytes(g_out, gres.hvgm_bytes.as_slice)
+      proc.eputs("hvc build-guest: failed to write '#{g_out}'")
+      return 1
+    end
+    if g_explain
+      puts("hvc build-guest: OK (#{g_entry_file} -> #{g_out})")
+      puts("  code_count=#{gres.code_count} const_size=#{gres.const_size} mem_pages=#{gres.mem_pages} entry_pc=#{gres.entry_pc} max_branch_q8=#{gres.max_branch_q8} max_res_q8=#{gres.max_res_q8} bytes=#{gres.hvgm_bytes.len}")
+    end
+    return 0
+  end
+
+  if cmd != "check" and cmd != "build" and cmd != "run" and cmd != "test"
     proc.eputs("hvc: unknown subcommand '#{cmd}'")
     print_usage()
     return 1
@@ -151,11 +376,19 @@ def main() -> I32
   lib_dirs = Array[String].new()
   link_libs = Array[String].new()
   extra_objs = Array[String].new()
+  prog_args = Array[String].new()
 
   i: Usize = 2
   while i < argv.len
     a = argv[i]
-    if a == "-o" and i + 1 < argv.len
+    if a == "--"
+      i += 1
+      while i < argv.len
+        prog_args.push(argv[i])
+        i += 1
+      end
+      break
+    elsif a == "-o" and i + 1 < argv.len
       out_bin = argv[i + 1]
       i += 2
     elsif a == "-I" and i + 1 < argv.len
@@ -236,6 +469,71 @@ def main() -> I32
     return 1
   end
 
+  if cmd == "test"
+    tfiles = Array[String].new()
+    collect_test_files(entry, tfiles)
+    if tfiles.len == 0
+      proc.eputs("hvc test: no *_test.hlv files found in '#{entry}'")
+      return 1
+    end
+    t_passed: I32 = 0
+    t_failed: I32 = 0
+    tfi: Usize = 0
+    while tfi < tfiles.len
+      tf = tfiles[tfi]
+      puts("hvc test: #{tf}")
+      tsrc_opt = fs.read_file(tf)
+      if tsrc_opt == nil
+        proc.eputs("hvc test: cannot read '#{tf}'")
+        t_failed += 1
+      else
+        tprog = par.parse_source(tsrc_opt)
+        if tprog.errors.len > 0
+          pei: Usize = 0
+          while pei < tprog.errors.len
+            proc.eputs("#{tf}: parse error: #{tprog.errors[pei]}")
+            pei += 1
+          end
+          t_failed += 1
+        else
+          t_inc = Array[String].new()
+          ti0: Usize = 0
+          while ti0 < include_dirs.len
+            t_inc.push(include_dirs[ti0])
+            ti0 += 1
+          end
+          tdir = fpath.dirname(tf)
+          if tdir.len > 0 and tdir != "."
+            t_inc.push(tdir)
+          end
+          tfres = flw.analyze_program_with_paths(tprog, policy_strict, allow_trusted_ffi, t_inc)
+          if tfres.errors.len > 0
+            fei: Usize = 0
+            while fei < tfres.errors.len
+              proc.eputs("#{tf}: flow error: #{tfres.errors[fei]}")
+              fei += 1
+            end
+            t_failed += 1
+          else
+            trc = em.run_executable_temp(tf, tsrc_opt, tprog, tfres, backend, attested, attest_key_path, opt_level, t_inc, lib_dirs, link_libs, extra_objs, prog_args, true)
+            if trc == 0
+              t_passed += 1
+            else
+              proc.eputs("  FAIL #{tf} (exit=#{trc})")
+              t_failed += 1
+            end
+          end
+        end
+      end
+      tfi += 1
+    end
+    puts("hvc test summary: #{t_passed} file(s) passed, #{t_failed} file(s) failed")
+    if t_failed > 0
+      return 1
+    end
+    return 0
+  end
+
   src_opt = fs.read_file(entry)
   if src_opt == nil
     proc.eputs("hvc #{cmd}: cannot read '#{entry}'")
@@ -286,6 +584,10 @@ def main() -> I32
   if cmd == "check"
     puts("hvc check: OK (#{entry}, hvbc=#{fres.hvbc_bytes.len} bytes)")
     return 0
+  end
+
+  if cmd == "run"
+    return em.run_executable_temp(entry, src, prog, fres, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, prog_args, false)
   end
 
   em.build_executable_full(entry, src, prog, fres, out_bin, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix)

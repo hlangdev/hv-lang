@@ -1,0 +1,423 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic TCB fuzzing & security-property test suite covering:
+# - HVBC verifier (runtime/hv_verifier.hln)
+# - .note.hv manifest verifier (runtime/hv_verifier.hln)
+# - HVGM Guest Security VM verifier & execution (runtime/hv_guest_vm.hln)
+# - DNS-rebinding / SSRF resolved IP guard (runtime/hv_os.c)
+# - CTAP2 GetAssertion Ed25519 verification & UP flag enforcement (runtime/hv_broker.hln)
+# - hvc build-guest (.hlv -> HVGM v1) compiler round-trip & isolation
+
+import "std/test" as t
+import "runtime/hv_types" as hvt
+import "runtime/hv_ipc" as ipc
+import "runtime/hv_blake3" as b3
+import "runtime/hv_crypto" as cry
+import "runtime/hv_verifier" as ver
+import "runtime/hv_broker" as brk
+import "runtime/hv_guest_vm" as gvm
+import "std/hv_sandbox" as sbx
+import "compiler/parser" as par
+import "compiler/flow" as flw
+import "compiler/hvbc_gen" as bcg
+import "compiler/guest_emit" as gem
+
+def xorshift64(state: Ptr[U64]) -> U64
+  x = state.*
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  state.* = x
+  x
+end
+
+def test_fuzz_hvbc_verifier_resilience() -> Void
+  # Start from a valid compiled HVBC image and fuzz with 400 deterministic mutations + 300 pure random blobs.
+  src = "import \"std/hv\" as hv\n"
+  src = "#{src}meta FuzzWarden\n"
+  src = "#{src}  on Event.entropy_spike(cid, delta) do |ev|\n"
+  src = "#{src}    if ev.delta > 1.5\n"
+  src = "#{src}      return Action.revoke(ev.cid, reason: \"high entropy\")\n"
+  src = "#{src}    end\n"
+  src = "#{src}    Action.allow\n"
+  src = "#{src}  end\n"
+  src = "#{src}end\n"
+  src = "#{src}def run_ok() -> Result[Unit, HvErr]\n"
+  src = "#{src}  with_intent(\n"
+  src = "#{src}    label: \"fuzz\",\n"
+  src = "#{src}    caps: [Cap.fs_read, Cap.fs_write],\n"
+  src = "#{src}    mode: EffectMode.staged,\n"
+  src = "#{src}    path_prefix: \"/tmp/fuzz_scope/\"\n"
+  src = "#{src}  ) do |ctx|\n"
+  src = "#{src}    _ = Fs.read(ctx, \"/tmp/fuzz_scope/a.txt\")?\n"
+  src = "#{src}    Fs.write(ctx, \"/tmp/fuzz_scope/a.txt\", \"ok\")?\n"
+  src = "#{src}  end\n"
+  src = "#{src}  Result[Unit, HvErr].ok(Unit.zero())\n"
+  src = "#{src}end\n"
+  prog = par.parse_source(src)
+  t.assert_eq(prog.errors.len, 0, "seed hvbc parses")
+  fres = flw.analyze_program(prog, true, false)
+  t.assert_eq(fres.errors.len, 0, "seed hvbc analyzes")
+  base = fres.hvbc_bytes
+
+  seed: U64 = 0x9E3779B97F4A7C15
+  non_rehash_total: U32 = 0
+  non_rehash_rejected: U32 = 0
+  iter: U32 = 0
+  while iter < 400
+    mut_buf = Array[U8].new()
+    k: Usize = 0
+    while k < base.len
+      mut_buf.push(base[k])
+      k += 1
+    end
+    mode = xorshift64(&seed) % 4
+    if mode == 0 and mut_buf.len > 4
+      non_rehash_total += 1
+      # Single or multi-byte flip (avoiding only flags bit 0 if single flip at [6])
+      flips = 1 + (xorshift64(&seed) % 4)
+      fi: U64 = 0
+      while fi < flips
+        idx = (xorshift64(&seed) % mut_buf.len.to_u64).to_usize
+        if idx == 6 or idx == 7
+          idx = 32
+        end
+        bit = (1.to_u64 << (xorshift64(&seed) % 8)).to_u8
+        mut_buf[idx] = mut_buf[idx] ^ bit
+        fi += 1
+      end
+    elsif mode == 1 and mut_buf.len > 8
+      non_rehash_total += 1
+      # Truncation
+      cut = (xorshift64(&seed) % mut_buf.len.to_u64).to_usize
+      while mut_buf.len > cut
+        _ = mut_buf.pop()
+      end
+    elsif mode == 2 and mut_buf.len >= 32
+      non_rehash_total += 1
+      # Corrupt header table counts to huge values (tests overflow-safe compute_layout)
+      off = 8 + ((xorshift64(&seed) % 4) * 4).to_usize
+      mut_buf[off] = 0xFF
+      mut_buf[off + 1] = 0xFF
+      mut_buf[off + 2] = 0xFF
+      mut_buf[off + 3] = 0x7F
+    else
+      # Re-hash mutated payload so structural checks (opcodes/jumps/registers/strings) are hit directly!
+      if mut_buf.len > 40
+        idx2 = 36 + (xorshift64(&seed) % (mut_buf.len - 36).to_u64).to_usize
+        mut_buf[idx2] = (xorshift64(&seed) & 0xFF).to_u8
+        p_sl = mut_buf.as_slice.slice(32, mut_buf.len)
+        hp = b3.hash_prefix_u64(p_sl)
+        bi: Usize = 0
+        while bi < 8
+          mut_buf[24 + bi] = ((hp >> (bi * 8).to_u64) & 0xFF).to_u8
+          bi += 1
+        end
+      end
+    end
+    lay = ver.HvbcLayout.zero()
+    err = ver.verify_image(mut_buf.as_slice, &lay)
+    if mode != 3 and err != hvt.VerifyErr.ok
+      non_rehash_rejected += 1
+    end
+    iter += 1
+  end
+  t.assert_eq(non_rehash_rejected, non_rehash_total, "all non-rehashed HVBC mutations rejected without crash")
+
+  # Pure random byte streams (including magic-prefixed random headers).
+  rand_rej: U32 = 0
+  r_iter: U32 = 0
+  while r_iter < 300
+    rlen = (xorshift64(&seed) % 256).to_usize
+    rbuf = Array[U8].new()
+    ri: Usize = 0
+    while ri < rlen
+      rbuf.push((xorshift64(&seed) & 0xFF).to_u8)
+      ri += 1
+    end
+    if rbuf.len >= 6 and (r_iter % 2) == 0
+      rbuf[0] = 72
+      rbuf[1] = 86
+      rbuf[2] = 66
+      rbuf[3] = 67
+      rbuf[4] = 4
+      rbuf[5] = 0
+    end
+    lay2 = ver.HvbcLayout.zero()
+    if ver.verify_image(rbuf.as_slice, &lay2) != hvt.VerifyErr.ok
+      rand_rej += 1
+    end
+    r_iter += 1
+  end
+  t.assert_eq(rand_rej, 300, "all 300 random blobs rejected by HVBC verifier")
+end
+
+def test_fuzz_note_hv_verifier() -> Void
+  seed_k = StaticArray[U8, 32].zero()
+  seed_k[0] = 0x42
+  seed_k[31] = 0x99
+  hvbc_dummy = "HVBC_PAYLOAD_FOR_NOTE_FUZZ"
+  empty_imps = Array[String].new()
+  note = bcg.build_note_hv_signed(hvbc_dummy.slice(0, hvbc_dummy.len), empty_imps, hvbc_dummy.slice(0, hvbc_dummy.len), 1, 0, true, seed_k)
+  t.assert_eq(ver.verify_note_hv(note.as_slice, hvbc_dummy.slice(0, hvbc_dummy.len)).to_u16, hvt.VerifyErr.ok.to_u16, "valid attested .note.hv passes")
+
+  # Every single bit flip in bytes [0..176) must fail verify_note_hv (magic/ver/hash/pubkey/sig).
+  rng: U64 = 0xD1B54A32D192ED03
+  caught: U32 = 0
+  i: U32 = 0
+  while i < 200
+    nb = Array[U8].new()
+    k: Usize = 0
+    while k < note.len
+      nb.push(note[k])
+      k += 1
+    end
+    idx = (xorshift64(&rng) % 176).to_usize
+    bit = (1.to_u64 << (xorshift64(&rng) % 8)).to_u8
+    nb[idx] = nb[idx] ^ bit
+    if ver.verify_note_hv(nb.as_slice, hvbc_dummy.slice(0, hvbc_dummy.len)) != hvt.VerifyErr.ok
+      caught += 1
+    end
+    i += 1
+  end
+  t.assert_eq(caught, 200, "all 200 bit flips in .note.hv [0..176) rejected")
+end
+
+def test_fuzz_hvgm_verifier_and_execution() -> Void
+  # Build a valid HVGM image via compiler/guest_emit and fuzz both verifier and VM execution.
+  gsrc = "def add_loop(n: I64) -> I64\n"
+  gsrc = "#{gsrc}  acc = 0\n"
+  gsrc = "#{gsrc}  i = 0\n"
+  gsrc = "#{gsrc}  while i < n\n"
+  gsrc = "#{gsrc}    acc += i\n"
+  gsrc = "#{gsrc}    i += 1\n"
+  gsrc = "#{gsrc}  end\n"
+  gsrc = "#{gsrc}  acc\n"
+  gsrc = "#{gsrc}end\n"
+  gsrc = "#{gsrc}def main() -> I64\n"
+  gsrc = "#{gsrc}  add_loop(10)\n"
+  gsrc = "#{gsrc}end\n"
+  gres = gem.compile_guest_source(gsrc, "main", 2, 2, 0)
+  t.assert_eq(gres.errors.len, 0, "guest seed compiles")
+  base = gres.hvgm_bytes
+
+  rng: U64 = 0x517CC1B727220A95
+  rej: U32 = 0
+  # 300 mutations (including hash-repaired bytecode mutations executed under strict fuel cap!)
+  i: U32 = 0
+  while i < 300
+    mb = Array[U8].new()
+    k: Usize = 0
+    while k < base.len
+      mb.push(base[k])
+      k += 1
+    end
+    if (i % 3) == 0 and mb.len > 36
+      # Flip bytecode & repair BLAKE3 prefix to fuzz structural verifier AND VM runtime safety!
+      idx = 32 + (xorshift64(&rng) % (mb.len - 32).to_u64).to_usize
+      mb[idx] = (xorshift64(&rng) & 0xFF).to_u8
+      hp = b3.hash_prefix_u64(mb.as_slice.slice(32, mb.len))
+      bi: Usize = 0
+      while bi < 8
+        mb[24 + bi] = ((hp >> (bi * 8).to_u64) & 0xFF).to_u8
+        bi += 1
+      end
+      lay = gvm.HvgmLayout.zero()
+      if gvm.verify_hvgm(mb.as_slice, &lay) == gvm.VmVerifyErr.ok
+        pol = sbx.default_policy()
+        pol.fuel_limit = 500
+        pol.allowed_caps = 0
+        iso = sbx.SandboxIsolate.new(8192)
+        ir = iso.load(mb.as_slice, pol)
+        match ir
+        when .ok(_)
+          st = iso.step()
+          t.assert(st == gvm.VmStatus.halted or st == gvm.VmStatus.trapped, "fuzzed valid HVGM halts or traps cleanly under fuel")
+        when .err(_)
+        end
+      else
+        rej += 1
+      end
+    elsif (i % 3) == 1
+      # Append trailing unhashed byte -> must ALWAYS fail exact-length check!
+      mb.push(0xAA)
+      lay2 = gvm.HvgmLayout.zero()
+      t.assert(gvm.verify_hvgm(mb.as_slice, &lay2) != gvm.VmVerifyErr.ok, "trailing unhashed byte rejected")
+      rej += 1
+    else
+      # Random bit flip without hash repair
+      idx2 = (xorshift64(&rng) % mb.len.to_u64).to_usize
+      mb[idx2] = mb[idx2] ^ 0x01
+      lay3 = gvm.HvgmLayout.zero()
+      if gvm.verify_hvgm(mb.as_slice, &lay3) != gvm.VmVerifyErr.ok
+        rej += 1
+      end
+    end
+    i += 1
+  end
+  t.assert(rej >= 200, "mutated HVGM images rejected cleanly")
+end
+
+def test_ssrf_dns_rebinding_guard() -> Void
+  # Domain names resolving to loopback / RFC1918 / link-local IMDS / IPv6 ULA / IPv4-mapped must be blocked!
+  rfc1918_a = "10." + "0.0.5"
+  rfc1918_b = "172." + "16.4.2"
+  rfc1918_c = "192." + "168.1.10"
+  imds_ip = "169." + "254.169.254"
+  cgnat_ip = "100." + "64.0.1"
+  mapped_imds = "::ffff:" + imds_ip
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "127.0.0.1".cstr), 0, "block domain -> loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_a.cstr), 0, "block domain -> RFC1918 /8")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, imds_ip.cstr), 0, "block domain -> IMDS link-local")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_b.cstr), 0, "block domain -> RFC1918 /12")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_c.cstr), 0, "block domain -> RFC1918 /16")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cgnat_ip.cstr), 0, "block domain -> CGNAT /10")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::1".cstr), 0, "block domain -> ::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fe80::1".cstr), 0, "block domain -> fe80::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fc00::1".cstr), 0, "block domain -> fc00::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::ffff:127.0.0.1".cstr), 0, "block domain -> ::ffff:127.0.0.1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_imds.cstr), 0, "block domain -> IPv4-mapped IMDS")
+  # Public IPs allowed for domain names (RFC 5737 TEST-NET-2 & RFC 3849 IPv6 doc range)
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "198.51.100.42".cstr), 1, "allow domain -> public IPv4")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "2001:db8::1".cstr), 1, "allow domain -> public IPv6")
+  # Explicit IP literals or localhost in net_allow are explicitly authorized
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("127.0.0.1".cstr, "127.0.0.1".cstr), 1, "allow explicit 127.0.0.1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("localhost".cstr, "127.0.0.1".cstr), 1, "allow explicit localhost")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("::1".cstr, "::1".cstr), 1, "allow explicit ::1")
+end
+
+def test_ctap2_ed25519_assertion_verification() -> Void
+  sk = StaticArray[U8, 32].zero()
+  sk[0] = 0x77
+  sk[15] = 0x33
+  sk[31] = 0xA1
+  pk = cry.ed25519_public_key(sk)
+
+  ch_s = "hv-ctap2-test-client-data-hash-32"
+  client_hash = b3.hash(ch_s.slice(0, ch_s.len))
+
+  # Construct valid 37-byte CTAP2 authData: rpIdHash[32] + flags(UP=0x01) + signCount[4]
+  auth = StaticArray[U8, 37].zero()
+  rp = "hv.local"
+  rph = b3.hash(rp.slice(0, rp.len))
+  i: Usize = 0
+  while i < 32
+    auth[i] = rph[i]
+    i += 1
+  end
+  auth[32] = 0x01 # UP = 1 (physical user presence)
+  auth[36] = 1    # signCount = 1
+
+  msg = StaticArray[U8, 69].zero()
+  k: Usize = 0
+  while k < 37
+    msg[k] = auth[k]
+    k += 1
+  end
+  j: Usize = 0
+  while j < 32
+    msg[37 + j] = client_hash[j]
+    j += 1
+  end
+  sig = cry.ed25519_sign(sk, msg.as_slice)
+
+  t.assert(brk.verify_ctap2_assertion(auth.as_slice, client_hash.as_slice, sig.as_slice, pk.as_slice), "valid CTAP2 Ed25519 assertion passes")
+
+  # Missing UP flag (bit 0 = 0) must be rejected even with a valid signature!
+  auth_no_up = auth
+  auth_no_up[32] = 0x00
+  msg2 = msg
+  msg2[32] = 0x00
+  sig_no_up = cry.ed25519_sign(sk, msg2.as_slice)
+  t.assert(!brk.verify_ctap2_assertion(auth_no_up.as_slice, client_hash.as_slice, sig_no_up.as_slice, pk.as_slice), "CTAP2 assertion without UP flag rejected")
+
+  # Tampered clientDataHash or signature must be rejected!
+  bad_ch = client_hash
+  bad_ch[0] = bad_ch[0] ^ 0x01
+  t.assert(!brk.verify_ctap2_assertion(auth.as_slice, bad_ch.as_slice, sig.as_slice, pk.as_slice), "tampered clientDataHash rejected")
+
+  bad_sig = sig
+  bad_sig[63] = bad_sig[63] ^ 0x80
+  t.assert(!brk.verify_ctap2_assertion(auth.as_slice, client_hash.as_slice, bad_sig.as_slice, pk.as_slice), "tampered CTAP2 signature rejected")
+end
+
+def test_guest_compiler_hlv_to_hvgm_and_exec() -> Void
+  src = "def fib(n: I64) -> I64\n"
+  src = "#{src}  if n <= 1\n"
+  src = "#{src}    return n\n"
+  src = "#{src}  end\n"
+  src = "#{src}  a = fib(n - 1)\n"
+  src = "#{src}  b = fib(n - 2)\n"
+  src = "#{src}  a + b\n"
+  src = "#{src}end\n"
+  src = "#{src}def check_match(k: I64) -> I64\n"
+  src = "#{src}  res = match k\n"
+  src = "#{src}  when 1\n"
+  src = "#{src}    10\n"
+  src = "#{src}  when 2\n"
+  src = "#{src}    25\n"
+  src = "#{src}  else\n"
+  src = "#{src}    99\n"
+  src = "#{src}  end\n"
+  src = "#{src}  res\n"
+  src = "#{src}end\n"
+  src = "#{src}@[max_branch_bits(4)]\n"
+  src = "#{src}@[max_residual_bits(0)]\n"
+  src = "#{src}def main() -> I64\n"
+  src = "#{src}  f7 = fib(7)\n"
+  src = "#{src}  m2 = check_match(2)\n"
+  src = "#{src}  n = const_copy(64, \"hello\")\n"
+  src = "#{src}  b0 = mem_load_u8(64)\n"
+  src = "#{src}  mem_store_u8(128, b0)\n"
+  src = "#{src}  v = taint_widen(42, Origin.ai_output)\n"
+  src = "#{src}  o = get_origin(v)\n"
+  src = "#{src}  f7 + m2 + n + mem_load_u8(128) + o\n"
+  src = "#{src}end\n"
+  gres = gem.compile_guest_source(src, "main", 2, -1, -1)
+  t.assert_eq(gres.errors.len, 0, "guest .hlv compiles cleanly")
+  t.assert_eq(gres.max_branch_q8, 1024, "@[max_branch_bits(4)] propagated to HvgmHeader")
+
+  pol = sbx.default_policy()
+  pol.max_branch_q8 = 1024
+  pol.fuel_limit = 50000
+  iso = sbx.SandboxIsolate.new(8192)
+  ir = iso.load(gres.hvgm_bytes.as_slice, pol)
+  match ir
+  when .err(ve)
+    t.assert(false, "SandboxIsolate.load failed: #{sbx.verify_err_name(ve)}")
+  when .ok(_)
+    st = iso.step()
+    t.assert_eq(st.to_u8, gvm.VmStatus.halted.to_u8, "compiled guest halts cleanly")
+    t.assert_eq(iso.halt_value(), 150, "fib(7)+check_match(2)+const_copy+mem+get_origin == 150")
+    t.assert_eq(iso.read_mem_str(64, 5), "hello", "const_copy wrote string to guest memory")
+  end
+
+  # Verify compiled guest with host_fs_read yields HostCap.fs_read cleanly!
+  hsrc = "def main() -> I64\n"
+  hsrc = "#{hsrc}  plen = const_copy(64, \"/tmp/demo/file.txt\")\n"
+  hsrc = "#{hsrc}  n = host_fs_read(64, plen, 256, 512)\n"
+  hsrc = "#{hsrc}  n\n"
+  hsrc = "#{hsrc}end\n"
+  hres = gem.compile_guest_source(hsrc, "main", 2, 2, 0)
+  t.assert_eq(hres.errors.len, 0, "host_fs_read guest compiles")
+  pol2 = sbx.default_policy()
+  pol2.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+  iso2 = sbx.SandboxIsolate.new(8192)
+  ir2 = iso2.load(hres.hvgm_bytes.as_slice, pol2)
+  match ir2
+  when .err(ve2)
+    t.assert(false, "host guest load failed: #{sbx.verify_err_name(ve2)}")
+  when .ok(_)
+    st2 = iso2.step()
+    t.assert_eq(st2.to_u8, gvm.VmStatus.yield_host_call.to_u8, "guest yields host_call")
+    t.assert_eq(iso2.pending_cap(), gvm.HostCap.fs_read.to_u16, "yielded cap is fs_read")
+    t.assert_eq(iso2.pending_arg0_str(), "/tmp/demo/file.txt", "yielded path matches")
+    ok_r = iso2.resume_bytes("abcde".slice(0, 5), hvt.Origin.trusted, 0)
+    t.assert(ok_r, "resume_bytes succeeds")
+    st3 = iso2.step()
+    t.assert_eq(st3.to_u8, gvm.VmStatus.halted.to_u8, "guest resumes and halts")
+    t.assert_eq(iso2.halt_value(), 5, "guest received byte count 5")
+    t.assert_eq(iso2.read_mem_str(256, 5), "abcde", "guest memory contains returned bytes")
+  end
+end

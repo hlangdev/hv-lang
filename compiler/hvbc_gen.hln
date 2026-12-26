@@ -998,3 +998,280 @@ end
 def inspect_binary_file(path: String) -> I32
   inspect_binary_file_full(path, false, "")
 end
+
+def ledger_origin_name(raw: U8) -> String
+  if raw == 0
+    return "trusted"
+  elsif raw == 1
+    return "human_attested"
+  elsif raw == 2
+    return "delegated"
+  elsif raw == 3
+    return "ai_output"
+  elsif raw == 4
+    return "net_untrusted"
+  end
+  "unknown(#{raw})"
+end
+
+def ledger_status_name(raw: U8) -> String
+  if raw == 0
+    return "pending"
+  elsif raw == 1
+    return "staged"
+  elsif raw == 2
+    return "committed"
+  elsif raw == 3
+    return "revoked"
+  elsif raw == 4
+    return "aborted"
+  elsif raw == 5
+    return "denied"
+  end
+  "unknown(#{raw})"
+end
+
+def fmt_q8_u16(v: U16) -> String
+  if v == 0xFFFF
+    return "unbounded"
+  end
+  w = v.to_u64 / 256
+  f = ((v.to_u64 % 256) * 100) / 256
+  if f < 10
+    return "#{w}.0#{f}"
+  end
+  "#{w}.#{f}"
+end
+
+def fmt_q8_i16(v: I16) -> String
+  neg = v < 0
+  av: U64 = 0
+  if neg
+    av = (0 - v.to_i64).to_u64
+  else
+    av = v.to_u64
+  end
+  w = av / 256
+  f = ((av % 256) * 100) / 256
+  sign = ""
+  if neg
+    sign = "-"
+  end
+  if f < 10
+    return "#{sign}#{w}.0#{f}"
+  end
+  "#{sign}#{w}.#{f}"
+end
+
+# Inspect and cryptographically verify an HV_LEDGER_OUT (.hvlg) audit log and optional
+# signed Broker checkpoint (.sig / HVCP). Exits 126 on corruption, tamper, or pubkey mismatch.
+def inspect_ledger_file(
+  path: String,
+  json_out: Bool,
+  require_sig: Bool,
+  sig_path_in: String,
+  expected_pubkey_hex: String
+) -> I32
+  raw_res = fs.read_bytes(path)
+  raw = Array[U8].new()
+  match raw_res
+  when .err(msg)
+    puts("hvc inspect-ledger: failed to read '#{path}': #{msg}")
+    return 1
+  when .ok(bytes)
+    raw = bytes
+  end
+  if raw.len < 8
+    puts("hvc inspect-ledger: '#{path}' too small (#{raw.len} bytes)")
+    return 126
+  end
+  if raw[0] != 72 or raw[1] != 86 or raw[2] != 76 or raw[3] != 71
+    puts("hvc inspect-ledger: bad magic in '#{path}' (expected 'HVLG')")
+    return 126
+  end
+  ver_n = binary.get_u16_le(raw.as_slice, 4)
+  if ver_n != hvt.hvbc_version()
+    puts("hvc inspect-ledger: unsupported version #{ver_n} in '#{path}'")
+    return 126
+  end
+  body_len = raw.len - 8
+  if (body_len % 64) != 0
+    puts("hvc inspect-ledger: truncated/unaligned record body (#{body_len} bytes)")
+    return 126
+  end
+  count = body_len / 64
+
+  chain = StaticArray[U8, 32].zero()
+  prev_cid: U64 = 0
+  first_cid: U64 = 0
+  last_cid: U64 = 0
+  chain_ok = true
+  chain_err = ""
+
+  i: Usize = 0
+  while i < count
+    off = 8 + i * 64
+    cid = binary.get_u64_le(raw.as_slice, off)
+    pcid = binary.get_u64_le(raw.as_slice, off + 8)
+    rsv = binary.get_u16_le(raw.as_slice, off + 30)
+    if i == 0
+      first_cid = cid
+    else
+      if cid <= prev_cid
+        chain_ok = false
+        chain_err = "non-monotonic causal_id at record #{i} (#{cid} <= #{prev_cid})"
+      end
+    end
+    if pcid > cid
+      chain_ok = false
+      chain_err = "invalid parent_cid #{pcid} > causal_id #{cid} at record #{i}"
+    end
+    if rsv != 0
+      chain_ok = false
+      chain_err = "non-zero reserved field at record #{i}"
+    end
+    prev_cid = cid
+    last_cid = cid
+
+    pair = StaticArray[U8, 96].zero()
+    k: Usize = 0
+    while k < 32
+      pair[k] = chain[k]
+      k += 1
+    end
+    j: Usize = 0
+    while j < 64
+      pair[32 + j] = raw[off + j]
+      j += 1
+    end
+    chain = b3.hash(pair.as_slice)
+    i += 1
+  end
+
+  if !chain_ok
+    puts("hvc inspect-ledger: INVALID ledger '#{path}': #{chain_err}")
+    return 126
+  end
+
+  chain_hex = hex.encode(chain.as_slice)
+
+  # Optional signed HVCP Broker checkpoint verification.
+  eff_sig_path = sig_path_in
+  if eff_sig_path.len == 0
+    cand_sig = "#{path}.sig"
+    if fs.exists(cand_sig)
+      eff_sig_path = cand_sig
+    end
+  end
+
+  sig_status = "none"
+  sig_pub_hex = ""
+  if eff_sig_path.len > 0
+    sres = fs.read_bytes(eff_sig_path)
+    sbytes = Array[U8].new()
+    match sres
+    when .err(smsg)
+      puts("hvc inspect-ledger: failed to read checkpoint '#{eff_sig_path}': #{smsg}")
+      return 126
+    when .ok(sb)
+      sbytes = sb
+    end
+    if sbytes.len != 160 or sbytes[0] != 72 or sbytes[1] != 86 or sbytes[2] != 67 or sbytes[3] != 80
+      puts("hvc inspect-ledger: invalid HVCP checkpoint header in '#{eff_sig_path}'")
+      return 126
+    end
+    ck_ver = binary.get_u16_le(sbytes.as_slice, 4)
+    ck_cnt = binary.get_u64_le(sbytes.as_slice, 8)
+    ck_first = binary.get_u64_le(sbytes.as_slice, 16)
+    ck_last = binary.get_u64_le(sbytes.as_slice, 24)
+    ck_chain_hex = hex.encode(sbytes.as_slice.slice(32, 64))
+    pk_sl = sbytes.as_slice.slice(64, 96)
+    sig_sl = sbytes.as_slice.slice(96, 160)
+    sig_pub_hex = hex.encode(pk_sl)
+    if ck_ver != hvt.hvbc_version() or ck_cnt != count.to_u64 or ck_first != first_cid or ck_last != last_cid
+      puts("hvc inspect-ledger: HVCP checkpoint count/cid mismatch (expected count=#{count} first=#{first_cid} last=#{last_cid}, got count=#{ck_cnt} first=#{ck_first} last=#{ck_last})")
+      return 126
+    end
+    if ck_chain_hex != chain_hex
+      puts("hvc inspect-ledger: HVCP BLAKE3 chain mismatch (tampered ledger)")
+      return 126
+    end
+    if !cry.ed25519_verify(pk_sl, sbytes.as_slice.slice(0, 64), sig_sl)
+      puts("hvc inspect-ledger: HVCP Ed25519 signature verification FAILED")
+      return 126
+    end
+    if expected_pubkey_hex.len > 0 and sig_pub_hex != expected_pubkey_hex
+      puts("hvc inspect-ledger: HVCP pubkey mismatch (expected #{expected_pubkey_hex}, got #{sig_pub_hex})")
+      return 126
+    end
+    sig_status = "verified"
+  elsif require_sig or expected_pubkey_hex.len > 0
+    puts("hvc inspect-ledger: required HVCP checkpoint signature not found for '#{path}'")
+    return 126
+  end
+
+  if json_out
+    puts("{")
+    puts("  \"file\": \"#{path}\",")
+    puts("  \"version\": #{ver_n},")
+    puts("  \"count\": #{count},")
+    puts("  \"first_cid\": #{first_cid},")
+    puts("  \"last_cid\": #{last_cid},")
+    puts("  \"chain_blake3\": \"#{chain_hex}\",")
+    puts("  \"checkpoint_status\": \"#{sig_status}\",")
+    puts("  \"checkpoint_pubkey\": \"#{sig_pub_hex}\",")
+    puts("  \"entries\": [")
+    ei: Usize = 0
+    while ei < count
+      off = 8 + ei * 64
+      cid = binary.get_u64_le(raw.as_slice, off)
+      pcid = binary.get_u64_le(raw.as_slice, off + 8)
+      iid = binary.get_u32_le(raw.as_slice, off + 16)
+      dst = binary.get_u16_le(raw.as_slice, off + 20)
+      os_p = binary.get_u16_le(raw.as_slice, off + 22)
+      orig_b = (os_p & 0xFF).to_u8
+      stat_b = ((os_p >> 8) & 0xFF).to_u8
+      pc_q = binary.get_u16_le(raw.as_slice, off + 24)
+      res_q = binary.get_u16_le(raw.as_slice, off + 26)
+      ent_q = binary.get_u16_le(raw.as_slice, off + 28).to_i16
+      ph = hex.encode(raw.as_slice.slice(off + 32, off + 64))
+      comma = ""
+      if ei > 0
+        comma = ","
+      end
+      puts("    #{comma}{\"causal_id\": #{cid}, \"parent_cid\": #{pcid}, \"intent_id\": #{iid}, \"dca_state\": #{dst}, \"origin\": \"#{ledger_origin_name(orig_b)}\", \"status\": \"#{ledger_status_name(stat_b)}\", \"pc_bits\": \"#{fmt_q8_u16(pc_q)}\", \"res_bits\": \"#{fmt_q8_u16(res_q)}\", \"entropy_delta\": \"#{fmt_q8_i16(ent_q)}\", \"payload_blake3\": \"#{ph}\"}")
+      ei += 1
+    end
+    puts("  ]")
+    puts("}")
+    return 0
+  end
+
+  puts("=== HV Causal Ledger (#{path}) ===")
+  puts("  version       : 0x000#{ver_n}")
+  puts("  entries       : #{count} (cid #{first_cid}..#{last_cid})")
+  puts("  chain_blake3  : #{chain_hex}")
+  if sig_status == "verified"
+    puts("  checkpoint    : VERIFIED (ed25519_pub=#{sig_pub_hex})")
+  else
+    puts("  checkpoint    : none")
+  end
+  ei2: Usize = 0
+  while ei2 < count
+    off = 8 + ei2 * 64
+    cid = binary.get_u64_le(raw.as_slice, off)
+    pcid = binary.get_u64_le(raw.as_slice, off + 8)
+    iid = binary.get_u32_le(raw.as_slice, off + 16)
+    dst = binary.get_u16_le(raw.as_slice, off + 20)
+    os_p = binary.get_u16_le(raw.as_slice, off + 22)
+    orig_b = (os_p & 0xFF).to_u8
+    stat_b = ((os_p >> 8) & 0xFF).to_u8
+    pc_q = binary.get_u16_le(raw.as_slice, off + 24)
+    res_q = binary.get_u16_le(raw.as_slice, off + 26)
+    ent_q = binary.get_u16_le(raw.as_slice, off + 28).to_i16
+    ph = hex.encode(raw.as_slice.slice(off + 32, off + 40))
+    puts("  [#{cid}] parent=#{pcid} intent=#{iid} dca=#{dst} origin=~#{ledger_origin_name(orig_b)} status=#{ledger_status_name(stat_b)} pc=#{fmt_q8_u16(pc_q)} res=#{fmt_q8_u16(res_q)} ent=#{fmt_q8_i16(ent_q)} b3=#{ph}..")
+    ei2 += 1
+  end
+  0
+end

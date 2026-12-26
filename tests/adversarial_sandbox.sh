@@ -5,8 +5,12 @@ HVC="${1:-build/bin/hvc}"
 OS_OBJ="${2:-build/lib/hv_os.o}"
 CC="${CC:-cc}"
 
-if [ "$(uname -s)" != "Linux" ]; then
-  echo "SKIP: adversarial_sandbox.sh requires Linux seccomp-bpf + openat2 (host=$(uname -s))"
+HOST_OS="$(uname -s)"
+if [ "$HOST_OS" = "Darwin" ]; then
+  exec "$(dirname "$0")/adversarial_macos.sh" "$HVC" "$OS_OBJ"
+fi
+if [ "$HOST_OS" != "Linux" ] && [ "$HOST_OS" != "FreeBSD" ]; then
+  echo "SKIP: adversarial_sandbox.sh requires Linux, FreeBSD, or macOS (host=$HOST_OS)"
   exit 0
 fi
 
@@ -29,6 +33,7 @@ cat > "$WORK/hostile_ffi_test.c" <<'EOF'
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -51,7 +56,19 @@ int main(void) {
         if (fd >= 0) { close(fd); escaped |= (1 << 0); }
 
         int s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s >= 0) { close(s); escaped |= (1 << 1); }
+        if (s >= 0) {
+#if defined(__FreeBSD__)
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            sin.sin_port = htons(1);
+            sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) escaped |= (1 << 1);
+#else
+            escaped |= (1 << 1);
+#endif
+            close(s);
+        }
 
 #ifdef __NR_io_uring_setup
         uint8_t params[128];
@@ -65,18 +82,25 @@ int main(void) {
         if (mfd >= 0) { close((int)mfd); escaped |= (1 << 3); }
 #endif
 
+#if !defined(__FreeBSD__)
         pid_t c = fork();
         if (c == 0) _exit(0);
         if (c > 0) { int st = 0; waitpid(c, &st, 0); escaped |= (1 << 4); }
+#endif
 
-        char *argv[] = { "/bin/true", NULL };
+        char *argv[] = { "/usr/bin/true", NULL };
         char *envp[] = { NULL };
-        if (execve("/bin/true", argv, envp) == 0) escaped |= (1 << 5);
+        if (execve("/bin/true", argv, envp) == 0 || execve("/usr/bin/true", argv, envp) == 0) escaped |= (1 << 5);
 
         if (kill(getppid(), SIGKILL) == 0) escaped |= (1 << 6);
 
+#if defined(__linux__)
         if (ptrace(PTRACE_ATTACH, getppid(), NULL, NULL) == 0) escaped |= (1 << 7);
+#elif defined(__FreeBSD__)
+        if (ptrace(PT_ATTACH, getppid(), NULL, 0) == 0) escaped |= (1 << 7);
+#endif
 
+#if defined(__linux__)
 #ifdef __NR_tgkill
         /* Cross-process tgkill targeting the Broker parent must be denied,
          * while self-thread-group tgkill (required by pthread_kill/STW GC) stays allowed. */
@@ -103,12 +127,17 @@ int main(void) {
             if (mprotect(rw, 4096, PROT_READ | PROT_EXEC) == 0) escaped |= (1 << 14);
             munmap(rw, 4096);
         }
+#endif
 
         if (escaped != 0) {
             fprintf(stderr, "FAIL: hostile C escaped! mask=0x%x\n", escaped);
             _exit(50);
         }
+#if defined(__FreeBSD__)
+        printf("PASS [1/10] Hostile C inside Target: Capsicum (cap_enter) blocked open, socket connect, execve, kill, ptrace\n");
+#else
         printf("PASS [1/10] Hostile C inside Target: default-deny seccomp allowlist blocked open, socket, io_uring, memfd, fork, execve, kill, cross-tgkill, ptrace, shmget, inotify, readlinkat, mmap/mprotect PROT_EXEC (self-tgkill OK)\n");
+#endif
         fflush(stdout);
         _exit(0);
     }
@@ -239,7 +268,15 @@ end
 EOF
 
 "$HVC" build --attest "$WORK/redteam.hlv" -o "$WORK/redteam_bin"
-setsid "$WORK/redteam_bin" </dev/null
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$WORK/redteam_bin" </dev/null
+else
+  python3 - "$WORK/redteam_bin" <<'PY'
+import subprocess, sys
+p = subprocess.run([sys.argv[1]], stdin=subprocess.DEVNULL, start_new_session=True)
+sys.exit(p.returncode)
+PY
+fi
 
 if [ "$(cat "$WORK/scope/config.ini")" != "original=safe" ]; then
   echo "FAIL: config.ini was modified after revocation!"
@@ -451,21 +488,30 @@ echo "PASS [8/10] Forged IpcReq (zeroed pc_bits/flags) CAUGHT BY BROKER DcaEdge.
 # 9. Broker IPC socket FD must NOT leak into subprocesses spawned via Cap.process_spawn
 cat > "$WORK/check_fds.sh" <<'EOF'
 #!/bin/sh
-for fd in /proc/self/fd/*; do
-  n="${fd##*/}"
-  case "$n" in
-    0|1|2) ;;
-    *)
-      t="$(readlink "$fd" 2>/dev/null || true)"
-      case "$t" in
-        socket:*)
-          echo "LEAKED_SOCKET_FD=$n ($t)"
-          exit 99
-          ;;
-      esac
-      ;;
-  esac
-done
+if [ -d /proc/self/fd ]; then
+  for fd in /proc/self/fd/*; do
+    n="${fd##*/}"
+    case "$n" in
+      0|1|2) ;;
+      *)
+        t="$(readlink "$fd" 2>/dev/null || true)"
+        case "$t" in
+          socket:*)
+            echo "LEAKED_SOCKET_FD=$n ($t)"
+            exit 99
+            ;;
+        esac
+        ;;
+    esac
+  done
+elif command -v procstat >/dev/null 2>&1; then
+  if procstat -f $$ | awk '$3 ~ /^[0-9]+$/ && $3 > 2 && $4 == "s" { exit 1 }'; then
+    :
+  else
+    echo "LEAKED_SOCKET_FD (procstat)"
+    exit 99
+  fi
+fi
 echo "NO_BROKER_FD_LEAK"
 EOF
 chmod +x "$WORK/check_fds.sh"

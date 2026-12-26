@@ -45,11 +45,22 @@ class FlowReportLine
   end
 end
 
+class ImportedHlvMod
+  mod_path: String
+  alias: String
+  file_path: String
+  prog: par.HvProgram
+
+  def initialize(@mod_path: String, @alias: String, @file_path: String, @prog: par.HvProgram)
+  end
+end
+
 class FlowResult
   errors: Array[String]
   reports: Array[FlowReportLine]
   hvbc_bytes: Array[U8]
   imported_files: Array[String]
+  imported_hlv_mods: Array[ImportedHlvMod]
   ffi_unverified: Bool
   policy_strict: Bool
 
@@ -58,6 +69,7 @@ class FlowResult
     @reports = Array[FlowReportLine].new()
     @hvbc_bytes = Array[U8].new()
     @imported_files = Array[String].new()
+    @imported_hlv_mods = Array[ImportedHlvMod].new()
     @ffi_unverified = false
   end
 end
@@ -151,6 +163,7 @@ end
 
 class FlowChecker
   prog: par.HvProgram
+  cur_prog: par.HvProgram
   policy_strict: Bool
   allow_trusted_ffi: Bool
   res: FlowResult
@@ -159,8 +172,10 @@ class FlowChecker
   has_res_meta_handler: Bool
   has_pc_meta_handler: Bool
   include_dirs: Array[String]
+  imported_hlv: Array[ImportedHlvMod]
 
   def initialize(@prog: par.HvProgram, @policy_strict: Bool, @allow_trusted_ffi: Bool)
+    @cur_prog = prog
     @res = FlowResult.new(policy_strict)
     pflags: U16 = 0
     if policy_strict
@@ -171,13 +186,18 @@ class FlowChecker
     @has_res_meta_handler = false
     @has_pc_meta_handler = false
     @include_dirs = Array[String].new()
+    @imported_hlv = Array[ImportedHlvMod].new()
+    self.register_meta_flags(prog)
+  end
+
+  def register_meta_flags(p: par.HvProgram) -> Void
     mi: Usize = 0
-    while mi < prog.metas.len
+    while mi < p.metas.len
       hi: Usize = 0
-      while hi < prog.metas[mi].handlers.len
-        if prog.metas[mi].handlers[hi].event_kind == hvt.EventKind.residual_exceeded
+      while hi < p.metas[mi].handlers.len
+        if p.metas[mi].handlers[hi].event_kind == hvt.EventKind.residual_exceeded
           @has_res_meta_handler = true
-        elsif prog.metas[mi].handlers[hi].event_kind == hvt.EventKind.branch_budget_exceeded
+        elsif p.metas[mi].handlers[hi].event_kind == hvt.EventKind.branch_budget_exceeded
           @has_pc_meta_handler = true
         end
         hi += 1
@@ -190,24 +210,74 @@ class FlowChecker
     @res.errors.push("line #{line}: #{msg}")
   end
 
-  def find_extern(name: String) -> par.HvExternDecl?
+  def find_dot_pos(s: String) -> Usize
+    p = s.cstr
     i: Usize = 0
-    while i < @prog.externs.len
-      if @prog.externs[i].name == name
-        return @prog.externs[i]
+    while i < s.len
+      if p[i] == 46
+        return i
       end
       i += 1
+    end
+    s.len
+  end
+
+  def find_extern(name: String) -> par.HvExternDecl?
+    i: Usize = 0
+    while i < @cur_prog.externs.len
+      if @cur_prog.externs[i].name == name
+        return @cur_prog.externs[i]
+      end
+      i += 1
+    end
+    dot = self.find_dot_pos(name)
+    if dot > 0 and dot + 1 < name.len
+      alias_p = name.slice(0, dot).to_string
+      sym_p = name.slice(dot + 1, name.len).to_string
+      mi: Usize = 0
+      while mi < @imported_hlv.len
+        m = @imported_hlv[mi]
+        if m.alias == alias_p
+          ei: Usize = 0
+          while ei < m.prog.externs.len
+            if m.prog.externs[ei].name == sym_p
+              return m.prog.externs[ei]
+            end
+            ei += 1
+          end
+        end
+        mi += 1
+      end
     end
     nil
   end
 
   def find_func(name: String) -> par.HvFuncDecl?
     i: Usize = 0
-    while i < @prog.funcs.len
-      if @prog.funcs[i].name == name
-        return @prog.funcs[i]
+    while i < @cur_prog.funcs.len
+      if @cur_prog.funcs[i].name == name
+        return @cur_prog.funcs[i]
       end
       i += 1
+    end
+    dot = self.find_dot_pos(name)
+    if dot > 0 and dot + 1 < name.len
+      alias_p = name.slice(0, dot).to_string
+      sym_p = name.slice(dot + 1, name.len).to_string
+      mi: Usize = 0
+      while mi < @imported_hlv.len
+        m = @imported_hlv[mi]
+        if m.alias == alias_p
+          fi: Usize = 0
+          while fi < m.prog.funcs.len
+            if m.prog.funcs[fi].name == sym_p
+              return m.prog.funcs[fi]
+            end
+            fi += 1
+          end
+        end
+        mi += 1
+      end
     end
     nil
   end
@@ -354,6 +424,63 @@ class FlowChecker
     ""
   end
 
+  def extract_import_alias(imp_line: String, mod_path: String) -> String
+    p = imp_line.cstr
+    n = imp_line.len
+    i: Usize = 0
+    while i + 4 <= n
+      if p[i] == 32 and p[i + 1] == 97 and p[i + 2] == 115 and (p[i + 3] == 32 or p[i + 3] == 9)
+        k = i + 4
+        while k < n and (p[k] == 32 or p[k] == 9)
+          k += 1
+        end
+        s = k
+        while k < n and p[k] != 32 and p[k] != 9 and p[k] != 10 and p[k] != 13 and p[k] != 35
+          k += 1
+        end
+        if k > s
+          return imp_line.slice(s, k).to_string
+        end
+      end
+      i += 1
+    end
+    # Default alias is the final path segment after '/'.
+    mp = mod_path.cstr
+    last_slash: Usize = 0
+    has_slash = false
+    j: Usize = 0
+    while j < mod_path.len
+      if mp[j] == 47
+        last_slash = j
+        has_slash = true
+      end
+      j += 1
+    end
+    if has_slash and last_slash + 1 < mod_path.len
+      return mod_path.slice(last_slash + 1, mod_path.len).to_string
+    end
+    mod_path
+  end
+
+  def resolve_hlv_import(mod_path: String) -> String
+    cand = "#{mod_path}.hlv"
+    if fs.exists(cand)
+      return cand
+    end
+    di: Usize = 0
+    while di < @include_dirs.len
+      dir = @include_dirs[di]
+      if dir.len > 0
+        cand2 = "#{dir}/#{mod_path}.hlv"
+        if fs.exists(cand2)
+          return cand2
+        end
+      end
+      di += 1
+    end
+    ""
+  end
+
   def resolve_hln_import(mod_path: String) -> String
     cand = "#{mod_path}.hln"
     if fs.exists(cand)
@@ -392,25 +519,57 @@ class FlowChecker
     while ii < imports.len
       mod_path = self.extract_import_path(imports[ii])
       if mod_path.len > 0 and mod_path != "std/hv" and mod_path != "std/result" and mod_path != "std/hex" and mod_path != "std/binary"
-        cand = self.resolve_hln_import(mod_path)
-        if cand.len > 0 and !self.is_visited_mod(visited, cand)
-          visited.push(cand)
-          src_opt = fs.read_file(cand)
-          if src_opt != nil
-            sub_prog = par.parse_source(src_opt)
-            ei: Usize = 0
-            while ei < sub_prog.externs.len
-              ex = sub_prog.externs[ei]
-              if !ex.has_opaque
-                if @allow_trusted_ffi
-                  @res.ffi_unverified = true
-                else
-                  self.add_err(ex.line, "imported .hln module '#{cand}' declares unannotated extern \"C\" def '#{ex.name}' without @[opaque]")
-                end
+        cand_hv = self.resolve_hlv_import(mod_path)
+        if cand_hv.len > 0
+          if !self.is_visited_mod(visited, cand_hv)
+            visited.push(cand_hv)
+            src_hv = fs.read_file(cand_hv)
+            if src_hv != nil
+              sub_hv = par.parse_source(src_hv)
+              pei: Usize = 0
+              while pei < sub_hv.errors.len
+                self.add_err(0, "imported .hlv module '#{cand_hv}': parse error: #{sub_hv.errors[pei]}")
+                pei += 1
               end
-              ei += 1
+              ehi: Usize = 0
+              while ehi < sub_hv.externs.len
+                exh = sub_hv.externs[ehi]
+                if !exh.has_opaque
+                  if @allow_trusted_ffi
+                    @res.ffi_unverified = true
+                  else
+                    self.add_err(exh.line, "imported .hlv module '#{cand_hv}' declares unannotated extern \"C\" def '#{exh.name}' without @[opaque]")
+                  end
+                end
+                ehi += 1
+              end
+              self.register_meta_flags(sub_hv)
+              alias = self.extract_import_alias(imports[ii], mod_path)
+              @imported_hlv.push(ImportedHlvMod.new(mod_path, alias, cand_hv, sub_hv))
+              self.scan_hln_imports_recursive(sub_hv.imports, visited, depth + 1)
             end
-            self.scan_hln_imports_recursive(sub_prog.imports, visited, depth + 1)
+          end
+        else
+          cand = self.resolve_hln_import(mod_path)
+          if cand.len > 0 and !self.is_visited_mod(visited, cand)
+            visited.push(cand)
+            src_opt = fs.read_file(cand)
+            if src_opt != nil
+              sub_prog = par.parse_source(src_opt)
+              ei: Usize = 0
+              while ei < sub_prog.externs.len
+                ex = sub_prog.externs[ei]
+                if !ex.has_opaque
+                  if @allow_trusted_ffi
+                    @res.ffi_unverified = true
+                  else
+                    self.add_err(ex.line, "imported .hln module '#{cand}' declares unannotated extern \"C\" def '#{ex.name}' without @[opaque]")
+                  end
+                end
+                ei += 1
+              end
+              self.scan_hln_imports_recursive(sub_prog.imports, visited, depth + 1)
+            end
           end
         end
       end
@@ -1171,15 +1330,42 @@ class FlowChecker
     self.check_stmts_tail(fn_decl, env, stmts, cur_pc_q8, active_intent, dca_states, next_dca_state_ptr, true, &to, &tp, &tr)
   end
 
-  def check_funcs() -> Void
+  def rebase_stmts_intent_ids(stmts: Array[par.FlowStmt], next_id: Ptr[U32]) -> Void
+    i: Usize = 0
+    while i < stmts.len
+      st = stmts[i]
+      if st.kind == par.FlowStmtKind.intent_stmt
+        ispec = st.intent_spec
+        if ispec != nil
+          ispec.intent_id = next_id.*
+          next_id.* = next_id.* + 1
+        end
+      end
+      if st.body.len > 0
+        self.rebase_stmts_intent_ids(st.body, next_id)
+      end
+      if st.else_body.len > 0
+        self.rebase_stmts_intent_ids(st.else_body, next_id)
+      end
+      ai: Usize = 0
+      while ai < st.arms.len
+        self.rebase_stmts_intent_ids(st.arms[ai].body, next_id)
+        ai += 1
+      end
+      i += 1
+    end
+  end
+
+  def check_prog_funcs(p: par.HvProgram) -> Void
+    @cur_prog = p
     fi: Usize = 0
-    while fi < @prog.funcs.len
-      fn_decl = @prog.funcs[fi]
+    while fi < p.funcs.len
+      fn_decl = p.funcs[fi]
       env = Array[VarFlow].new()
       pi: Usize = 0
       while pi < fn_decl.params.len
-        p = fn_decl.params[pi]
-        env.push(VarFlow.new(p.name, p.origin, 0, 0))
+        prm = fn_decl.params[pi]
+        env.push(VarFlow.new(prm.name, prm.origin, 0, 0))
         pi += 1
       end
       root_states = Array[U16].new()
@@ -1188,6 +1374,34 @@ class FlowChecker
       self.check_stmts(fn_decl, env, fn_decl.body, 0, nil, root_states, &root_next_st)
       fi += 1
     end
+  end
+
+  def check_funcs() -> Void
+    # Assign globally unique intent_ids across entry and all imported .hlv modules.
+    next_intent_id: U32 = 1
+    ef: Usize = 0
+    while ef < @prog.funcs.len
+      self.rebase_stmts_intent_ids(@prog.funcs[ef].body, &next_intent_id)
+      ef += 1
+    end
+    mi: Usize = 0
+    while mi < @imported_hlv.len
+      mp = @imported_hlv[mi].prog
+      mf: Usize = 0
+      while mf < mp.funcs.len
+        self.rebase_stmts_intent_ids(mp.funcs[mf].body, &next_intent_id)
+        mf += 1
+      end
+      mi += 1
+    end
+    self.check_prog_funcs(@prog)
+    mi2: Usize = 0
+    while mi2 < @imported_hlv.len
+      self.check_prog_funcs(@imported_hlv[mi2].prog)
+      mi2 += 1
+    end
+    @cur_prog = @prog
+    @res.imported_hlv_mods = @imported_hlv
   end
 
   # Map event field name to Broker read-only register index r0..r9, or -1 if invalid.
@@ -1376,11 +1590,10 @@ class FlowChecker
     returned
   end
 
-  def compile_metas() -> Void
-    seen_events = Array[U16].new()
+  def compile_metas_for(p: par.HvProgram, seen_events: Array[U16]) -> Void
     mi: Usize = 0
-    while mi < @prog.metas.len
-      md = @prog.metas[mi]
+    while mi < p.metas.len
+      md = p.metas[mi]
       hi: Usize = 0
       while hi < md.handlers.len
         h = md.handlers[hi]
@@ -1399,6 +1612,16 @@ class FlowChecker
         @builder.add_handler(h.event_kind, pc_start, pc_end)
         hi += 1
       end
+      mi += 1
+    end
+  end
+
+  def compile_metas() -> Void
+    seen_events = Array[U16].new()
+    self.compile_metas_for(@prog, seen_events)
+    mi: Usize = 0
+    while mi < @imported_hlv.len
+      self.compile_metas_for(@imported_hlv[mi].prog, seen_events)
       mi += 1
     end
   end

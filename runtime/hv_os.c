@@ -115,6 +115,313 @@ static int hv_decode_key_bytes(const uint8_t *raw, size_t n, uint8_t out_seed[32
     return -1;
 }
 
+static uint32_t hv_unpack_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static int hv_parse_host_port(const char *bare, char *host, size_t host_cap, char *port, size_t port_cap) {
+    if (!bare || bare[0] == '\0') return -1;
+    if (bare[0] == '[') {
+        const char *rb = strchr(bare + 1, ']');
+        if (!rb || rb[1] != ':' || rb[2] == '\0') return -1;
+        size_t hlen = (size_t)(rb - (bare + 1));
+        size_t plen = strlen(rb + 2);
+        if (hlen == 0 || hlen >= host_cap || plen >= port_cap) return -1;
+        memcpy(host, bare + 1, hlen);
+        host[hlen] = '\0';
+        memcpy(port, rb + 2, plen + 1);
+        return 0;
+    }
+    const char *colon = strrchr(bare, ':');
+    if (!colon || colon == bare || colon[1] == '\0') return -1;
+    size_t hlen = (size_t)(colon - bare);
+    size_t plen = strlen(colon + 1);
+    if (hlen >= host_cap || plen >= port_cap) return -1;
+    memcpy(host, bare, hlen);
+    host[hlen] = '\0';
+    memcpy(port, colon + 1, plen + 1);
+    return 0;
+}
+
+static int hv_ipv4_is_private_or_special(const uint8_t ip[4]) {
+    if (ip[0] == 0) return 1;                                    /* RFC 1122 /8 current network */
+    if (ip[0] == 10) return 1;                                   /* RFC 1918 /8 private */
+    if (ip[0] == 100 && (ip[1] & 0xC0) == 64) return 1;          /* RFC 6598 /10 CGNAT */
+    if (ip[0] == 127) return 1;                                  /* RFC 1122 /8 loopback */
+    if (ip[0] == 169 && ip[1] == 254) return 1;                  /* RFC 3927 /16 link-local / IMDS */
+    if (ip[0] == 172 && (ip[1] & 0xF0) == 16) return 1;          /* RFC 1918 /12 private */
+    if (ip[0] == 192 && ip[1] == 168) return 1;                  /* RFC 1918 /16 private */
+    if (ip[0] == 192 && ip[1] == 0 && ip[2] == 0) return 1;      /* RFC 6890 /24 IETF protocol */
+    if (ip[0] >= 224) return 1;                                  /* multicast + reserved */
+    return 0;
+}
+
+static int hv_ipv6_is_private_or_special(const uint8_t ip[16]) {
+    int all_zero = 1;
+    for (int i = 0; i < 15; i++) {
+        if (ip[i] != 0) { all_zero = 0; break; }
+    }
+    if (all_zero && (ip[15] == 0 || ip[15] == 1)) return 1;      /* :: and ::1 */
+    if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80) return 1;       /* fe80::/10 link-local */
+    if ((ip[0] & 0xFE) == 0xFC) return 1;                        /* fc00::/7 ULA */
+    if (ip[0] == 0xFF) return 1;                                 /* ff00::/8 multicast */
+    /* IPv4-mapped IPv6 ::ffff:0:0/96 */
+    int v4m = 1;
+    for (int i = 0; i < 10; i++) {
+        if (ip[i] != 0) { v4m = 0; break; }
+    }
+    if (v4m && ip[10] == 0xFF && ip[11] == 0xFF) {
+        return hv_ipv4_is_private_or_special(ip + 12);
+    }
+    return 0;
+}
+
+static int hv_decode_hex_buf(const char *s, size_t slen, uint8_t *out, size_t out_cap, uint32_t *out_len) {
+    while (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r' || s[slen - 1] == ' ' || s[slen - 1] == '\t')) slen--;
+    if (slen == 0 || (slen & 1) != 0) return -1;
+    size_t n = slen / 2;
+    if (n > out_cap) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int hi = hv_hex_nibble(s[i * 2]);
+        int lo = hv_hex_nibble(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    if (out_len) *out_len = (uint32_t)n;
+    return 0;
+}
+
+/* Parse key=value FIDO2 credential file:
+ *   rp_id=hv.local
+ *   cred_id=<hex>
+ *   ed25519_pubkey=<64-hex> */
+static int hv_parse_fido_cred_text(
+    const char *buf,
+    size_t len,
+    char *out_rp_id,
+    uint32_t rp_cap,
+    uint8_t *out_cred_id,
+    uint32_t cred_cap,
+    uint32_t *out_cred_len,
+    uint8_t out_pk[32]
+) {
+    int has_cred = 0, has_pk = 0;
+    if (rp_cap > 8) {
+        memcpy(out_rp_id, "hv.local", 9);
+    } else if (rp_cap > 0) {
+        out_rp_id[0] = '\0';
+    }
+    size_t pos = 0;
+    while (pos < len) {
+        size_t nl = pos;
+        while (nl < len && buf[nl] != '\n' && buf[nl] != '\r') nl++;
+        size_t lstart = pos;
+        while (lstart < nl && (buf[lstart] == ' ' || buf[lstart] == '\t')) lstart++;
+        size_t lend = nl;
+        while (lend > lstart && (buf[lend - 1] == ' ' || buf[lend - 1] == '\t')) lend--;
+        if (lend > lstart && buf[lstart] != '#') {
+            const char *line = buf + lstart;
+            size_t llen = lend - lstart;
+            if (llen > 6 && memcmp(line, "rp_id=", 6) == 0) {
+                size_t vlen = llen - 6;
+                if (vlen > 0 && vlen < (size_t)rp_cap) {
+                    memcpy(out_rp_id, line + 6, vlen);
+                    out_rp_id[vlen] = '\0';
+                }
+            } else if (llen > 8 && memcmp(line, "cred_id=", 8) == 0) {
+                if (hv_decode_hex_buf(line + 8, llen - 8, out_cred_id, (size_t)cred_cap, out_cred_len) == 0) {
+                    has_cred = 1;
+                }
+            } else if (llen > 15 && memcmp(line, "ed25519_pubkey=", 15) == 0) {
+                uint32_t pk_n = 0;
+                if (hv_decode_hex_buf(line + 15, llen - 15, out_pk, 32, &pk_n) == 0 && pk_n == 32) {
+                    has_pk = 1;
+                }
+            }
+        }
+        pos = nl;
+        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
+    }
+    return (has_cred && has_pk) ? 1 : 0;
+}
+
+/* Minimal CBOR encoding helpers for CTAP2 authenticatorGetAssertion (command 0x02). */
+static int hv_cbor_put_hdr(uint8_t *out, size_t cap, size_t *off, uint8_t major, uint64_t val) {
+    uint8_t mt = (uint8_t)(major << 5);
+    if (val < 24) {
+        if (*off + 1 > cap) return -1;
+        out[(*off)++] = (uint8_t)(mt | (uint8_t)val);
+    } else if (val <= 0xFF) {
+        if (*off + 2 > cap) return -1;
+        out[(*off)++] = (uint8_t)(mt | 24);
+        out[(*off)++] = (uint8_t)val;
+    } else if (val <= 0xFFFF) {
+        if (*off + 3 > cap) return -1;
+        out[(*off)++] = (uint8_t)(mt | 25);
+        out[(*off)++] = (uint8_t)(val >> 8);
+        out[(*off)++] = (uint8_t)(val & 0xFF);
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+static int hv_cbor_put_bytes(uint8_t *out, size_t cap, size_t *off, uint8_t major, const uint8_t *data, size_t len) {
+    if (hv_cbor_put_hdr(out, cap, off, major, (uint64_t)len) != 0) return -1;
+    if (*off + len > cap) return -1;
+    if (len > 0) memcpy(out + *off, data, len);
+    *off += len;
+    return 0;
+}
+
+/* Encode CTAP2 command 0x02 (authenticatorGetAssertion):
+ * { 1: rpId, 2: clientDataHash, 3: [{ "id": cred_id, "type": "public-key" }], 5: { "up": true } } */
+static int hv_ctap2_encode_get_assertion(
+    const uint8_t client_hash32[32],
+    const char *rp_id,
+    const uint8_t *cred_id,
+    uint32_t cred_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    size_t off = 0;
+    if (out_cap < 16 || !rp_id || !cred_id || cred_len == 0) return -1;
+    out_buf[off++] = 0x02; /* CTAP2 authenticatorGetAssertion */
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 5, 4) != 0) return -1; /* 4-entry map */
+    /* 1: rpId (tstr) */
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 0, 1) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 3, (const uint8_t *)rp_id, strlen(rp_id)) != 0) return -1;
+    /* 2: clientDataHash (bstr 32) */
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 0, 2) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 2, client_hash32, 32) != 0) return -1;
+    /* 3: allowList (array of 1 PublicKeyCredentialDescriptor) */
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 0, 3) != 0) return -1;
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 4, 1) != 0) return -1;
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 5, 2) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 3, (const uint8_t *)"id", 2) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 2, cred_id, (size_t)cred_len) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 3, (const uint8_t *)"type", 4) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 3, (const uint8_t *)"public-key", 10) != 0) return -1;
+    /* 5: options { "up": true } */
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 0, 5) != 0) return -1;
+    if (hv_cbor_put_hdr(out_buf, out_cap, &off, 5, 1) != 0) return -1;
+    if (hv_cbor_put_bytes(out_buf, out_cap, &off, 3, (const uint8_t *)"up", 2) != 0) return -1;
+    if (off + 1 > out_cap) return -1;
+    out_buf[off++] = 0xF5; /* CBOR true */
+    *out_len = off;
+    return 0;
+}
+
+static int hv_cbor_read_hdr(const uint8_t *buf, size_t len, size_t *off, uint8_t *out_major, uint64_t *out_val) {
+    if (*off >= len) return -1;
+    uint8_t b = buf[(*off)++];
+    *out_major = (uint8_t)(b >> 5);
+    uint8_t ai = (uint8_t)(b & 0x1F);
+    if (ai < 24) {
+        *out_val = (uint64_t)ai;
+    } else if (ai == 24) {
+        if (*off + 1 > len) return -1;
+        *out_val = (uint64_t)buf[(*off)++];
+    } else if (ai == 25) {
+        if (*off + 2 > len) return -1;
+        *out_val = ((uint64_t)buf[*off] << 8) | (uint64_t)buf[*off + 1];
+        *off += 2;
+    } else if (ai == 26) {
+        if (*off + 4 > len) return -1;
+        *out_val = ((uint64_t)buf[*off] << 24) | ((uint64_t)buf[*off + 1] << 16)
+                 | ((uint64_t)buf[*off + 2] << 8) | (uint64_t)buf[*off + 3];
+        *off += 4;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+static int hv_cbor_skip_item(const uint8_t *buf, size_t len, size_t *off, int depth) {
+    if (depth > 8) return -1;
+    uint8_t major = 0;
+    uint64_t val = 0;
+    if (hv_cbor_read_hdr(buf, len, off, &major, &val) != 0) return -1;
+    if (major == 0 || major == 1 || major == 7) {
+        return 0;
+    }
+    if (major == 2 || major == 3) {
+        if (val > (uint64_t)(len - *off)) return -1;
+        *off += (size_t)val;
+        return 0;
+    }
+    if (major == 4) {
+        if (val > 64) return -1;
+        for (uint64_t i = 0; i < val; i++) {
+            if (hv_cbor_skip_item(buf, len, off, depth + 1) != 0) return -1;
+        }
+        return 0;
+    }
+    if (major == 5) {
+        if (val > 64) return -1;
+        for (uint64_t i = 0; i < val; i++) {
+            if (hv_cbor_skip_item(buf, len, off, depth + 1) != 0) return -1;
+            if (hv_cbor_skip_item(buf, len, off, depth + 1) != 0) return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* Parse CTAP2 GetAssertion CBOR response (starting with 1-byte status code):
+ * Extracts map key 2 (authData bstr) and key 3 (signature bstr). */
+static int hv_ctap2_parse_get_assertion_resp(
+    const uint8_t *payload,
+    size_t plen,
+    uint8_t *out_auth_data,
+    uint32_t auth_cap,
+    uint32_t *out_auth_len,
+    uint8_t *out_sig,
+    uint32_t sig_cap,
+    uint32_t *out_sig_len
+) {
+    if (!payload || plen < 2) return -1;
+    if (payload[0] != 0x00) return -2; /* Non-OK CTAP2 status (e.g. 0x2D UP denied / 0x2E no creds) */
+    size_t off = 1;
+    uint8_t major = 0;
+    uint64_t map_len = 0;
+    if (hv_cbor_read_hdr(payload, plen, &off, &major, &map_len) != 0 || major != 5 || map_len > 16) {
+        return -1;
+    }
+    int got_auth = 0, got_sig = 0;
+    for (uint64_t i = 0; i < map_len; i++) {
+        uint8_t km = 0;
+        uint64_t kv = 0;
+        if (hv_cbor_read_hdr(payload, plen, &off, &km, &kv) != 0) return -1;
+        if (km == 0 && kv == 2) {
+            uint8_t vm = 0;
+            uint64_t vl = 0;
+            if (hv_cbor_read_hdr(payload, plen, &off, &vm, &vl) != 0 || vm != 2) return -1;
+            if (vl > (uint64_t)(plen - off) || vl > (uint64_t)auth_cap) return -1;
+            if (vl > 0) memcpy(out_auth_data, payload + off, (size_t)vl);
+            *out_auth_len = (uint32_t)vl;
+            off += (size_t)vl;
+            got_auth = 1;
+        } else if (km == 0 && kv == 3) {
+            uint8_t vm = 0;
+            uint64_t vl = 0;
+            if (hv_cbor_read_hdr(payload, plen, &off, &vm, &vl) != 0 || vm != 2) return -1;
+            if (vl > (uint64_t)(plen - off) || vl > (uint64_t)sig_cap) return -1;
+            if (vl > 0) memcpy(out_sig, payload + off, (size_t)vl);
+            *out_sig_len = (uint32_t)vl;
+            off += (size_t)vl;
+            got_sig = 1;
+        } else {
+            if (hv_cbor_skip_item(payload, plen, &off, 0) != 0) return -1;
+        }
+    }
+    return (got_auth && got_sig) ? 0 : -1;
+}
+
 #if defined(_WIN32)
 
 #define HV_WIN_MAX_SCOPES 16
@@ -131,15 +438,98 @@ typedef struct HvWinIpc {
     HANDLE con_in;
     HANDLE con_out;
     HANDLE ledger_h;
+    HANDLE ledger_sig_h;
     uint8_t *shm_ring;
     size_t shm_size;
 } HvWinIpc;
 
-static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+static HvWinIpc g_hv_win = { 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+static SRWLOCK g_hv_win_ipc_mu = SRWLOCK_INIT;
+static __declspec(thread) uint8_t g_hv_win_dyn_orig = 0;
+static __declspec(thread) uint16_t g_hv_win_dyn_pc_q8 = 0;
+static __declspec(thread) uint16_t g_hv_win_dyn_res_q8 = 0;
 static HANDLE g_hv_win_host_rx = NULL;
 static HANDLE g_hv_win_host_tx = NULL;
 static char g_win_scopes[HV_WIN_MAX_SCOPES][HV_MAX_PATH_LEN];
 static int g_win_scope_used[HV_WIN_MAX_SCOPES];
+#define HV_WIN_MAX_STREAMS 8
+static HANDLE g_win_streams[HV_WIN_MAX_STREAMS];
+typedef struct HvWinNetStream {
+    int used;
+    SOCKET sock;
+    int is_tls;
+    void *tls_conn;
+} HvWinNetStream;
+static HvWinNetStream g_win_net_streams[4];
+
+void hv_os_ipc_lock(void) { AcquireSRWLockExclusive(&g_hv_win_ipc_mu); }
+void hv_os_ipc_unlock(void) { ReleaseSRWLockExclusive(&g_hv_win_ipc_mu); }
+void hv_os_dyn_flow_set(uint8_t orig, uint16_t pc_q8, uint16_t res_q8) {
+    g_hv_win_dyn_orig = orig;
+    g_hv_win_dyn_pc_q8 = pc_q8;
+    g_hv_win_dyn_res_q8 = res_q8;
+}
+void hv_os_dyn_flow_clear(void) {
+    g_hv_win_dyn_orig = 0;
+    g_hv_win_dyn_pc_q8 = 0;
+    g_hv_win_dyn_res_q8 = 0;
+}
+uint8_t hv_os_dyn_flow_origin(void) { return g_hv_win_dyn_orig; }
+uint16_t hv_os_dyn_flow_pc_q8(void) { return g_hv_win_dyn_pc_q8; }
+uint16_t hv_os_dyn_flow_res_q8(void) { return g_hv_win_dyn_res_q8; }
+
+static int hv_win_is_explicit_ip_or_localhost(const char *host) {
+    if (!host || host[0] == '\0') return 0;
+    if (_stricmp(host, "localhost") == 0 || _stricmp(host, "localhost.") == 0) return 1;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host, &v4) == 1) return 1;
+    if (inet_pton(AF_INET6, host, &v6) == 1) return 1;
+    return 0;
+}
+
+static int hv_win_sockaddr_is_private(const struct sockaddr *sa) {
+    if (!sa) return 1;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        return hv_ipv4_is_private_or_special((const uint8_t *)&sin->sin_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        return hv_ipv6_is_private_or_special((const uint8_t *)&sin6->sin6_addr);
+    }
+    return 1;
+}
+
+int32_t hv_os_check_resolved_ip_allowed(const char *host, const char *resolved_ip) {
+    if (!host || !resolved_ip) return -1;
+    if (hv_win_is_explicit_ip_or_localhost(host)) return 1;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, resolved_ip, &v4) == 1) {
+        return hv_ipv4_is_private_or_special((const uint8_t *)&v4) ? 0 : 1;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, resolved_ip, &v6) == 1) {
+        return hv_ipv6_is_private_or_special((const uint8_t *)&v6) ? 0 : 1;
+    }
+    return -1;
+}
+
+int32_t hv_os_get_trust_pubkey(uint8_t out_pk[32]) {
+    char val[HV_MAX_PATH_LEN];
+    DWORD vn = GetEnvironmentVariableA("HV_TRUST_PUBKEY", val, (DWORD)sizeof(val));
+    if (vn == 0) return 0;
+    if (vn >= sizeof(val)) return -1;
+    if (hv_decode_key_bytes((const uint8_t *)val, (size_t)vn, out_pk) == 0) return 1;
+    HANDLE h = CreateFileA(val, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    uint8_t buf[128];
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, (DWORD)sizeof(buf), &got, NULL);
+    CloseHandle(h);
+    if (!ok || hv_decode_key_bytes(buf, (size_t)got, out_pk) != 0) return -1;
+    return 1;
+}
 
 static int hv_win_write_all(HANDLE h, const void *buf, uint32_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -247,6 +637,28 @@ int32_t hv_os_host_spawn(const char *worker_path, const char *arg1, HvHostConn *
     out_conn->tx_handle = (int64_t)(intptr_t)h2w_w;
     out_conn->rx_handle = (int64_t)(intptr_t)w2h_r;
     return 0;
+}
+
+int32_t hv_os_host_spawn_verified(
+    const char *worker_path,
+    const char *arg1,
+    const char *expected_pubkey_hex,
+    HvHostConn *out_conn
+) {
+    uint8_t pk[32];
+    if (!expected_pubkey_hex || hv_decode_key_bytes((const uint8_t *)expected_pubkey_hex, strlen(expected_pubkey_hex), pk) != 0) {
+        return -1;
+    }
+    char prev_pk[HV_MAX_PATH_LEN];
+    DWORD pn = GetEnvironmentVariableA("HV_TRUST_PUBKEY", prev_pk, (DWORD)sizeof(prev_pk));
+    SetEnvironmentVariableA("HV_TRUST_PUBKEY", expected_pubkey_hex);
+    int32_t rc = hv_os_host_spawn(worker_path, arg1, out_conn);
+    if (pn > 0 && pn < sizeof(prev_pk)) {
+        SetEnvironmentVariableA("HV_TRUST_PUBKEY", prev_pk);
+    } else {
+        SetEnvironmentVariableA("HV_TRUST_PUBKEY", NULL);
+    }
+    return rc;
 }
 
 int32_t hv_os_host_send(const HvHostConn *conn, uint32_t msg_type, const uint8_t *data, uint32_t len) {
@@ -382,6 +794,21 @@ int32_t hv_os_ipc_init(void) {
                     (void)WriteFile(lh, hdr, 8, &wn, NULL);
                 }
                 g_hv_win.ledger_h = lh;
+            }
+            char sig_flag[32];
+            char ck_path[HV_MAX_PATH_LEN];
+            DWORD cn = GetEnvironmentVariableA("HV_LEDGER_CHECKPOINT", ck_path, (DWORD)sizeof(ck_path));
+            DWORD sf = GetEnvironmentVariableA("HV_LEDGER_SIGN", sig_flag, (DWORD)sizeof(sig_flag));
+            if ((cn == 0 || cn >= sizeof(ck_path)) && sf > 0 && sig_flag[0] == '1') {
+                int spn = snprintf(ck_path, sizeof(ck_path), "%s.sig", lpath);
+                if (spn > 0 && (size_t)spn < sizeof(ck_path)) cn = (DWORD)spn;
+            }
+            if (cn > 0 && cn < sizeof(ck_path)) {
+                HANDLE sh = CreateFileA(ck_path, GENERIC_WRITE, FILE_SHARE_READ,
+                                        &sa_noinh, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (sh != INVALID_HANDLE_VALUE) {
+                    g_hv_win.ledger_sig_h = sh;
+                }
             }
         }
     }
@@ -924,13 +1351,186 @@ int32_t hv_os_ledger_write(const uint8_t *entries_ptr, uint32_t byte_len) {
     return hv_win_write_all(g_hv_win.ledger_h, entries_ptr, byte_len);
 }
 
+int32_t hv_os_ledger_has_sig(void) {
+    return g_hv_win.ledger_sig_h ? 1 : 0;
+}
+
+int32_t hv_os_ledger_sig_write(const uint8_t *buf, uint32_t byte_len) {
+    if (!g_hv_win.ledger_sig_h || !buf || byte_len == 0) return -1;
+    int rc = hv_win_write_all(g_hv_win.ledger_sig_h, buf, byte_len);
+    FlushFileBuffers(g_hv_win.ledger_sig_h);
+    return rc;
+}
+
+static int32_t hv_win_alloc_stream(HANDLE h) {
+    for (int i = 0; i < HV_WIN_MAX_STREAMS; i++) {
+        if (!g_win_streams[i]) {
+            g_win_streams[i] = h;
+            return i;
+        }
+    }
+    return -1;
+}
+
+int32_t hv_os_open_read_scoped(int32_t dir_fd, const char *prefix, const char *full_path, uint64_t *out_size) {
+    char rel[HV_MAX_PATH_LEN];
+    if (hv_win_extract_rel(prefix, full_path, rel, sizeof(rel)) != 0) return -2;
+    char target[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, rel, target, sizeof(target));
+    if (brc != 0) return brc;
+    HANDLE h = CreateFileA(target, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER fsz;
+    if (out_size) {
+        *out_size = GetFileSizeEx(h, &fsz) && fsz.QuadPart >= 0 ? (uint64_t)fsz.QuadPart : 0;
+    }
+    int32_t id = hv_win_alloc_stream(h);
+    if (id < 0) { CloseHandle(h); return -1; }
+    return id;
+}
+
+int32_t hv_os_open_read_raw_at(int32_t dir_fd, const char *rel, uint64_t *out_size) {
+    if (!rel || rel[0] == '\0') return -1;
+    char target[HV_MAX_PATH_LEN];
+    int brc = hv_win_build_scoped_path(dir_fd, rel, target, sizeof(target));
+    if (brc != 0) return brc;
+    HANDLE h = CreateFileA(target, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER fsz;
+    if (out_size) {
+        *out_size = GetFileSizeEx(h, &fsz) && fsz.QuadPart >= 0 ? (uint64_t)fsz.QuadPart : 0;
+    }
+    int32_t id = hv_win_alloc_stream(h);
+    if (id < 0) { CloseHandle(h); return -1; }
+    return id;
+}
+
+int64_t hv_os_read_fd_chunk(int32_t sfd, uint8_t *out_buf, uint32_t max_len) {
+    if (sfd < 0 || sfd >= HV_WIN_MAX_STREAMS || !g_win_streams[sfd]) return -1;
+    HANDLE h = g_win_streams[sfd];
+    uint32_t total = 0;
+    while (total < max_len) {
+        DWORD n = 0;
+        if (!ReadFile(h, out_buf + total, (DWORD)(max_len - total), &n, NULL)) return -1;
+        if (n == 0) break;
+        total += (uint32_t)n;
+    }
+    return (int64_t)total;
+}
+
+void hv_os_close_stream_fd(int32_t sfd) {
+    if (sfd >= 0 && sfd < HV_WIN_MAX_STREAMS && g_win_streams[sfd]) {
+        CloseHandle(g_win_streams[sfd]);
+        g_win_streams[sfd] = NULL;
+    }
+}
+
+int32_t hv_os_stage_begin(
+    int32_t dir_fd,
+    const char *prefix,
+    const char *full_path,
+    uint64_t causal_id,
+    char *out_rel,
+    uint32_t rel_cap,
+    char *out_stage,
+    uint32_t stage_cap
+) {
+    if (hv_win_extract_rel(prefix, full_path, out_rel, (size_t)rel_cap) != 0) return -2;
+    int sn = snprintf(out_stage, (size_t)stage_cap, ".hv_stage.%lu.%llu",
+                      (unsigned long)GetCurrentProcessId(), (unsigned long long)causal_id);
+    if (sn <= 0 || (uint32_t)sn >= stage_cap) return -1;
+    char stage_full[HV_MAX_PATH_LEN];
+    if (hv_win_build_scoped_path(dir_fd, out_stage, stage_full, sizeof(stage_full)) != 0) return -1;
+    HANDLE h = CreateFileA(stage_full, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int32_t id = hv_win_alloc_stream(h);
+    if (id < 0) { CloseHandle(h); DeleteFileA(stage_full); return -1; }
+    return id;
+}
+
+int32_t hv_os_stage_write_chunk(int32_t sfd, const uint8_t *data, uint32_t len) {
+    if (sfd < 0 || sfd >= HV_WIN_MAX_STREAMS || !g_win_streams[sfd]) return -1;
+    return hv_win_write_all(g_win_streams[sfd], data, len);
+}
+
+int32_t hv_os_stage_finish(int32_t sfd) {
+    if (sfd < 0 || sfd >= HV_WIN_MAX_STREAMS || !g_win_streams[sfd]) return -1;
+    FlushFileBuffers(g_win_streams[sfd]);
+    CloseHandle(g_win_streams[sfd]);
+    g_win_streams[sfd] = NULL;
+    return 0;
+}
+
+void hv_os_stage_abort(int32_t dir_fd, int32_t sfd, const char *stage_name) {
+    hv_os_close_stream_fd(sfd);
+    (void)hv_os_discard_staged(dir_fd, stage_name);
+}
+
 extern void *hl_tls_connect(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, char *err_buf, size_t err_cap);
 extern int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len);
 extern int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len);
 extern void hl_tls_close(void *tls_conn);
 
+int32_t hv_os_load_fido_cred(
+    char *out_rp_id,
+    uint32_t rp_cap,
+    uint8_t *out_cred_id,
+    uint32_t cred_cap,
+    uint32_t *out_cred_len,
+    uint8_t out_ed25519_pk[32]
+) {
+    char cpath[HV_MAX_PATH_LEN];
+    DWORD cn = GetEnvironmentVariableA("HV_FIDO_CRED_FILE", cpath, (DWORD)sizeof(cpath));
+    if (cn == 0 || cn >= sizeof(cpath)) return 0;
+    HANDLE h = CreateFileA(cpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char buf[2048];
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, (DWORD)(sizeof(buf) - 1), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got == 0) return 0;
+    buf[got] = '\0';
+    return hv_parse_fido_cred_text(buf, (size_t)got, out_rp_id, rp_cap, out_cred_id, cred_cap, out_cred_len, out_ed25519_pk);
+}
+
+int32_t hv_os_fido_ctap2_assert(
+    const uint8_t client_hash32[32],
+    const char *rp_id,
+    const uint8_t *cred_id,
+    uint32_t cred_len,
+    uint8_t *out_auth_data,
+    uint32_t auth_cap,
+    uint32_t *out_auth_len,
+    uint8_t *out_sig,
+    uint32_t sig_cap,
+    uint32_t *out_sig_len
+) {
+    (void)client_hash32; (void)rp_id; (void)cred_id; (void)cred_len;
+    (void)out_auth_data; (void)auth_cap; (void)out_auth_len;
+    (void)out_sig; (void)sig_cap; (void)out_sig_len;
+    return -1;
+}
+
+int32_t hv_os_ctap2_roundtrip_on_fd(
+    int32_t fd,
+    const uint8_t client_hash32[32],
+    const char *rp_id,
+    const uint8_t *cred_id,
+    uint32_t cred_len,
+    uint8_t *out_auth_data,
+    uint32_t auth_cap,
+    uint32_t *out_auth_len,
+    uint8_t *out_sig,
+    uint32_t sig_cap,
+    uint32_t *out_sig_len
+) {
+    (void)fd; (void)client_hash32; (void)rp_id; (void)cred_id; (void)cred_len;
+    (void)out_auth_data; (void)auth_cap; (void)out_auth_len;
+    (void)out_sig; (void)sig_cap; (void)out_sig_len;
+    return -1;
+}
+
 int32_t hv_os_request_live_human(uint64_t causal_id, const char *intent_label) {
-    /* Optional dynamic WebAuthn / Windows Hello availability check, then Broker-exclusive CONIN$/CONOUT$. */
     if (!g_hv_win.con_in || !g_hv_win.con_out) {
         return -1;
     }
@@ -968,15 +1568,9 @@ int64_t hv_os_net_dial_send(
     int is_tls = (strncmp(host_port, "tls://", 6) == 0);
     int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
     const char *bare = hv_strip_net_scheme(host_port);
-    const char *colon = strrchr(bare, ':');
-    if (!colon || colon == bare || colon[1] == '\0') return -1;
     char host[256], port[32];
-    size_t hlen = (size_t)(colon - bare);
-    size_t plen = strlen(colon + 1);
-    if (hlen >= sizeof(host) || plen >= sizeof(port)) return -1;
-    memcpy(host, bare, hlen);
-    host[hlen] = '\0';
-    memcpy(port, colon + 1, plen + 1);
+    if (hv_parse_host_port(bare, host, sizeof(host), port, sizeof(port)) != 0) return -1;
+    int allow_private = hv_win_is_explicit_ip_or_localhost(host);
 
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
@@ -990,7 +1584,12 @@ int64_t hv_os_net_dial_send(
         return -1;
     }
     SOCKET s = INVALID_SOCKET;
+    int ssrf_blocked = 0;
     for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (!allow_private && hv_win_sockaddr_is_private(it->ai_addr)) {
+            ssrf_blocked = 1;
+            continue;
+        }
         s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (s == INVALID_SOCKET) continue;
         DWORD tv = 2000;
@@ -1003,7 +1602,7 @@ int64_t hv_os_net_dial_send(
     freeaddrinfo(res);
     if (s == INVALID_SOCKET) {
         WSACleanup();
-        return -1;
+        return ssrf_blocked ? -2 : -1;
     }
     if (is_udp) {
         int sn = send(s, (const char *)data, (int)data_len, 0);
@@ -1050,6 +1649,104 @@ int64_t hv_os_net_dial_send(
     closesocket(s);
     WSACleanup();
     return (int64_t)total;
+}
+
+int32_t hv_os_net_dial_begin(const char *allow_csv, const char *host_port) {
+    if (!hv_net_host_allowed(allow_csv, host_port)) return -2;
+    if (strncmp(host_port, "udp://", 6) == 0) return -1;
+    int is_tls = (strncmp(host_port, "tls://", 6) == 0);
+    int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
+    const char *bare = hv_strip_net_scheme(host_port);
+    char host[256], port[32];
+    if (hv_parse_host_port(bare, host, sizeof(host), port, sizeof(port)) != 0) return -1;
+    int allow_private = hv_win_is_explicit_ip_or_localhost(host);
+    int slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (!g_win_net_streams[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) { WSACleanup(); return -1; }
+    SOCKET s = INVALID_SOCKET;
+    int ssrf_blocked = 0;
+    for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (!allow_private && hv_win_sockaddr_is_private(it->ai_addr)) { ssrf_blocked = 1; continue; }
+        s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        DWORD tv = 5000;
+        (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+        (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+        if (connect(s, it->ai_addr, (int)it->ai_addrlen) == 0) break;
+        closesocket(s);
+        s = INVALID_SOCKET;
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCKET) { WSACleanup(); return ssrf_blocked ? -2 : -1; }
+    void *tc = NULL;
+    if (is_tls || is_tls_insec) {
+        char ebuf[128];
+        tc = hl_tls_connect((int64_t)s, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        if (!tc) { closesocket(s); WSACleanup(); return -1; }
+    }
+    g_win_net_streams[slot].used = 1;
+    g_win_net_streams[slot].sock = s;
+    g_win_net_streams[slot].is_tls = (is_tls || is_tls_insec) ? 1 : 0;
+    g_win_net_streams[slot].tls_conn = tc;
+    return slot;
+}
+
+int32_t hv_os_net_stream_write(int32_t slot, const uint8_t *data, uint32_t len) {
+    if (slot < 0 || slot >= 4 || !g_win_net_streams[slot].used) return -1;
+    if (len == 0) return 0;
+    if (g_win_net_streams[slot].is_tls) {
+        return (hl_tls_write(g_win_net_streams[slot].tls_conn, data, (size_t)len) < 0) ? -1 : 0;
+    }
+    uint32_t sent = 0;
+    while (sent < len) {
+        int n = send(g_win_net_streams[slot].sock, (const char *)(data + sent), (int)(len - sent), 0);
+        if (n <= 0) return -1;
+        sent += (uint32_t)n;
+    }
+    return 0;
+}
+
+int32_t hv_os_net_stream_finish_write(int32_t slot) {
+    if (slot < 0 || slot >= 4 || !g_win_net_streams[slot].used) return -1;
+    if (!g_win_net_streams[slot].is_tls) {
+        (void)shutdown(g_win_net_streams[slot].sock, SD_SEND);
+    }
+    return 0;
+}
+
+int64_t hv_os_net_stream_read(int32_t slot, uint8_t *out_buf, uint32_t max_len) {
+    if (slot < 0 || slot >= 4 || !g_win_net_streams[slot].used) return -1;
+    uint32_t total = 0;
+    while (total < max_len) {
+        int64_t n = g_win_net_streams[slot].is_tls
+            ? hl_tls_read(g_win_net_streams[slot].tls_conn, out_buf + total, (size_t)(max_len - total))
+            : (int64_t)recv(g_win_net_streams[slot].sock, (char *)(out_buf + total), (int)(max_len - total), 0);
+        if (n <= 0) break;
+        total += (uint32_t)n;
+    }
+    return (int64_t)total;
+}
+
+void hv_os_net_stream_close(int32_t slot) {
+    if (slot < 0 || slot >= 4 || !g_win_net_streams[slot].used) return;
+    if (g_win_net_streams[slot].is_tls && g_win_net_streams[slot].tls_conn) {
+        hl_tls_close(g_win_net_streams[slot].tls_conn);
+    } else if (g_win_net_streams[slot].sock != INVALID_SOCKET) {
+        closesocket(g_win_net_streams[slot].sock);
+    }
+    g_win_net_streams[slot].used = 0;
+    g_win_net_streams[slot].sock = INVALID_SOCKET;
+    g_win_net_streams[slot].tls_conn = NULL;
+    WSACleanup();
 }
 
 int64_t hv_os_net_listen_once(
@@ -1164,6 +1861,76 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
     return (int32_t)code;
 }
 
+int32_t hv_os_spawn_exec_packed(const char *prog, const uint8_t *packed, uint32_t packed_len) {
+    if (!prog || prog[0] == '\0' || !packed || packed_len < 8) return -1;
+    size_t off = 0;
+    uint32_t argc = hv_unpack_u32_le(packed + off); off += 4;
+    if (argc > 64) return -1;
+    char cmdline[8192];
+    int cn = snprintf(cmdline, sizeof(cmdline), "\"%s\"", prog);
+    if (cn <= 0 || (size_t)cn >= sizeof(cmdline)) return -1;
+    size_t cpos = (size_t)cn;
+    for (uint32_t i = 0; i < argc; i++) {
+        if (off + 4 > (size_t)packed_len) return -1;
+        uint32_t alen = hv_unpack_u32_le(packed + off); off += 4;
+        if (alen > (uint32_t)(packed_len - off)) return -1;
+        for (uint32_t k = 0; k < alen; k++) {
+            if (packed[off + k] == 0) return -1;
+        }
+        if (cpos + alen + 4 >= sizeof(cmdline)) return -1;
+        cmdline[cpos++] = ' ';
+        cmdline[cpos++] = '"';
+        if (alen > 0) memcpy(cmdline + cpos, packed + off, alen);
+        cpos += alen;
+        cmdline[cpos++] = '"';
+        cmdline[cpos] = '\0';
+        off += alen;
+    }
+    if (off + 4 > (size_t)packed_len) return -1;
+    uint32_t envc = hv_unpack_u32_le(packed + off); off += 4;
+    if (envc > 64) return -1;
+    char *env_block = NULL;
+    if (envc > 0) {
+        size_t need = 2;
+        size_t scan = off;
+        for (uint32_t i = 0; i < envc; i++) {
+            if (scan + 4 > (size_t)packed_len) return -1;
+            uint32_t elen = hv_unpack_u32_le(packed + scan); scan += 4;
+            if (elen > (uint32_t)(packed_len - scan)) return -1;
+            for (uint32_t k = 0; k < elen; k++) {
+                if (packed[scan + k] == 0) return -1;
+            }
+            need += elen + 1;
+            scan += elen;
+        }
+        env_block = (char *)malloc(need);
+        if (!env_block) return -1;
+        size_t epos = 0;
+        for (uint32_t i = 0; i < envc; i++) {
+            uint32_t elen = hv_unpack_u32_le(packed + off); off += 4;
+            if (elen > 0) memcpy(env_block + epos, packed + off, elen);
+            epos += elen;
+            env_block[epos++] = '\0';
+            off += elen;
+        }
+        env_block[epos++] = '\0';
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(prog, cmdline, NULL, NULL, FALSE, 0, env_block, NULL, &si, &pi);
+    if (env_block) free(env_block);
+    if (!ok) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int32_t)code;
+}
+
 int32_t hv_os_random_bytes(uint8_t *out_buf, uint32_t len) {
     if (len == 0) return 0;
     return (BCryptGenRandom(NULL, out_buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) ? 0 : -1;
@@ -1190,8 +1957,12 @@ int32_t hv_os_load_broker_key(uint8_t out_seed[32]) {
 #else /* POSIX (Linux, FreeBSD, macOS) */
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -1262,14 +2033,92 @@ typedef struct HvIpcChannel {
     int tty_fd;
     int hid_fd;
     int ledger_fd;
+    int ledger_sig_fd;
     int target_pid;
     uint8_t *shm_ring;
     size_t shm_size;
 } HvIpcChannel;
 
-static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, -1, -1, NULL, 0 };
+static HvIpcChannel g_hv_ipc = { -1, -1, -1, -1, -1, -1, -1, NULL, 0 };
+static pthread_mutex_t g_hv_target_ipc_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local uint8_t g_hv_dyn_orig = 0;
+static _Thread_local uint16_t g_hv_dyn_pc_q8 = 0;
+static _Thread_local uint16_t g_hv_dyn_res_q8 = 0;
 static int g_hv_host_rx_fd = -1;
 static int g_hv_host_tx_fd = -1;
+typedef struct HvPosixNetStream {
+    int used;
+    int fd;
+    int is_tls;
+    void *tls_conn;
+} HvPosixNetStream;
+static HvPosixNetStream g_posix_net_streams[4];
+
+void hv_os_ipc_lock(void) { (void)pthread_mutex_lock(&g_hv_target_ipc_mu); }
+void hv_os_ipc_unlock(void) { (void)pthread_mutex_unlock(&g_hv_target_ipc_mu); }
+void hv_os_dyn_flow_set(uint8_t orig, uint16_t pc_q8, uint16_t res_q8) {
+    g_hv_dyn_orig = orig;
+    g_hv_dyn_pc_q8 = pc_q8;
+    g_hv_dyn_res_q8 = res_q8;
+}
+void hv_os_dyn_flow_clear(void) {
+    g_hv_dyn_orig = 0;
+    g_hv_dyn_pc_q8 = 0;
+    g_hv_dyn_res_q8 = 0;
+}
+uint8_t hv_os_dyn_flow_origin(void) { return g_hv_dyn_orig; }
+uint16_t hv_os_dyn_flow_pc_q8(void) { return g_hv_dyn_pc_q8; }
+uint16_t hv_os_dyn_flow_res_q8(void) { return g_hv_dyn_res_q8; }
+
+static int hv_posix_is_explicit_ip_or_localhost(const char *host) {
+    if (!host || host[0] == '\0') return 0;
+    if (strcasecmp(host, "localhost") == 0 || strcasecmp(host, "localhost.") == 0) return 1;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host, &v4) == 1) return 1;
+    if (inet_pton(AF_INET6, host, &v6) == 1) return 1;
+    return 0;
+}
+
+static int hv_posix_sockaddr_is_private(const struct sockaddr *sa) {
+    if (!sa) return 1;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        return hv_ipv4_is_private_or_special((const uint8_t *)&sin->sin_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        return hv_ipv6_is_private_or_special((const uint8_t *)&sin6->sin6_addr);
+    }
+    return 1;
+}
+
+int32_t hv_os_check_resolved_ip_allowed(const char *host, const char *resolved_ip) {
+    if (!host || !resolved_ip) return -1;
+    if (hv_posix_is_explicit_ip_or_localhost(host)) return 1;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, resolved_ip, &v4) == 1) {
+        return hv_ipv4_is_private_or_special((const uint8_t *)&v4) ? 0 : 1;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, resolved_ip, &v6) == 1) {
+        return hv_ipv6_is_private_or_special((const uint8_t *)&v6) ? 0 : 1;
+    }
+    return -1;
+}
+
+int32_t hv_os_get_trust_pubkey(uint8_t out_pk[32]) {
+    const char *v = getenv("HV_TRUST_PUBKEY");
+    if (!v || v[0] == '\0') return 0;
+    if (hv_decode_key_bytes((const uint8_t *)v, strlen(v), out_pk) == 0) return 1;
+    int fd = open(v, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint8_t buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0 || hv_decode_key_bytes(buf, (size_t)n, out_pk) != 0) return -1;
+    return 1;
+}
 
 static int hv_fd_write_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -1409,6 +2258,38 @@ int32_t hv_os_host_spawn(const char *worker_path, const char *arg1, HvHostConn *
     return 0;
 #else
     (void)worker_path; (void)arg1; (void)out_conn;
+    return -1;
+#endif
+}
+
+int32_t hv_os_host_spawn_verified(
+    const char *worker_path,
+    const char *arg1,
+    const char *expected_pubkey_hex,
+    HvHostConn *out_conn
+) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    uint8_t pk[32];
+    if (!expected_pubkey_hex || hv_decode_key_bytes((const uint8_t *)expected_pubkey_hex, strlen(expected_pubkey_hex), pk) != 0) {
+        return -1;
+    }
+    const char *prev = getenv("HV_TRUST_PUBKEY");
+    char saved[HV_MAX_PATH_LEN];
+    int had_prev = 0;
+    if (prev && strlen(prev) < sizeof(saved)) {
+        strcpy(saved, prev);
+        had_prev = 1;
+    }
+    (void)setenv("HV_TRUST_PUBKEY", expected_pubkey_hex, 1);
+    int32_t rc = hv_os_host_spawn(worker_path, arg1, out_conn);
+    if (had_prev) {
+        (void)setenv("HV_TRUST_PUBKEY", saved, 1);
+    } else {
+        (void)unsetenv("HV_TRUST_PUBKEY");
+    }
+    return rc;
+#else
+    (void)worker_path; (void)arg1; (void)expected_pubkey_hex; (void)out_conn;
     return -1;
 #endif
 }
@@ -1553,6 +2434,7 @@ int32_t hv_os_ipc_init(void) {
         close(tty_raw);
     }
     int ledger_fd = -1;
+    int ledger_sig_fd = -1;
     const char *lpath = getenv("HV_LEDGER_OUT");
     if (lpath && lpath[0] != '\0') {
         int lraw = open(lpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -1565,6 +2447,23 @@ int32_t hv_os_ipc_init(void) {
             ledger_fd = fcntl(lraw, F_DUPFD_CLOEXEC, 64);
             close(lraw);
         }
+        const char *ck_env = getenv("HV_LEDGER_CHECKPOINT");
+        const char *sig_env = getenv("HV_LEDGER_SIGN");
+        char ck_path[HV_MAX_PATH_LEN];
+        ck_path[0] = '\0';
+        if (ck_env && ck_env[0] != '\0' && strlen(ck_env) < sizeof(ck_path)) {
+            strcpy(ck_path, ck_env);
+        } else if (sig_env && sig_env[0] == '1') {
+            int spn = snprintf(ck_path, sizeof(ck_path), "%s.sig", lpath);
+            if (spn <= 0 || (size_t)spn >= sizeof(ck_path)) ck_path[0] = '\0';
+        }
+        if (ck_path[0] != '\0') {
+            int sraw = open(ck_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (sraw >= 0) {
+                ledger_sig_fd = fcntl(sraw, F_DUPFD_CLOEXEC, 64);
+                close(sraw);
+            }
+        }
     }
 
     g_hv_ipc.broker_fd = fds[0];
@@ -1572,6 +2471,7 @@ int32_t hv_os_ipc_init(void) {
     g_hv_ipc.tty_fd = tty_high;
     g_hv_ipc.hid_fd = hid_high;
     g_hv_ipc.ledger_fd = ledger_fd;
+    g_hv_ipc.ledger_sig_fd = ledger_sig_fd;
     g_hv_ipc.target_pid = -1;
     g_hv_ipc.shm_ring = (uint8_t *)mem;
     g_hv_ipc.shm_size = HV_SHM_RING_BYTES;
@@ -1616,6 +2516,10 @@ int32_t hv_os_fork_target(void) {
         if (g_hv_ipc.ledger_fd >= 0) {
             close(g_hv_ipc.ledger_fd);
             g_hv_ipc.ledger_fd = -1;
+        }
+        if (g_hv_ipc.ledger_sig_fd >= 0) {
+            close(g_hv_ipc.ledger_sig_fd);
+            g_hv_ipc.ledger_sig_fd = -1;
         }
         if (g_hv_host_rx_fd >= 0) {
             close(g_hv_host_rx_fd);
@@ -2685,6 +3589,127 @@ int32_t hv_os_ledger_write(const uint8_t *entries_ptr, uint32_t byte_len) {
     return hv_fd_write_all(g_hv_ipc.ledger_fd, entries_ptr, (size_t)byte_len);
 }
 
+int32_t hv_os_ledger_has_sig(void) {
+    return (g_hv_ipc.ledger_sig_fd >= 0) ? 1 : 0;
+}
+
+int32_t hv_os_ledger_sig_write(const uint8_t *buf, uint32_t byte_len) {
+    if (g_hv_ipc.ledger_sig_fd < 0 || !buf || byte_len == 0) return -1;
+    int rc = hv_fd_write_all(g_hv_ipc.ledger_sig_fd, buf, (size_t)byte_len);
+    (void)fsync(g_hv_ipc.ledger_sig_fd);
+    return rc;
+}
+
+int32_t hv_os_open_read_scoped(int32_t dir_fd, const char *prefix, const char *full_path, uint64_t *out_size) {
+    char rel[HV_MAX_PATH_LEN];
+    if (hv_extract_rel_path(prefix, full_path, rel, sizeof(rel)) != 0) return -2;
+    int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (errno == EXDEV || errno == ELOOP) return -2;
+        return -1;
+    }
+    struct stat st;
+    if (out_size) {
+        *out_size = (fstat(fd, &st) == 0 && st.st_size > 0) ? (uint64_t)st.st_size : 0;
+    }
+    return (int32_t)fd;
+}
+
+int32_t hv_os_open_read_raw_at(int32_t dir_fd, const char *rel, uint64_t *out_size) {
+    if (!rel || rel[0] == '\0') return -1;
+    int fd = hv_open_beneath(dir_fd, rel, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (errno == EXDEV || errno == ELOOP) return -2;
+        return -1;
+    }
+    struct stat st;
+    if (out_size) {
+        *out_size = (fstat(fd, &st) == 0 && st.st_size > 0) ? (uint64_t)st.st_size : 0;
+    }
+    return (int32_t)fd;
+}
+
+int64_t hv_os_read_fd_chunk(int32_t sfd, uint8_t *out_buf, uint32_t max_len) {
+    if (sfd < 0) return -1;
+    size_t total = 0;
+    while (total < (size_t)max_len) {
+        ssize_t n = read(sfd, out_buf + total, (size_t)max_len - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    return (int64_t)total;
+}
+
+void hv_os_close_stream_fd(int32_t sfd) {
+    if (sfd >= 0) close(sfd);
+}
+
+int32_t hv_os_stage_begin(
+    int32_t dir_fd,
+    const char *prefix,
+    const char *full_path,
+    uint64_t causal_id,
+    char *out_rel,
+    uint32_t rel_cap,
+    char *out_stage,
+    uint32_t stage_cap
+) {
+    if (hv_extract_rel_path(prefix, full_path, out_rel, (size_t)rel_cap) != 0) return -2;
+    int pfd = -1;
+    char leaf[256];
+    int prc = hv_resolve_parent_beneath(dir_fd, out_rel, &pfd, leaf, sizeof(leaf));
+    if (prc != 0) return prc;
+    struct stat lst;
+    if (fstatat(pfd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+        if (pfd != dir_fd) close(pfd);
+        return -2;
+    }
+    char stage_leaf[128];
+    int sln = snprintf(stage_leaf, sizeof(stage_leaf), ".hv_stage.%d.%llu",
+                       (int)getpid(), (unsigned long long)causal_id);
+    if (sln <= 0 || (size_t)sln >= sizeof(stage_leaf)) {
+        if (pfd != dir_fd) close(pfd);
+        return -1;
+    }
+    const char *last_slash = strrchr(out_rel, '/');
+    int sn = 0;
+    if (last_slash) {
+        size_t dlen = (size_t)(last_slash - out_rel);
+        sn = snprintf(out_stage, (size_t)stage_cap, "%.*s/%s", (int)dlen, out_rel, stage_leaf);
+    } else {
+        sn = snprintf(out_stage, (size_t)stage_cap, "%s", stage_leaf);
+    }
+    if (sn <= 0 || (uint32_t)sn >= stage_cap) {
+        if (pfd != dir_fd) close(pfd);
+        return -1;
+    }
+    int sfd = hv_open_beneath(pfd, stage_leaf, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (pfd != dir_fd) close(pfd);
+    return (sfd >= 0) ? (int32_t)sfd : -1;
+}
+
+int32_t hv_os_stage_write_chunk(int32_t sfd, const uint8_t *data, uint32_t len) {
+    if (sfd < 0) return -1;
+    if (len == 0) return 0;
+    return hv_fd_write_all(sfd, data, (size_t)len);
+}
+
+int32_t hv_os_stage_finish(int32_t sfd) {
+    if (sfd < 0) return -1;
+    (void)fsync(sfd);
+    close(sfd);
+    return 0;
+}
+
+void hv_os_stage_abort(int32_t dir_fd, int32_t sfd, const char *stage_name) {
+    if (sfd >= 0) close(sfd);
+    (void)hv_os_discard_staged(dir_fd, stage_name);
+}
+
 /* Minimal CTAPHID user-presence exchange over a Broker-exclusive FIDO2 HID descriptor.
  * Sends CTAPHID_INIT -> CTAPHID_WINK -> CTAPHID_MSG (U2F INS_REGISTER challenge bound to causal_id)
  * and polls up to 15 seconds for physical hardware touch (SW 0x9000). */
@@ -2778,6 +3803,149 @@ static int hv_fido_hid_request_presence(int fd, uint64_t causal_id) {
     return -2;
 }
 
+static int hv_ctaphid_send_msg(int fd, const uint8_t cid[4], uint8_t cmd, const uint8_t *payload, size_t plen) {
+    uint8_t pkt[64];
+    memset(pkt, 0, sizeof(pkt));
+    memcpy(pkt, cid, 4);
+    pkt[4] = cmd;
+    pkt[5] = (uint8_t)((plen >> 8) & 0xFF);
+    pkt[6] = (uint8_t)(plen & 0xFF);
+    size_t first = (plen > 57) ? 57 : plen;
+    if (first > 0) memcpy(pkt + 7, payload, first);
+    if (hv_ctaphid_write_pkt(fd, pkt) != 0) return -1;
+    size_t off = first;
+    uint8_t seq = 0;
+    while (off < plen) {
+        memset(pkt, 0, sizeof(pkt));
+        memcpy(pkt, cid, 4);
+        pkt[4] = seq++;
+        size_t chunk = plen - off;
+        if (chunk > 59) chunk = 59;
+        memcpy(pkt + 5, payload + off, chunk);
+        if (hv_ctaphid_write_pkt(fd, pkt) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int hv_ctaphid_recv_msg(int fd, const uint8_t cid[4], uint8_t expect_cmd, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    uint8_t resp[64];
+    for (int tries = 0; tries < 60; tries++) {
+        if (hv_ctaphid_read_pkt(fd, resp, 500) != 0) continue;
+        if (memcmp(resp, cid, 4) != 0) continue;
+        if (resp[4] == 0xBB) {
+            /* CTAPHID_KEEPALIVE (e.g. UPNEEDED): keep polling for user touch */
+            continue;
+        }
+        if (resp[4] != expect_cmd) {
+            return -1;
+        }
+        size_t total = ((size_t)resp[5] << 8) | (size_t)resp[6];
+        if (total > out_cap) return -1;
+        size_t copied = (total > 57) ? 57 : total;
+        if (copied > 0) memcpy(out_buf, resp + 7, copied);
+        uint8_t expect_seq = 0;
+        while (copied < total) {
+            if (hv_ctaphid_read_pkt(fd, resp, 500) != 0) return -1;
+            if (memcmp(resp, cid, 4) != 0 || resp[4] != expect_seq) return -1;
+            expect_seq++;
+            size_t chunk = total - copied;
+            if (chunk > 59) chunk = 59;
+            memcpy(out_buf + copied, resp + 5, chunk);
+            copied += chunk;
+        }
+        *out_len = total;
+        return 0;
+    }
+    return -2;
+}
+
+int32_t hv_os_load_fido_cred(
+    char *out_rp_id,
+    uint32_t rp_cap,
+    uint8_t *out_cred_id,
+    uint32_t cred_cap,
+    uint32_t *out_cred_len,
+    uint8_t out_ed25519_pk[32]
+) {
+    const char *cpath = getenv("HV_FIDO_CRED_FILE");
+    if (!cpath || cpath[0] == '\0') return 0;
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return hv_parse_fido_cred_text(buf, (size_t)n, out_rp_id, rp_cap, out_cred_id, cred_cap, out_cred_len, out_ed25519_pk);
+}
+
+int32_t hv_os_ctap2_roundtrip_on_fd(
+    int32_t fd,
+    const uint8_t client_hash32[32],
+    const char *rp_id,
+    const uint8_t *cred_id,
+    uint32_t cred_len,
+    uint8_t *out_auth_data,
+    uint32_t auth_cap,
+    uint32_t *out_auth_len,
+    uint8_t *out_sig,
+    uint32_t sig_cap,
+    uint32_t *out_sig_len
+) {
+    if (fd < 0 || !client_hash32 || !rp_id || !cred_id || cred_len == 0) return -1;
+    uint8_t pkt[64], resp[64];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0xFF; pkt[1] = 0xFF; pkt[2] = 0xFF; pkt[3] = 0xFF;
+    pkt[4] = 0x86; pkt[5] = 0x00; pkt[6] = 0x08;
+    memcpy(pkt + 7, client_hash32, 8);
+    if (hv_ctaphid_write_pkt(fd, pkt) != 0) return -1;
+    uint8_t cid[4] = { 0, 0, 0, 0 };
+    int got_cid = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        if (hv_ctaphid_read_pkt(fd, resp, 500) != 0) break;
+        if (resp[4] == 0x86 && memcmp(resp + 7, pkt + 7, 8) == 0) {
+            memcpy(cid, resp + 15, 4);
+            got_cid = 1;
+            break;
+        }
+    }
+    if (!got_cid) return -1;
+
+    uint8_t cbor_req[512];
+    size_t req_len = 0;
+    if (hv_ctap2_encode_get_assertion(client_hash32, rp_id, cred_id, cred_len, cbor_req, sizeof(cbor_req), &req_len) != 0) {
+        return -1;
+    }
+    if (hv_ctaphid_send_msg(fd, cid, 0x90, cbor_req, req_len) != 0) return -1;
+    uint8_t cbor_resp[1024];
+    size_t resp_len = 0;
+    int rrc = hv_ctaphid_recv_msg(fd, cid, 0x90, cbor_resp, sizeof(cbor_resp), &resp_len);
+    if (rrc != 0) return rrc;
+    return hv_ctap2_parse_get_assertion_resp(
+        cbor_resp, resp_len, out_auth_data, auth_cap, out_auth_len, out_sig, sig_cap, out_sig_len
+    );
+}
+
+int32_t hv_os_fido_ctap2_assert(
+    const uint8_t client_hash32[32],
+    const char *rp_id,
+    const uint8_t *cred_id,
+    uint32_t cred_len,
+    uint8_t *out_auth_data,
+    uint32_t auth_cap,
+    uint32_t *out_auth_len,
+    uint8_t *out_sig,
+    uint32_t sig_cap,
+    uint32_t *out_sig_len
+) {
+    if (g_hv_ipc.hid_fd < 0) return -1;
+    return hv_os_ctap2_roundtrip_on_fd(
+        g_hv_ipc.hid_fd, client_hash32, rp_id, cred_id, cred_len,
+        out_auth_data, auth_cap, out_auth_len, out_sig, sig_cap, out_sig_len
+    );
+}
+
 /* Out-of-band Broker-exclusive human presence check.
  * Prefers Broker-owned FIDO2/CTAP2 HID token, falls back to pre-fork /dev/tty,
  * and fails closed (-1 = auth_unavailable) when headless. */
@@ -2846,20 +4014,12 @@ int64_t hv_os_net_dial_send(
     int is_tls = (strncmp(host_port, "tls://", 6) == 0);
     int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
     const char *bare = hv_strip_net_scheme(host_port);
-    const char *colon = strrchr(bare, ':');
-    if (!colon || colon == bare || colon[1] == '\0') {
-        return -1;
-    }
     char host[256];
     char port[32];
-    size_t hlen = (size_t)(colon - bare);
-    size_t plen = strlen(colon + 1);
-    if (hlen >= sizeof(host) || plen >= sizeof(port)) {
+    if (hv_parse_host_port(bare, host, sizeof(host), port, sizeof(port)) != 0) {
         return -1;
     }
-    memcpy(host, bare, hlen);
-    host[hlen] = '\0';
-    memcpy(port, colon + 1, plen + 1);
+    int allow_private = hv_posix_is_explicit_ip_or_localhost(host);
 
     struct addrinfo hints;
     struct addrinfo *res = NULL;
@@ -2870,7 +4030,12 @@ int64_t hv_os_net_dial_send(
         return -1;
     }
     int fd = -1;
+    int ssrf_blocked = 0;
     for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (!allow_private && hv_posix_sockaddr_is_private(it->ai_addr)) {
+            ssrf_blocked = 1;
+            continue;
+        }
         fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (fd < 0) continue;
         hv_set_nosigpipe(fd);
@@ -2887,7 +4052,7 @@ int64_t hv_os_net_dial_send(
     }
     freeaddrinfo(res);
     if (fd < 0) {
-        return -1;
+        return ssrf_blocked ? -2 : -1;
     }
     if (is_udp) {
         ssize_t sn = send(fd, data, (size_t)data_len, MSG_NOSIGNAL);
@@ -2945,6 +4110,120 @@ int64_t hv_os_net_dial_send(
     (void)allow_csv; (void)host_port; (void)data; (void)data_len; (void)out_resp; (void)resp_cap;
     return -1;
 #endif
+}
+
+int32_t hv_os_net_dial_begin(const char *allow_csv, const char *host_port) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    if (!hv_net_host_allowed(allow_csv, host_port)) return -2;
+    if (strncmp(host_port, "udp://", 6) == 0) return -1;
+    int is_tls = (strncmp(host_port, "tls://", 6) == 0);
+    int is_tls_insec = (strncmp(host_port, "tls+insecure://", 15) == 0);
+    const char *bare = hv_strip_net_scheme(host_port);
+    char host[256], port[32];
+    if (hv_parse_host_port(bare, host, sizeof(host), port, sizeof(port)) != 0) return -1;
+    int allow_private = hv_posix_is_explicit_ip_or_localhost(host);
+    int slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (!g_posix_net_streams[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    int ssrf_blocked = 0;
+    for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (!allow_private && hv_posix_sockaddr_is_private(it->ai_addr)) {
+            ssrf_blocked = 1;
+            continue;
+        }
+        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd < 0) continue;
+        hv_set_nosigpipe(fd);
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return ssrf_blocked ? -2 : -1;
+    void *tc = NULL;
+    if (is_tls || is_tls_insec) {
+        if (!hl_tls_connect || !hl_tls_write || !hl_tls_read || !hl_tls_close) {
+            close(fd);
+            return -1;
+        }
+        char ebuf[128];
+        tc = hl_tls_connect((int64_t)fd, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        if (!tc) { close(fd); return -1; }
+    }
+    g_posix_net_streams[slot].used = 1;
+    g_posix_net_streams[slot].fd = fd;
+    g_posix_net_streams[slot].is_tls = (is_tls || is_tls_insec) ? 1 : 0;
+    g_posix_net_streams[slot].tls_conn = tc;
+    return slot;
+#else
+    (void)allow_csv; (void)host_port;
+    return -1;
+#endif
+}
+
+int32_t hv_os_net_stream_write(int32_t slot, const uint8_t *data, uint32_t len) {
+    if (slot < 0 || slot >= 4 || !g_posix_net_streams[slot].used) return -1;
+    if (len == 0) return 0;
+    if (g_posix_net_streams[slot].is_tls) {
+        return (hl_tls_write(g_posix_net_streams[slot].tls_conn, data, (size_t)len) < 0) ? -1 : 0;
+    }
+    size_t sent = 0;
+    while (sent < (size_t)len) {
+        ssize_t n = send(g_posix_net_streams[slot].fd, data + sent, (size_t)len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+int32_t hv_os_net_stream_finish_write(int32_t slot) {
+    if (slot < 0 || slot >= 4 || !g_posix_net_streams[slot].used) return -1;
+    if (!g_posix_net_streams[slot].is_tls) {
+        (void)shutdown(g_posix_net_streams[slot].fd, SHUT_WR);
+    }
+    return 0;
+}
+
+int64_t hv_os_net_stream_read(int32_t slot, uint8_t *out_buf, uint32_t max_len) {
+    if (slot < 0 || slot >= 4 || !g_posix_net_streams[slot].used) return -1;
+    size_t total = 0;
+    while (total < (size_t)max_len) {
+        int64_t n = g_posix_net_streams[slot].is_tls
+            ? hl_tls_read(g_posix_net_streams[slot].tls_conn, out_buf + total, (size_t)max_len - total)
+            : (int64_t)recv(g_posix_net_streams[slot].fd, out_buf + total, (size_t)max_len - total, 0);
+        if (n < 0 && !g_posix_net_streams[slot].is_tls && errno == EINTR) continue;
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    return (int64_t)total;
+}
+
+void hv_os_net_stream_close(int32_t slot) {
+    if (slot < 0 || slot >= 4 || !g_posix_net_streams[slot].used) return;
+    if (g_posix_net_streams[slot].is_tls && g_posix_net_streams[slot].tls_conn) {
+        hl_tls_close(g_posix_net_streams[slot].tls_conn);
+    } else if (g_posix_net_streams[slot].fd >= 0) {
+        close(g_posix_net_streams[slot].fd);
+    }
+    g_posix_net_streams[slot].used = 0;
+    g_posix_net_streams[slot].fd = -1;
+    g_posix_net_streams[slot].tls_conn = NULL;
 }
 
 /* Broker-scoped TCP or UDP listener (Cap.net_listen) gated by net_allow.
@@ -3071,6 +4350,7 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
         if (g_hv_ipc.tty_fd >= 0) close(g_hv_ipc.tty_fd);
         if (g_hv_ipc.hid_fd >= 0) close(g_hv_ipc.hid_fd);
         if (g_hv_ipc.ledger_fd >= 0) close(g_hv_ipc.ledger_fd);
+        if (g_hv_ipc.ledger_sig_fd >= 0) close(g_hv_ipc.ledger_sig_fd);
         if (g_hv_host_rx_fd >= 0) close(g_hv_host_rx_fd);
         if (g_hv_host_tx_fd >= 0) close(g_hv_host_tx_fd);
         char *argv_exec[3];
@@ -3088,6 +4368,109 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
     return -1;
 #else
     (void)prog; (void)arg1;
+    return -1;
+#endif
+}
+
+/* Direct fork + execve inside Broker with packed multi-arg argv and scrubbed/explicit envp. */
+int32_t hv_os_spawn_exec_packed(const char *prog, const uint8_t *packed, uint32_t packed_len) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    if (!prog || prog[0] != '/' || !packed || packed_len < 8) return -1;
+    size_t off = 0;
+    uint32_t argc = hv_unpack_u32_le(packed + off); off += 4;
+    if (argc > 64) return -1;
+    char *argv_bufs[66];
+    char *env_bufs[66];
+    memset(argv_bufs, 0, sizeof(argv_bufs));
+    memset(env_bufs, 0, sizeof(env_bufs));
+    argv_bufs[0] = (char *)prog;
+    uint32_t ai = 0;
+    for (ai = 0; ai < argc; ai++) {
+        if (off + 4 > (size_t)packed_len) goto fail;
+        uint32_t alen = hv_unpack_u32_le(packed + off); off += 4;
+        if (alen > (uint32_t)(packed_len - off)) goto fail;
+        for (uint32_t k = 0; k < alen; k++) {
+            if (packed[off + k] == 0) goto fail;
+        }
+        char *s = (char *)malloc((size_t)alen + 1);
+        if (!s) goto fail;
+        if (alen > 0) memcpy(s, packed + off, alen);
+        s[alen] = '\0';
+        argv_bufs[ai + 1] = s;
+        off += alen;
+    }
+    argv_bufs[argc + 1] = NULL;
+
+    if (off + 4 > (size_t)packed_len) goto fail;
+    uint32_t envc = hv_unpack_u32_le(packed + off); off += 4;
+    if (envc > 64) goto fail;
+    uint32_t ei = 0;
+    for (ei = 0; ei < envc; ei++) {
+        if (off + 4 > (size_t)packed_len) goto fail;
+        uint32_t elen = hv_unpack_u32_le(packed + off); off += 4;
+        if (elen > (uint32_t)(packed_len - off)) goto fail;
+        for (uint32_t k = 0; k < elen; k++) {
+            if (packed[off + k] == 0) goto fail;
+        }
+        char *s = (char *)malloc((size_t)elen + 1);
+        if (!s) goto fail;
+        if (elen > 0) memcpy(s, packed + off, elen);
+        s[elen] = '\0';
+        env_bufs[ei] = s;
+        off += elen;
+    }
+    env_bufs[envc] = NULL;
+
+    /* Build scrubbed fallback env (strips HV_* Broker secrets) when envc == 0. */
+    char **child_env = env_bufs;
+    char **scrubbed_env = NULL;
+    if (envc == 0) {
+        size_t ec = 0;
+        while (environ && environ[ec] != NULL) ec++;
+        scrubbed_env = (char **)malloc((ec + 1) * sizeof(char *));
+        if (!scrubbed_env) goto fail;
+        size_t out_e = 0;
+        for (size_t k = 0; k < ec; k++) {
+            if (strncmp(environ[k], "HV_", 3) == 0) continue;
+            scrubbed_env[out_e++] = environ[k];
+        }
+        scrubbed_env[out_e] = NULL;
+        child_env = scrubbed_env;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (scrubbed_env) free(scrubbed_env);
+        goto fail;
+    }
+    if (pid == 0) {
+        if (g_hv_ipc.broker_fd >= 0) close(g_hv_ipc.broker_fd);
+        if (g_hv_ipc.target_fd >= 0) close(g_hv_ipc.target_fd);
+        if (g_hv_ipc.tty_fd >= 0) close(g_hv_ipc.tty_fd);
+        if (g_hv_ipc.hid_fd >= 0) close(g_hv_ipc.hid_fd);
+        if (g_hv_ipc.ledger_fd >= 0) close(g_hv_ipc.ledger_fd);
+        if (g_hv_ipc.ledger_sig_fd >= 0) close(g_hv_ipc.ledger_sig_fd);
+        if (g_hv_host_rx_fd >= 0) close(g_hv_host_rx_fd);
+        if (g_hv_host_tx_fd >= 0) close(g_hv_host_tx_fd);
+        execve(prog, argv_bufs, child_env);
+        _exit(127);
+    }
+    if (scrubbed_env) free(scrubbed_env);
+    for (uint32_t k = 0; k < argc; k++) free(argv_bufs[k + 1]);
+    for (uint32_t k = 0; k < envc; k++) free(env_bufs[k]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+
+fail:
+    for (uint32_t k = 0; k < argc; k++) { if (argv_bufs[k + 1]) free(argv_bufs[k + 1]); }
+    for (uint32_t k = 0; k < 64; k++) { if (env_bufs[k]) free(env_bufs[k]); }
+    return -1;
+#else
+    (void)prog; (void)packed; (void)packed_len;
     return -1;
 #endif
 }

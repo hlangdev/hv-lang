@@ -1475,5 +1475,821 @@ PY
 rm -rf /tmp/hv_e2e25
 echo "CHECK_JSON_OK"
 
+echo "=== E2E 26: Pinned signer root-of-trust (HV_TRUST_PUBKEY) & hv_host.spawn_verified ==="
+rm -rf /tmp/hv_e2e26
+mkdir -p /tmp/hv_e2e26
+"$HVC" keygen -o /tmp/hv_e2e26/key_a.hex > /tmp/hv_e2e26/ka.out
+"$HVC" keygen -o /tmp/hv_e2e26/key_b.hex > /tmp/hv_e2e26/kb.out
+PUB_A=$(awk '/ed25519_pubkey:/ {print $2}' /tmp/hv_e2e26/ka.out)
+PUB_B=$(awk '/ed25519_pubkey:/ {print $2}' /tmp/hv_e2e26/kb.out)
+cat > /tmp/hv_e2e26/worker.hlv <<'EOF'
+import "std/hv" as hv
+
+def main() -> I32
+  mtype: U32 = 0
+  r = hv.host_recv(&mtype)
+  match r
+  when .ok(bytes)
+    _ = hv.host_send(mtype + 1, bytes.as_slice)
+    return 0
+  when .err(_)
+    puts("STANDALONE_OK")
+    return 0
+  end
+end
+EOF
+"$HVC" build --attest --attest-key /tmp/hv_e2e26/key_a.hex /tmp/hv_e2e26/worker.hlv -o /tmp/hv_e2e26/worker_attested
+"$HVC" build /tmp/hv_e2e26/worker.hlv -o /tmp/hv_e2e26/worker_unattested
+
+HV_TRUST_PUBKEY="$PUB_A" /tmp/hv_e2e26/worker_attested | grep -q "STANDALONE_OK"
+set +e
+HV_TRUST_PUBKEY="$PUB_B" /tmp/hv_e2e26/worker_attested >/dev/null 2>&1
+RC_WRONG_PK=$?
+HV_TRUST_PUBKEY="not-a-valid-key" /tmp/hv_e2e26/worker_attested >/dev/null 2>&1
+RC_BAD_PK=$?
+HV_TRUST_PUBKEY="$PUB_A" /tmp/hv_e2e26/worker_unattested >/dev/null 2>&1
+RC_UNATT=$?
+set -e
+if [ "$RC_WRONG_PK" -ne 126 ] || [ "$RC_BAD_PK" -ne 126 ] || [ "$RC_UNATT" -ne 126 ]; then
+  echo "FAIL: HV_TRUST_PUBKEY expected exit 126 (wrong=$RC_WRONG_PK bad=$RC_BAD_PK unatt=$RC_UNATT)"
+  exit 1
+fi
+
+cat > /tmp/hv_e2e26/host_verify.hln <<EOF
+import "std/hv_host" as hv_host
+
+def main() -> I32
+  wr = hv_host.spawn_verified("/tmp/hv_e2e26/worker_attested", "", "$PUB_A")
+  match wr
+  when .err(msg)
+    puts("FAIL_SPAWN: \#{msg}")
+    return 1
+  when .ok(w_val)
+    w = w_val
+    _ = w.send(42, "ping-verified".slice(0, 13))
+    fr = w.recv()
+    match fr
+    when .err(emsg)
+      puts("FAIL_RECV: \#{emsg}")
+      _ = w.close()
+      return 2
+    when .ok(frame)
+      if frame.msg_type != 43 or frame.data.as_slice.to_string != "ping-verified"
+        _ = w.close()
+        return 3
+      end
+    end
+    rc = w.close()
+    if rc != 0
+      return 4
+    end
+  end
+  # Spawning with wrong pinned pubkey must fail with worker exit 126
+  wr2 = hv_host.spawn_verified("/tmp/hv_e2e26/worker_attested", "", "$PUB_B")
+  match wr2
+  when .err(_)
+    return 5
+  when .ok(w2_val)
+    w2 = w2_val
+    rc2 = w2.close()
+    if rc2 != 126
+      puts("FAIL_WRONG_PK_EXIT: \#{rc2}")
+      return 6
+    end
+  end
+  puts("TRUST_PUBKEY_AND_VERIFIED_HOST_OK")
+  0
+end
+EOF
+"$HLC" -O2 -I . /tmp/hv_e2e26/host_verify.hln build/lib/hv_os.o -o /tmp/hv_e2e26/host_verify
+/tmp/hv_e2e26/host_verify | grep -q "TRUST_PUBKEY_AND_VERIFIED_HOST_OK"
+rm -rf /tmp/hv_e2e26
+echo "TRUST_PUBKEY_AND_VERIFIED_HOST_OK"
+
+echo "=== E2E 27: Multi-threaded Target IPC mutex & thread-local dynamic provenance ==="
+rm -rf /tmp/hv_e2e27
+mkdir -p /tmp/hv_e2e27/scope
+printf "thread-safe-payload-0123456789abcdef" > /tmp/hv_e2e27/scope/data.txt
+cat > /tmp/hv_e2e27/mt_ipc.hlv <<'EOF'
+import "std/hv" as hv
+import "std/thread" as th
+
+def run_mt() -> Result[Unit, HvErr]
+  with_intent(
+    label: "mt_reads",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e27/scope/",
+    max_ops: 200,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    # Verify concurrent threads share Broker IPC channel safely under Target IPC mutex
+    # and maintain independent thread-local dynamic provenance floors.
+    t1 = th.spawn(fn() do
+      hv.hv_set_dynamic_flow(Origin.ai_output, 256, 0)
+      i = 0
+      while i < 20
+        r = hv.fs_read_call_ex(ctx, "/tmp/hv_e2e27/scope/data.txt", 1, Origin.trusted, 0, 0, 16384, 16384, true)
+        match r
+        when .ok(s)
+          if s != "thread-safe-payload-0123456789abcdef"
+            puts("CORRUPT_T1")
+          end
+        when .err(_)
+          puts("ERR_T1")
+        end
+        i += 1
+      end
+      hv.hv_clear_dynamic_flow()
+    end)
+    t2 = th.spawn(fn() do
+      hv.hv_set_dynamic_flow(Origin.delegated, 0, 0)
+      j = 0
+      while j < 20
+        r2 = hv.fs_read_call_ex(ctx, "/tmp/hv_e2e27/scope/data.txt", 1, Origin.trusted, 0, 0, 16384, 16384, true)
+        match r2
+        when .ok(s2)
+          if s2 != "thread-safe-payload-0123456789abcdef"
+            puts("CORRUPT_T2")
+          end
+        when .err(_)
+          puts("ERR_T2")
+        end
+        j += 1
+      end
+      hv.hv_clear_dynamic_flow()
+    end)
+    # Loop call site emits DCA self-loop edge for site_id=1
+    k = 0
+    while k < 20
+      s0 = Fs.read(ctx, "/tmp/hv_e2e27/scope/data.txt")?
+      if s0 != "thread-safe-payload-0123456789abcdef"
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      k += 1
+    end
+    _ = t1.join()
+    _ = t2.join()
+  end
+  puts("MT_TARGET_IPC_MUTEX_OK")
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_mt()
+  when .ok(_)
+    0
+  when .err(e)
+    puts("FAIL_MT: #{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build --allow-trusted-ffi /tmp/hv_e2e27/mt_ipc.hlv -o /tmp/hv_e2e27/mt_ipc
+/tmp/hv_e2e27/mt_ipc > /tmp/hv_e2e27/out.txt
+grep -q "MT_TARGET_IPC_MUTEX_OK" /tmp/hv_e2e27/out.txt
+if grep -q "CORRUPT_\|ERR_T" /tmp/hv_e2e27/out.txt; then
+  cat /tmp/hv_e2e27/out.txt
+  echo "FAIL: concurrent Target IPC race detected"
+  exit 1
+fi
+rm -rf /tmp/hv_e2e27
+echo "MT_TARGET_IPC_MUTEX_OK"
+
+echo "=== E2E 28: Chunked streaming IPC past 128 KiB (320 KiB Fs I/O, entropy revoke, 200 KiB Net TCP) ==="
+rm -rf /tmp/hv_e2e28
+mkdir -p /tmp/hv_e2e28/scope
+python3 - <<'PY' > /tmp/hv_e2e28/port.txt &
+import socket, sys
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+print(port, flush=True)
+srv.listen(1)
+srv.settimeout(10)
+conn, _ = srv.accept()
+data = bytearray()
+while True:
+    chunk = conn.recv(65536)
+    if not chunk:
+        break
+    data.extend(chunk)
+# Echo back the full 200 KiB payload
+conn.sendall(bytes(data))
+conn.close()
+srv.close()
+PY
+SRV28_PID=$!
+sleep 0.3
+PORT28=$(head -n 1 /tmp/hv_e2e28/port.txt)
+cat > /tmp/hv_e2e28/chunk_e2e.hlv <<EOF
+import "std/hv" as hv
+
+meta ChunkWarden
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "streamed high-entropy chunk blocked")
+  end
+end
+
+def run_chunked() -> Result[Unit, HvErr]
+  # Build deterministic 320 KiB low-entropy buffer (> 2.5x 128 KiB shm ring)
+  big = Array[U8].new()
+  i: Usize = 0
+  while i < 327680
+    big.push((65 + (i % 4)).to_u8)
+    i += 1
+  end
+
+  with_intent(
+    label: "chunk_fs",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e28/scope/",
+    max_ops: 8,
+    max_entropy_delta: 3.0,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write_bytes(ctx, "/tmp/hv_e2e28/scope/big.bin", big.as_slice)?
+    # Pre-commit read-your-own-writes over 320 KiB streamed staged file
+    pre = Fs.read_bytes(ctx, "/tmp/hv_e2e28/scope/big.bin")?
+    if pre.len != 327680 or pre[0] != 65 or pre[327679] != 68
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    commit_intent(ctx)?
+    # Post-commit read of 320 KiB file
+    post = Fs.read_bytes(ctx, "/tmp/hv_e2e28/scope/big.bin")?
+    if post.len != 327680 or post[150000] != (65 + (150000 % 4)).to_u8
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+
+  # Verify high-entropy bytes hidden in chunk 3 (> 130 KiB in) still trigger Event.entropy_spike!
+  ransom = Array[U8].new()
+  j: Usize = 0
+  while j < 196608
+    if j >= 140000 and j < 141024
+      # High-entropy pseudo-random block
+      ransom.push((((j * 73) ^ (j >> 3) ^ 0x5A) & 0xFF).to_u8)
+    else
+      ransom.push(65)
+    end
+    j += 1
+  end
+  revoked_ok = false
+  with_intent(
+    label: "chunk_ransom",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e28/scope/",
+    max_ops: 4,
+    max_entropy_delta: 2.5,
+    auth: CausalAuth.delegated
+  ) do |ctx2|
+    rw = Fs.write_bytes(ctx2, "/tmp/hv_e2e28/scope/ransom.bin", ransom.as_slice)
+    match rw
+    when .err(e)
+      if e == HvErr.revoked
+        revoked_ok = true
+      end
+    when .ok(_)
+    end
+  end
+  if !revoked_ok
+    return Result[Unit, HvErr].err(HvErr.io_error)
+  end
+
+  # Stream 200 KiB over TCP Net.send_bytes and verify full 200 KiB response!
+  net_buf = Array[U8].new()
+  k: Usize = 0
+  while k < 204800
+    net_buf.push((48 + (k % 10)).to_u8)
+    k += 1
+  end
+  with_intent(
+    label: "chunk_net",
+    caps: [Cap.net_dial],
+    mode: EffectMode.immediate,
+    net_allow: ["127.0.0.1:$PORT28"],
+    max_ops: 2,
+    egress_bytes_max: 262144,
+    auth: CausalAuth.delegated
+  ) do |ctx3|
+    echoed = Net.send_bytes(ctx3, "tcp://127.0.0.1:$PORT28", net_buf.as_slice)?
+    if echoed.len != 204800 or echoed[0] != 48 or echoed[204799] != 57
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  puts("CHUNKED_STREAMING_IPC_OK")
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_chunked()
+  when .ok(_)
+    0
+  when .err(e)
+    puts("FAIL_CHUNK: #{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e28/chunk_e2e.hlv -o /tmp/hv_e2e28/chunk_e2e
+/tmp/hv_e2e28/chunk_e2e | grep -q "CHUNKED_STREAMING_IPC_OK"
+wait "$SRV28_PID" || true
+if [ -f /tmp/hv_e2e28/scope/ransom.bin ]; then
+  echo "FAIL: revoked chunked ransom.bin should not exist on disk"
+  exit 1
+fi
+rm -rf /tmp/hv_e2e28
+echo "CHUNKED_STREAMING_IPC_OK"
+
+echo "=== E2E 29: Multi-arg Process.spawn_argv & Process.spawn_argv_env (HV_* env scrubbing) ==="
+rm -rf /tmp/hv_e2e29
+mkdir -p /tmp/hv_e2e29
+cat > /tmp/hv_e2e29/check_child.py <<'PY'
+import os, sys
+mode = sys.argv[1]
+if mode == "argv":
+    assert sys.argv[2:] == ["alpha", "beta", "gamma"], sys.argv
+    assert "HV_BROKER_KEY_FILE" not in os.environ, "HV_* leaked to child!"
+    assert "HV_LEDGER_OUT" not in os.environ, "HV_LEDGER_OUT leaked to child!"
+    sys.exit(0)
+elif mode == "env":
+    assert sys.argv[2:] == ["one", "two"], sys.argv
+    assert os.environ.get("CUSTOM_KEY") == "custom_val", dict(os.environ)
+    assert "HV_BROKER_KEY_FILE" not in os.environ, "HV_* leaked!"
+    sys.exit(0)
+sys.exit(9)
+PY
+PY3_BIN=$(command -v python3)
+cat > /tmp/hv_e2e29/spawn_e2e.hlv <<EOF
+import "std/hv" as hv
+
+def run_spawns() -> Result[Unit, HvErr]
+  with_intent(
+    label: "multi_spawn",
+    caps: [Cap.process_spawn],
+    mode: EffectMode.immediate,
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    a1 = ["/tmp/hv_e2e29/check_child.py", "argv", "alpha", "beta", "gamma"]
+    rc1 = Process.spawn_argv(ctx, "$PY3_BIN", a1)?
+    if rc1 != 0
+      return Result[Unit, HvErr].err(HvErr.exec_failed)
+    end
+    a2 = ["/tmp/hv_e2e29/check_child.py", "env", "one", "two"]
+    e2 = ["CUSTOM_KEY=custom_val", "PATH=/usr/bin:/bin"]
+    rc2 = Process.spawn_argv_env(ctx, "$PY3_BIN", a2, e2)?
+    if rc2 != 0
+      return Result[Unit, HvErr].err(HvErr.exec_failed)
+    end
+  end
+  puts("MULTI_ARG_SPAWN_AND_SCRUB_OK")
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_spawns()
+  when .ok(_)
+    0
+  when .err(e)
+    puts("FAIL_SPAWN: \#{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e29/spawn_e2e.hlv -o /tmp/hv_e2e29/spawn_e2e
+HV_BROKER_KEY_FILE=/tmp/hv_e2e29/nonexistent_key HV_LEDGER_OUT=/tmp/hv_e2e29/l.hvlg /tmp/hv_e2e29/spawn_e2e | grep -q "MULTI_ARG_SPAWN_AND_SCRUB_OK"
+rm -rf /tmp/hv_e2e29
+echo "MULTI_ARG_SPAWN_AND_SCRUB_OK"
+
+echo "=== E2E 30: Multi-file .hlv imports (cross-module provenance, sanitizer, sensitive, intents, LLVM + C11) ==="
+rm -rf /tmp/hv_e2e30
+mkdir -p /tmp/hv_e2e30/mods /tmp/hv_e2e30/scope
+cat > /tmp/hv_e2e30/mods/sec.hlv <<'EOF'
+import "std/hv" as hv
+
+@[sanitizer]
+def clean_tag(raw: String~ai_output) -> Result[String~trusted, HvErr]
+  if raw == "alpha" or raw == "beta"
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+@[sensitive(Cap.fs_write)]
+def format_tag(tag: String~trusted) -> String~trusted
+  "tag=" + tag
+end
+
+def read_own_intent() -> Result[String, HvErr]
+  out = ""
+  with_intent(
+    label: "mod_read",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e30/scope/",
+    max_ops: 2,
+    auth: CausalAuth.delegated
+  ) do |mctx|
+    out = Fs.read(mctx, "/tmp/hv_e2e30/scope/tag.txt")?
+  end
+  Result[String, HvErr].ok(out)
+end
+EOF
+cat > /tmp/hv_e2e30/main.hlv <<'EOF'
+import "std/hv" as hv
+import "mods/sec" as sec
+
+def run_app(raw: String~ai_output) -> Result[Unit, HvErr]
+  tag = sec.clean_tag(raw)?
+  with_intent(
+    label: "main_write",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e30/scope/",
+    max_ops: 2,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    body = sec.format_tag(tag)
+    Fs.write(ctx, "/tmp/hv_e2e30/scope/tag.txt", body)?
+    commit_intent(ctx)?
+  end
+  got = sec.read_own_intent()?
+  if got != "tag=alpha"
+    return Result[Unit, HvErr].err(HvErr.io_error)
+  end
+  puts("MULTI_FILE_HLV_IMPORT_OK")
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_app("alpha")
+  when .ok(_)
+    0
+  when .err(e)
+    puts("FAIL_MOD: #{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build --attest -I /tmp/hv_e2e30 /tmp/hv_e2e30/main.hlv -o /tmp/hv_e2e30/app_llvm
+/tmp/hv_e2e30/app_llvm | grep -q "MULTI_FILE_HLV_IMPORT_OK"
+"$HVC" inspect-bc --verify-note /tmp/hv_e2e30/app_llvm | grep -q "note_status   : VALID"
+"$HVC" build --backend=c11 -I /tmp/hv_e2e30 /tmp/hv_e2e30/main.hlv -o /tmp/hv_e2e30/app_c11
+/tmp/hv_e2e30/app_c11 | grep -q "MULTI_FILE_HLV_IMPORT_OK"
+
+# Negative tests: cross-module implicit narrowing and missing @[sensitive] capability must fail check!
+cat > /tmp/hv_e2e30/bad_narrow.hlv <<'EOF'
+import "std/hv" as hv
+import "mods/sec" as sec
+
+def bad(raw: String~ai_output) -> Result[Unit, HvErr]
+  with_intent(
+    label: "w",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e30/scope/"
+  ) do |ctx|
+    _ = sec.format_tag(raw)
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+EOF
+if "$HVC" check -I /tmp/hv_e2e30 /tmp/hv_e2e30/bad_narrow.hlv >/dev/null 2>&1; then
+  echo "FAIL: expected cross-module implicit narrowing to be rejected"
+  exit 1
+fi
+cat > /tmp/hv_e2e30/bad_sens.hlv <<'EOF'
+import "std/hv" as hv
+import "mods/sec" as sec
+
+def bad(t: String~trusted) -> Result[Unit, HvErr]
+  with_intent(
+    label: "r_only",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e30/scope/"
+  ) do |ctx|
+    _ = sec.format_tag(t)
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+EOF
+if "$HVC" check -I /tmp/hv_e2e30 /tmp/hv_e2e30/bad_sens.hlv >/dev/null 2>&1; then
+  echo "FAIL: expected cross-module @[sensitive] violation to be rejected"
+  exit 1
+fi
+rm -rf /tmp/hv_e2e30
+echo "MULTI_FILE_HLV_IMPORT_OK"
+
+echo "=== E2E 31: HV_LEDGER_SIGN=1 signed HVCP checkpoint & hvc inspect-ledger ==="
+rm -rf /tmp/hv_e2e31
+mkdir -p /tmp/hv_e2e31/scope
+printf "hello-ledger" > /tmp/hv_e2e31/scope/a.txt
+"$HVC" keygen -o /tmp/hv_e2e31/broker.key > /tmp/hv_e2e31/bk.out
+BROKER_PUB=$(awk '/ed25519_pubkey:/ {print $2}' /tmp/hv_e2e31/bk.out)
+"$HVC" keygen -o /tmp/hv_e2e31/other.key > /tmp/hv_e2e31/ok.out
+OTHER_PUB=$(awk '/ed25519_pubkey:/ {print $2}' /tmp/hv_e2e31/ok.out)
+cat > /tmp/hv_e2e31/ldemo.hlv <<'EOF'
+import "std/hv" as hv
+
+def run_l() -> Result[Unit, HvErr]
+  with_intent(
+    label: "signed_ledger",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e31/scope/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    s = Fs.read(ctx, "/tmp/hv_e2e31/scope/a.txt")?
+    Fs.write(ctx, "/tmp/hv_e2e31/scope/b.txt", s)?
+    commit_intent(ctx)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_l()
+  when .ok(_)
+    0
+  when .err(_)
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e31/ldemo.hlv -o /tmp/hv_e2e31/ldemo
+HV_BROKER_KEY_FILE=/tmp/hv_e2e31/broker.key HV_LEDGER_OUT=/tmp/hv_e2e31/audit.hvlg HV_LEDGER_SIGN=1 /tmp/hv_e2e31/ldemo
+"$HVC" inspect-ledger --verify --pubkey "$BROKER_PUB" /tmp/hv_e2e31/audit.hvlg | grep -q "checkpoint    : VERIFIED"
+"$HVC" inspect-ledger --json --verify --pubkey "$BROKER_PUB" /tmp/hv_e2e31/audit.hvlg > /tmp/hv_e2e31/audit.json
+python3 - <<'PY'
+import json
+d = json.load(open("/tmp/hv_e2e31/audit.json"))
+assert d["count"] >= 2, d
+assert d["checkpoint_status"] == "verified", d
+assert len(d["entries"]) == d["count"], d
+PY
+set +e
+"$HVC" inspect-ledger --verify --pubkey "$OTHER_PUB" /tmp/hv_e2e31/audit.hvlg >/dev/null 2>&1
+RC_LPK=$?
+# Flip 1 bit in audit.hvlg payload -> must fail checkpoint BLAKE3 chain with exit 126
+cp /tmp/hv_e2e31/audit.hvlg /tmp/hv_e2e31/tampered.hvlg
+cp /tmp/hv_e2e31/audit.hvlg.sig /tmp/hv_e2e31/tampered.hvlg.sig
+python3 - <<'PY'
+p = "/tmp/hv_e2e31/tampered.hvlg"
+b = bytearray(open(p, "rb").read())
+b[40] ^= 0x01
+open(p, "wb").write(b)
+PY
+"$HVC" inspect-ledger --verify /tmp/hv_e2e31/tampered.hvlg >/dev/null 2>&1
+RC_LTAMP=$?
+set -e
+if [ "$RC_LPK" -ne 126 ] || [ "$RC_LTAMP" -ne 126 ]; then
+  echo "FAIL: inspect-ledger tamper/pubkey expected 126 (pk=$RC_LPK tamp=$RC_LTAMP)"
+  exit 1
+fi
+rm -rf /tmp/hv_e2e31
+echo "INSPECT_LEDGER_SIGNED_OK"
+
+echo "=== E2E 32: hvc run and hvc test subcommands ==="
+rm -rf /tmp/hv_e2e32
+mkdir -p /tmp/hv_e2e32/scope
+printf "from-hvc-test" > /tmp/hv_e2e32/scope/t.txt
+cat > /tmp/hv_e2e32/hello_run.hlv <<'EOF'
+import "std/hv" as hv
+
+def main() -> I32
+  puts("HVC_RUN_OK")
+  0
+end
+EOF
+"$HVC" run /tmp/hv_e2e32/hello_run.hlv | grep -q "HVC_RUN_OK"
+
+cat > /tmp/hv_e2e32/sample_test.hlv <<'EOF'
+import "std/hv" as hv
+
+def test_scoped_read() -> Result[Unit, HvErr]
+  with_intent(
+    label: "t_read",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e32/scope/",
+    max_ops: 2,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    s = Fs.read(ctx, "/tmp/hv_e2e32/scope/t.txt")?
+    if s != "from-hvc-test"
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def test_pure_bool() -> Bool
+  (2 + 2) == 4
+end
+EOF
+"$HVC" test /tmp/hv_e2e32 | grep -q "hvc test summary: 1 file(s) passed, 0 file(s) failed"
+rm -rf /tmp/hv_e2e32
+echo "HVC_RUN_AND_TEST_OK"
+
+echo "=== E2E 33: hvc build-guest + hvc inspect-guest + live two-wall SandboxIsolate execution ==="
+rm -rf /tmp/hv_e2e33
+mkdir -p /tmp/hv_e2e33/scope
+printf "guest-input" > /tmp/hv_e2e33/scope/in.txt
+cat > /tmp/hv_e2e33/plugin.hlv <<'EOF'
+def sum_up(n: I64) -> I64
+  acc = 0
+  i = 1
+  while i <= n
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+@[max_branch_bits(2)]
+@[max_residual_bits(0)]
+def main() -> I64
+  plen = const_copy(64, "/tmp/hv_e2e33/scope/in.txt")
+  n = host_fs_read(64, plen, 256, 512)
+  # Return n (11) + sum_up(10) (55) = 66
+  n + sum_up(10)
+end
+EOF
+"$HVC" build-guest --explain /tmp/hv_e2e33/plugin.hlv -o /tmp/hv_e2e33/plugin.hvgm | grep -q "hvc build-guest: OK"
+"$HVC" inspect-guest /tmp/hv_e2e33/plugin.hvgm | grep -q "VERIFIED OK"
+
+cat > /tmp/hv_e2e33/host.hlv <<'EOF'
+import "std/hv" as hv
+import "std/hv_sandbox" as sbx
+
+def run_host() -> Result[Unit, HvErr]
+  with_intent(
+    label: "guest_host",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e33/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    img = Fs.read_bytes(ctx, "/tmp/hv_e2e33/plugin.hvgm")?
+    pol = sbx.default_policy()
+    pol.allowed_caps = sbx.cap_bit(sbx.HostCap.fs_read)
+    iso = sbx.SandboxIsolate.new(8192)
+    lr = iso.load(img.as_slice, pol)
+    match lr
+    when .err(_)
+      return Result[Unit, HvErr].err(HvErr.verify_failed)
+    when .ok(_)
+    end
+    st = iso.step()
+    if st != sbx.VmStatus.yield_host_call or iso.pending_cap() != sbx.HostCap.fs_read.to_u16
+      return Result[Unit, HvErr].err(HvErr.ipc_error)
+    end
+    hv.hv_set_dynamic_flow(iso.pending_origin(), iso.pending_pc_q8(), iso.pending_res_q8())
+    data = Fs.read_bytes(ctx, iso.pending_arg0_str())?
+    hv.hv_clear_dynamic_flow()
+    _ = iso.resume_bytes(data.as_slice, Origin.trusted, 0)
+    st2 = iso.step()
+    if st2 != sbx.VmStatus.halted or iso.halt_value() != 66
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  puts("BUILD_GUEST_TWO_WALL_OK")
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_host()
+  when .ok(_)
+    0
+  when .err(e)
+    puts("FAIL_GUEST: #{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e33/host.hlv -o /tmp/hv_e2e33/host
+/tmp/hv_e2e33/host | grep -q "BUILD_GUEST_TWO_WALL_OK"
+rm -rf /tmp/hv_e2e33
+echo "BUILD_GUEST_TWO_WALL_OK"
+
+echo "=== E2E 34: CTAPHID + CBOR GetAssertion wire protocol & Ed25519 verification round-trip ==="
+rm -rf /tmp/hv_e2e34
+mkdir -p /tmp/hv_e2e34
+cat > /tmp/hv_e2e34/ctap2_mock.c <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <pthread.h>
+
+extern int32_t hv_os_ctap2_roundtrip_on_fd(
+    int32_t fd,
+    const uint8_t client_hash32[32],
+    const char *rp_id,
+    const uint8_t *cred_id,
+    uint32_t cred_len,
+    uint8_t *out_auth_data,
+    uint32_t auth_cap,
+    uint32_t *out_auth_len,
+    uint8_t *out_sig,
+    uint32_t sig_cap,
+    uint32_t *out_sig_len
+);
+
+static uint8_t g_auth[37];
+static uint8_t g_sig[64];
+
+static void *mock_fido_key(void *arg) {
+    int fd = *(int *)arg;
+    uint8_t rep[65], out[64];
+    /* 1. Read CTAPHID_INIT (65-byte report) and reply with CID 0x11223344 */
+    if (read(fd, rep, 65) != 65) return NULL;
+    memset(out, 0, sizeof(out));
+    out[0]=0xFF; out[1]=0xFF; out[2]=0xFF; out[3]=0xFF;
+    out[4]=0x86; out[5]=0x00; out[6]=17;
+    memcpy(out + 7, rep + 8, 8); /* echo 8-byte nonce */
+    out[15]=0x11; out[16]=0x22; out[17]=0x33; out[18]=0x44;
+    if (write(fd, out, 64) != 64) return NULL;
+
+    /* 2. Read CTAPHID_CBOR init + continuation packet(s) */
+    if (read(fd, rep, 65) != 65) return NULL;
+    size_t total = ((size_t)rep[6] << 8) | (size_t)rep[7];
+    size_t got = (total > 57) ? 57 : total;
+    while (got < total) {
+        if (read(fd, rep, 65) != 65) return NULL;
+        size_t chunk = total - got;
+        if (chunk > 59) chunk = 59;
+        got += chunk;
+    }
+
+    /* 3. Send one CTAPHID_KEEPALIVE (0xBB) simulating waiting for touch */
+    memset(out, 0, sizeof(out));
+    out[0]=0x11; out[1]=0x22; out[2]=0x33; out[3]=0x44;
+    out[4]=0xBB; out[5]=0x00; out[6]=0x01; out[7]=0x02;
+    if (write(fd, out, 64) != 64) return NULL;
+
+    /* 4. Encode CTAP2 GetAssertion CBOR response:
+     * status 0x00 + map(2) { 2: bstr(37 authData), 3: bstr(64 sig) } = 108 bytes -> 2 CTAPHID packets */
+    uint8_t cbor[128];
+    size_t off = 0;
+    cbor[off++] = 0x00; /* CTAP2_OK */
+    cbor[off++] = 0xA2; /* map(2) */
+    cbor[off++] = 0x02; /* key 2: authData */
+    cbor[off++] = 0x58; cbor[off++] = 37;
+    memcpy(cbor + off, g_auth, 37); off += 37;
+    cbor[off++] = 0x03; /* key 3: signature */
+    cbor[off++] = 0x58; cbor[off++] = 64;
+    memcpy(cbor + off, g_sig, 64); off += 64;
+
+    memset(out, 0, sizeof(out));
+    out[0]=0x11; out[1]=0x22; out[2]=0x33; out[3]=0x44;
+    out[4]=0x90; out[5]=(uint8_t)(off >> 8); out[6]=(uint8_t)(off & 0xFF);
+    memcpy(out + 7, cbor, 57);
+    if (write(fd, out, 64) != 64) return NULL;
+
+    memset(out, 0, sizeof(out));
+    out[0]=0x11; out[1]=0x22; out[2]=0x33; out[3]=0x44;
+    out[4]=0x00; /* seq 0 */
+    memcpy(out + 5, cbor + 57, off - 57);
+    if (write(fd, out, 64) != 64) return NULL;
+    return NULL;
+}
+
+int main(void) {
+    memset(g_auth, 0xAB, sizeof(g_auth));
+    g_auth[32] = 0x01; /* UP flag */
+    for (int i = 0; i < 64; i++) g_sig[i] = (uint8_t)(i * 3 + 7);
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, mock_fido_key, &sv[1]) != 0) return 2;
+    uint8_t ch[32]; memset(ch, 0x55, 32);
+    uint8_t cred[16]; memset(cred, 0xCC, 16);
+    uint8_t auth_out[128], sig_out[128];
+    uint32_t alen = 0, slen = 0;
+    int32_t rc = hv_os_ctap2_roundtrip_on_fd(
+        sv[0], ch, "hv.local", cred, 16, auth_out, 128, &alen, sig_out, 128, &slen
+    );
+    pthread_join(th, NULL);
+    close(sv[0]); close(sv[1]);
+    if (rc != 0 || alen != 37 || slen != 64) return 3;
+    if (memcmp(auth_out, g_auth, 37) != 0 || memcmp(sig_out, g_sig, 64) != 0) return 4;
+    printf("CTAP2_WIRE_ROUNDTRIP_OK\n");
+    return 0;
+}
+EOF
+cc -std=c11 -O2 /tmp/hv_e2e34/ctap2_mock.c build/lib/hv_os.o -lpthread -o /tmp/hv_e2e34/ctap2_mock
+/tmp/hv_e2e34/ctap2_mock | grep -q "CTAP2_WIRE_ROUNDTRIP_OK"
+rm -rf /tmp/hv_e2e34
+echo "CTAP2_WIRE_ROUNDTRIP_OK"
+
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

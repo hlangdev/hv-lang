@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.0)"
+        description: "Release version (without leading v, e.g. 0.1.1)"
         required: true
-        default: "0.1.0"
+        default: "0.1.1"
 
 jobs:
   package-linux-x86_64:
@@ -138,7 +138,10 @@ jobs:
           hlc test -I . tests/flow_test.hln
           hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
           hlc test -I . tests/guest_vm_test.hln
-          chmod +x scripts/package-unix.sh
+          hlc test -I . tests/fuzz_tcb_test.hln build/lib/hv_os.o
+          chmod +x tests/adversarial_macos.sh tests/hybrid_sandbox_test.sh scripts/package-unix.sh
+          ./tests/adversarial_macos.sh build/bin/hvc build/lib/hv_os.o
+          ./tests/hybrid_sandbox_test.sh build/bin/hvc hlc
           ./scripts/package-unix.sh "${{ inputs.version }}" macos-arm64 dist
 
       - name: Scan macOS arm64 archive
@@ -202,7 +205,9 @@ jobs:
             hlc test -I . tests/flow_test.hln
             hlc test -I . tests/runtime_test.hln build/lib/hv_os.o
             hlc test -I . tests/guest_vm_test.hln
+            hlc test -I . tests/fuzz_tcb_test.hln build/lib/hv_os.o
             ./tests/e2e_dual_plane.sh "build/bin/hvc" "/tmp/h-${H_VER}-freebsd-x86_64/bin/hlc"
+            ./tests/adversarial_sandbox.sh "build/bin/hvc" "build/lib/hv_os.o"
             chmod +x scripts/package-unix.sh
             ./scripts/package-unix.sh "${{ inputs.version }}" freebsd-x86_64 dist
 
@@ -305,6 +310,10 @@ jobs:
           & hlc.exe test -I . tests\runtime_test.hln build\lib\hv_os.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & hlc.exe test -I . tests\guest_vm_test.hln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & hlc.exe test -I . tests\fuzz_tcb_test.hln build\lib\hv_os.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File tests\e2e_windows.ps1 -Hvc build\bin\hvc.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item build\bin\hvc.exe (Join-Path $pkgDir 'bin\hvc.exe')

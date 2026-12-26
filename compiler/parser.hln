@@ -1178,7 +1178,7 @@ class HvParser
     elsif name == "Net.listen" or name == "Net.listen_bytes"
       out_cap.* = hvt.Cap.net_listen
       return true
-    elsif name == "Process.spawn"
+    elsif name == "Process.spawn" or name == "Process.spawn_argv" or name == "Process.spawn_argv_env"
       out_cap.* = hvt.Cap.process_spawn
       return true
     elsif name == "Crypto.sign" or name == "Crypto.public_key" or name == "Crypto.seal" or name == "Crypto.unseal"

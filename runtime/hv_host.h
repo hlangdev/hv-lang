@@ -33,6 +33,15 @@ typedef struct HvHostConn {
 /* Spawn an HV worker binary and establish framed Broker IPC. Returns 0 on success. */
 int32_t hv_os_host_spawn(const char *worker_path, const char *arg1, HvHostConn *out_conn);
 
+/* Spawn an HV worker binary with pinned Ed25519 signer trust enforcement (HV_TRUST_PUBKEY).
+ * expected_pubkey_hex must be a 64-character hex Ed25519 public key. Returns 0 on success. */
+int32_t hv_os_host_spawn_verified(
+    const char *worker_path,
+    const char *arg1,
+    const char *expected_pubkey_hex,
+    HvHostConn *out_conn
+);
+
 /* Send a framed binary message (len <= HV_HOST_MSG_MAX_BYTES) to the worker Broker. */
 int32_t hv_os_host_send(const HvHostConn *conn, uint32_t msg_type, const uint8_t *data, uint32_t len);
 

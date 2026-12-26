@@ -21,6 +21,7 @@ end
 static_assert(sizeof[HostConn]() == 24, "HostConn must be 24 bytes")
 
 extern "C" def hv_os_host_spawn(worker_path: Ptr[U8], arg1: Ptr[U8], out_conn: Ptr[HostConn]) -> I32 = "hv_os_host_spawn"
+extern "C" def hv_os_host_spawn_verified(worker_path: Ptr[U8], arg1: Ptr[U8], expected_pubkey_hex: Ptr[U8], out_conn: Ptr[HostConn]) -> I32 = "hv_os_host_spawn_verified"
 extern "C" def hv_os_host_send(conn: Ptr[HostConn], msg_type: U32, data: Ptr[U8], len: U32) -> I32 = "hv_os_host_send"
 extern "C" def hv_os_host_recv(conn: Ptr[HostConn], out_msg_type: Ptr[U32], out_buf: Ptr[U8], cap: U32) -> I64 = "hv_os_host_recv"
 extern "C" def hv_os_host_close(conn: Ptr[HostConn]) -> I32 = "hv_os_host_close"
@@ -91,6 +92,21 @@ def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String
   rc = hv_os_host_spawn(worker_path.cstr, arg1.cstr, &c)
   if rc != 0
     return result.Result[HostWorker, String].err("hv_os_host_spawn failed")
+  end
+  result.Result[HostWorker, String].ok(HostWorker.new(c, true))
+end
+
+# Spawn an HV worker with pinned Ed25519 signer enforcement via HV_TRUST_PUBKEY.
+# The worker's _hv_entry aborts with exit code 126 if .note.hv is missing,
+# unattested, tampered, or signed by a key other than expected_pubkey_hex.
+def spawn_verified(worker_path: String, arg1: String, expected_pubkey_hex: String) -> result.Result[HostWorker, String]
+  if expected_pubkey_hex.len != 64
+    return result.Result[HostWorker, String].err("expected 64-character hex Ed25519 pubkey")
+  end
+  c = HostConn.zero()
+  rc = hv_os_host_spawn_verified(worker_path.cstr, arg1.cstr, expected_pubkey_hex.cstr, &c)
+  if rc != 0
+    return result.Result[HostWorker, String].err("hv_os_host_spawn_verified failed")
   end
   result.Result[HostWorker, String].ok(HostWorker.new(c, true))
 end

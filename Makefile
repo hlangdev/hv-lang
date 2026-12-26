@@ -20,6 +20,7 @@ test: build
 	$(HLC) test -I . tests/flow_test.hln
 	$(HLC) test -I . tests/runtime_test.hln $(BUILD_DIR)/lib/hv_os.o
 	$(HLC) test -I . tests/guest_vm_test.hln
+	$(HLC) test -I . tests/fuzz_tcb_test.hln $(BUILD_DIR)/lib/hv_os.o
 	./tests/e2e_dual_plane.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
 	./tests/adversarial_sandbox.sh "$(BUILD_DIR)/bin/hvc" "$(BUILD_DIR)/lib/hv_os.o"
 	./tests/hybrid_sandbox_test.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"

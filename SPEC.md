@@ -1,6 +1,6 @@
 # HV ("H Vigil") Language Specification
 
-**Version:** Draft v0.1.0
+**Version:** Draft v0.1.1
 **Language Name:** HV ("H Vigil")
 **Source File Extension:** `.hlv` (interoperable with standard H `.hln` modules)
 **Compiler Binary:** `hvc` (self-hosted in `.hln`, bootstrapped via `hlc`)
@@ -32,8 +32,8 @@ Every binary emitted by `hvc` links a privileged runtime entry point (`_hv_entry
 
 Before entering Base-Level `main()`, `_hv_entry` executes four steps in order. Under `--policy=strict`, `hvc build` rejects linked `.o`/`.a`/`.obj`/`.lib` inputs containing non-empty static constructor sections (ELF64 `.init_array`, `.preinit_array`, `.ctors`, `SHT_INIT_ARRAY`, `SHT_PREINIT_ARRAY`; Mach-O 64-bit `__mod_init_func`, `__mod_term_func`; COFF `.CRT$XC*`) so untrusted C constructors cannot execute prior to Target lockdown.
 
-1. **Bytecode & Lineage Verification:** Runs the embedded `@[nogc]` `.hln` verifier over `.rodata.hv_bc` (HVBC) and validates the 192-byte `.note.hv` manifest (magic, version, `hvbc_blake3`, and RFC 8032 Ed25519 signature when attested). If verification fails, the process aborts immediately with exit code `126`.
-2. **Broker Arena, IPC & Audit Setup:** Maps a fixed-size static `@[nogc]` arena for the Broker, allocates the append-only Causal Ledger and a `128 KiB` anonymous shared-memory SPSC payload buffer paired with a control IPC channel (`AF_UNIX` `SOCK_SEQPACKET` with `FD_CLOEXEC` on Linux/FreeBSD, `SOCK_DGRAM` fallback on macOS; anonymous pipes + file mapping on Windows). If `HV_LEDGER_OUT=<path>` is set, the Broker opens a Broker-only audit sink and writes the 8-byte `HVLG\x04\x00\x00\x00` header. The Broker also probes pre-fork Broker-only presence descriptors (FIDO U2F HID / `/dev/tty` duplicated to FDs `>= 64` on POSIX; non-inheritable `CONIN$`/`CONOUT$` on Windows) and host-worker pipes if spawned by a host process.
+1. **Bytecode & Lineage Verification:** Runs the embedded `@[nogc]` `.hln` verifier over `.rodata.hv_bc` (HVBC) and validates the 192-byte `.note.hv` manifest (magic, version, flag ranges, zeroed reserved bytes, `hvbc_blake3`, zeroed key/sig when `attested == 0`, and RFC 8032 Ed25519 signature when `attested == 1`). If `HV_TRUST_PUBKEY` (64-hex Ed25519 public key) is set in the environment, `_hv_entry` additionally requires an attested binary whose `.note.hv` public key matches the pinned key. If any check fails, the process aborts immediately with exit code `126`.
+2. **Broker Arena, IPC & Audit Setup:** Maps a fixed-size static `@[nogc]` arena for the Broker, allocates the append-only Causal Ledger and a `128 KiB` anonymous shared-memory SPSC payload buffer paired with a control IPC channel (`AF_UNIX` `SOCK_SEQPACKET` with `FD_CLOEXEC` on Linux/FreeBSD, `SOCK_DGRAM` fallback on macOS; anonymous pipes + file mapping on Windows). Target-side IPC calls serialize shared-memory access under a per-process IPC mutex (`pthread_mutex_t` / `SRWLOCK`) with thread-local dynamic provenance slots (`_Thread_local` / `__declspec(thread)`). If `HV_LEDGER_OUT=<path>` is set, the Broker opens a Broker-only audit sink and writes the 8-byte `HVLG\x04\x00\x00\x00` header (and opens a companion `<path>.sig` checkpoint file when `HV_LEDGER_SIGN=1` or `HV_LEDGER_CHECKPOINT=<path>` is set). The Broker also probes pre-fork Broker-only presence descriptors (FIDO HID / `/dev/tty` duplicated to FDs `>= 64` on POSIX; non-inheritable `CONIN$`/`CONOUT$` on Windows) and host-worker pipes if spawned by a host process.
 3. **Plane Fork:** Spawns the Target worker process (`fork()` on POSIX; fail-closed `CreateRestrictedToken` + Job Object `CreateProcessA`/`CreateProcessAsUserA` on Windows) while retaining OS capability handles, staging directory descriptors, audit/host pipes, and hardware/console presence descriptors exclusively inside the Broker (closing all privileged descriptors inside the Target).
 4. **GC Pre-Init & Target Kernel Lockdown:** Inside the Target child, the runtime calls `hl_gc_init()` first so H's garbage collector records stack bounds before `/proc/self/maps` becomes unreachable under Linux `seccomp-bpf`. It then applies OS kernel lockdown before jumping to user `main()`, aborting with exit code `126` if lockdown fails on any platform:
    - **Linux:** Default-deny `seccomp-bpf` syscall allowlist (`SECCOMP_RET_ERRNO(EPERM)` default), enforcing strict `W^X` (`PROT_EXEC` denied on `mmap`/`mprotect`), connected-socket-only `sendto` (`dest_addr == NULL`), `ENOSYS` for `clone3` with BPF-verified in-process thread-only `clone(CLONE_VM | CLONE_THREAD | CLONE_SIGHAND)` (zero upper 32 bits, zero namespace/ptrace/vfork flags), and self-thread-group `tgkill` (zero upper 32 bits), paired with Landlock LSM (ABI v1–v3+) and `PR_SET_NO_NEW_PRIVS`.
@@ -46,14 +46,15 @@ Before entering Base-Level `main()`, `_hv_entry` executes four steps in order. U
 - **Target Plane (Havoc-Assumed Worker):** Executes Base-Level `.hlv` and imported `.hln` code, standard H arenas/GC, `@[nogc]` hot paths, optional `HVGM` guest isolates, and `extern "C"` libraries. Under HV's threat model, the Target may suffer arbitrary memory corruption, ROP, or hostile prompt-driven inputs without gaining direct kernel authority.
 - **Broker Plane (`@[nogc]` Supervisor):** Executes strictly `@[nogc]` runtime code and verified HVBC. It links zero Base-Level functions, forbids runtime `dlopen` or executable `mmap`, snapshots every IPC path and payload out of shared memory into Broker-private `@[nogc]` memory once before validation (preventing multi-threaded Target TOCTOU races), rejects embedded NUL (`0x00`) bytes in path/host/spawn arguments, and validates every Target IPC request against active intent automata, `DcaEdge.flags`, and `meta` rules.
 
-### 2.3 Interoperability with `.hln` Modules
+### 2.3 Interoperability with `.hln` & Multi-File `.hlv` Modules
 
+- `.hlv` files can import other `.hlv` modules recursively across `.`, the entry directory, and `-I` include paths (`import "path/mod" as alias` or bare `import mod`). `hvc` preserves cross-module `T~Origin` annotations, `@[sanitizer]`, `@[sensitive]`, `@[auth]`, `@[max_branch_bits]`, `@[max_residual_bits]`, and `@[opaque]` rules, rebases `with_intent` `intent_id`s globally across modules, includes imported `.hlv` files in the `.note.hv` BLAKE3 source Merkle root, and lowers imported `.hlv` modules cleanly on both `--backend=llvm` and `--backend=c11`.
 - Pure `.hln` modules (including H's pure userspace `std/` modules for strings, math, collections, parsers, encoding, hashing, and compression) import seamlessly into `.hlv` files via H's `import "path" as alias` or bare `import mod` and compile into the Target plane.
 - `hvc` scans transitively imported `.hln` modules recursively (cycle-safe, up to depth 16) across `.`, the entry directory, and all `-I` include paths. Unannotated `extern "C"` declarations inside imported `.hln` modules fail compilation under `hvc` unless marked `@[opaque]` or built with `--allow-trusted-ffi`.
 
 ### 2.4 Embeddable Host-Worker Mode (`std/hv_host.hln` / `runtime/hv_host.h`)
 
-Multi-threaded or GPU host applications (such as plain-H engines or GUIs that should not call `fork()` themselves) can spawn standalone HV worker binaries via `posix_spawn` (Unix) or `CreateProcessA` (Windows), or link isolated worker libraries built with `hvc build --worker-entry <prefix>`:
+Multi-threaded or GPU host applications (such as plain-H engines or GUIs that should not call `fork()` themselves) can spawn standalone HV worker binaries via `posix_spawn` (Unix) or `CreateProcessA` (Windows) — including `hv_host.spawn_verified` / `hv_os_host_spawn_verified`, which pins `HV_TRUST_PUBKEY` in the spawned worker — or link isolated worker libraries built with `hvc build --worker-entry <prefix>`:
 
 - **Framed Host-Broker IPC (`HvHostMsgHdr`):** 16-byte header (`magic = 0x4856484D` `"HVHM"`, `msg_type: U32`, `len: U32`, `reserved: U32`) with binary-safe payloads up to `65,536` bytes per frame. Host pipe descriptors (`HV_HOST_RX_FD`/`HV_HOST_TX_FD` with `FD_CLOEXEC` on Unix; non-inheritable `HV_HOST_IPC` handles on Windows) are held exclusively by the worker Broker and closed in the Target on `fork()`.
 - **Target Helpers:** Target code exchanges frames through `hv.host_send(msg_type, data)` and `hv.host_recv(&out_msg_type)` (`IpcOp.host_send` / `IpcOp.host_recv`); every relay is logged to the Broker Causal Ledger, and standalone workers without a host fail closed (`HvErr.io_error`).
@@ -162,18 +163,18 @@ Ambient capability calls outside `with_intent` are rejected at compile time unle
 
 | Capability Variant | Governed `std/hv` Operations | Default Mode | Default `@[max_residual_bits]` |
 | :--- | :--- | :--- | :--- |
-| `Cap.fs_read` | `Fs.read`, `Fs.read_bytes`, `Fs.stat` (24B `FsStatInfo`), `Fs.list_dir` (`Array[String]`) | `immediate` | `64` |
-| `Cap.fs_write` | `Fs.write`, `Fs.write_bytes` | `staged` | `0` (unless staged + bounded) |
+| `Cap.fs_read` | `Fs.read`, `Fs.read_bytes` (transparent chunked streaming past `128 KiB`), `Fs.stat` (24B `FsStatInfo`), `Fs.list_dir` (`Array[String]`) | `immediate` | `64` |
+| `Cap.fs_write` | `Fs.write`, `Fs.write_bytes` (transparent chunked streaming past `128 KiB` with cross-chunk entropy inspection) | `staged` | `0` (unless staged + bounded) |
 | `Cap.fs_delete` | `Fs.delete` (deferred until commit in `staged` mode) | `staged` | `0` |
-| `Cap.net_dial` | `Net.dial`, `Net.send`, `Net.send_bytes` (`tcp://`, `udp://`, `tls://`, opt-in `tls+insecure://`) | `immediate` | `0` |
+| `Cap.net_dial` | `Net.dial`, `Net.send`, `Net.send_bytes` (`tcp://`, `udp://`, `tls://`, opt-in `tls+insecure://`; transparent chunked streaming past `128 KiB` and DNS-rebinding/SSRF private-IP guard on domain names) | `immediate` | `0` |
 | `Cap.net_listen` | `Net.listen`, `Net.listen_bytes` (scoped TCP/UDP listener) | `immediate` | `0` |
-| `Cap.process_spawn` | `Process.spawn` (direct `fork` + `execv`, closes Broker FDs, never `/bin/sh`) | `immediate` | `0` |
+| `Cap.process_spawn` | `Process.spawn`, `Process.spawn_argv`, `Process.spawn_argv_env` (direct `fork` + `execv`/`execve`, closes Broker FDs, scrubs `HV_*` env vars, never `/bin/sh`) | `immediate` | `0` |
 | `Cap.crypto_sign` | `Crypto.sign` (64B RFC 8032 Ed25519), `Crypto.public_key`, `Crypto.seal` / `Crypto.unseal` (RFC 8439 ChaCha20-Poly1305 AEAD, optional `HV_BROKER_KEY_FILE`) | `immediate` | `0` |
 | `Cap.env_read` | `Env.get` | `immediate` | `16` |
 
-Binary-safe helpers (`Fs.read_bytes`, `Fs.write_bytes`, `Net.send_bytes`, `Net.listen_bytes`) preserve embedded `0x00` bytes in payloads while the Broker still rejects embedded `0x00` bytes in path, host, and process-spawn argument strings.
+Binary-safe helpers (`Fs.read_bytes`, `Fs.write_bytes`, `Net.send_bytes`, `Net.listen_bytes`) preserve embedded `0x00` bytes in payloads while the Broker still rejects embedded `0x00` bytes in path, host, and process-spawn argument strings. Payloads exceeding the `128 KiB` shared-memory ring stream transparently across Broker IPC continuation operations (`stream_read_next`, `stream_write_next`, `stream_net_write`, `stream_net_read`). For `net_allow` entries specified as hostnames (not literal IPs or `localhost`), the Broker resolves and rejects private/special destination ranges (loopback, RFC 1918, CGNAT, link-local / cloud metadata, multicast/reserved, IPv6 ULA/link-local, and IPv4-mapped private addresses) before connecting.
 
-Target code bridging dynamic provenance (such as from an in-Target `HVGM` guest isolate) can call `hv.hv_set_dynamic_flow(orig, pc_q8, res_q8)` and `hv.hv_clear_dynamic_flow()` to monotonically widen outgoing `IpcReq` metadata without weakening static `DcaEdge.flags` floors.
+Target code bridging dynamic provenance (such as from an in-Target `HVGM` guest isolate) can call thread-local `hv.hv_set_dynamic_flow(orig, pc_q8, res_q8)` and `hv.hv_clear_dynamic_flow()` to monotonically widen outgoing `IpcReq` metadata without weakening static `DcaEdge.flags` floors.
 
 ### 5.2 `with_intent` Envelope Parameters
 
@@ -234,7 +235,7 @@ end
 # Total size: 64 bytes exact, 64-byte aligned.
 ```
 
-Setting `HV_LEDGER_OUT=<path>` enables optional Broker-only audit streaming: `_hv_entry` opens the audit file pre-fork (closing the descriptor in the Target), writes an 8-byte `HVLG\x04\x00\x00\x00` file header, and flushes exact 64-byte `LedgerEntry` records whenever the 256-entry ring buffer fills and again on Broker exit.
+Setting `HV_LEDGER_OUT=<path>` enables optional Broker-only audit streaming: `_hv_entry` opens the audit file pre-fork (closing the descriptor in the Target), writes an 8-byte `HVLG\x04\x00\x00\x00` file header, and flushes exact 64-byte `LedgerEntry` records whenever the 256-entry ring buffer fills and again on Broker exit. Setting `HV_LEDGER_SIGN=1` (or `HV_LEDGER_CHECKPOINT=<path>`) additionally emits a 160-byte Ed25519-signed `"HVCP"` checkpoint sidecar (`<path>.sig` by default) over the running BLAKE3 chain of all emitted entries without changing the `8B + N*64B` `.hvlg` layout; `hvc inspect-ledger [--json] [--verify] [--sig <file>] [--pubkey <hex>]` inspects and verifies both files (exiting `126` on tamper or key mismatch).
 
 ### 6.2 `EffectMode.staged` (Copy-on-Write Shadow Commits)
 
@@ -242,7 +243,7 @@ When a `with_intent` block specifies `mode: EffectMode.staged`, each intent can 
 
 1. **Shadow Allocation & Extent-Preserving CoW:** On `Fs.write` / `Fs.write_bytes`, the Broker stages into an isolated shadow file inside the scoped directory using extent-preserving 4 KiB CoW delta writes (`FICLONE` on Linux, `copy_file_range()` ZFS Block Cloning on FreeBSD, `clonefileat` on macOS, falling back to sibling shadow files) and truncates only at the end if the target shrank. `Fs.delete` is recorded as a deferred delete until commit.
 2. **Read-Your-Own-Writes:** `Fs.read` and `Fs.read_bytes` inside an active `EffectMode.staged` intent observe uncommitted staged writes and treat staged deletes as absent prior to commit.
-3. **Windowed Shannon Entropy Inspection:** Before accepting a staged write, the Broker computes pure-integer Q8.8 Shannon byte entropy using `max_windowed_entropy_q8` (the maximum of whole-buffer entropy and overlapping 256-byte chunks at 128-byte stride, preventing repetitive padding from diluting an encrypted block) minus the baseline file entropy (or `0.0` for new files). If `entropy_delta` exceeds `max_entropy_delta`, the Broker fires `Event.entropy_spike(cid, delta)`.
+3. **Windowed Shannon Entropy Inspection:** Before accepting a staged write (including chunked streaming writes > `128 KiB`, where the Broker carries a 256-byte tail overlap across chunk boundaries), the Broker computes pure-integer Q8.8 Shannon byte entropy using `max_windowed_entropy_q8` (the maximum of whole-buffer entropy and overlapping 256-byte chunks at 128-byte stride, preventing repetitive padding from diluting an encrypted block) minus the baseline file entropy (or `0.0` for new files). If `entropy_delta` exceeds `max_entropy_delta`, the Broker fires `Event.entropy_spike(cid, delta)`.
 4. **Atomic Promotion vs. Revocation:**
    - Calling `commit_intent(ctx)` or reaching the end of `with_intent` cleanly (without early return or error) triggers `Event.pre_commit(cid, intent_id)`, atomically promotes staged writes via `renameat` + directory `fsync` (`MoveFileExA(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows), and applies deferred staged deletes.
    - If `meta` returns `Action.revoke(cid, reason)` or the Target crashes/disconnects mid-block, the Broker closes and unlinks all staged descriptors for that `intent_id`, leaving external files untouched.
@@ -335,7 +336,7 @@ At `_hv_entry`, the `@[nogc]` verifier (`runtime/hv_verifier.hln`) validates fou
 
 HV distinguishes who built the binary from who is driving it at runtime:
 
-- **Build Lineage (`.note.hv`, 192 bytes exact):** Stores the magic (`"HVNT"`), format version (`0x0004`), policy flags (`strict` vs. `audit`, `FfiPosture`), `attested` flag, the multi-file BLAKE3 Merkle root of the entry `.hlv` and sorted transitively imported `.hln` source files (`[16..48)`), the `.rodata.hv_bc` BLAKE3 digest (`[48..80)`), an embedded 32-byte Ed25519 public key (`[80..112)`), a 64-byte RFC 8032 Ed25519 signature over header bytes `[0..80)` (`[112..176)`), and 16 reserved tail bytes (`[176..192)`), produced by `hvc build --attest [--attest-key <file>]` (using `--attest-key`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed when unset). `_hv_entry` verifies the embedded signature at boot; external signer authentication uses `hvc inspect-bc --verify-note --pubkey <hex>`.
+- **Build Lineage (`.note.hv`, 192 bytes exact):** Stores the magic (`"HVNT"`), format version (`0x0004`), policy flags (`strict` vs. `audit`, `FfiPosture`), `attested` flag, the multi-file BLAKE3 Merkle root of the entry `.hlv` and sorted transitively imported `.hlv`/`.hln` source files (`[16..48)`), the `.rodata.hv_bc` BLAKE3 digest (`[48..80)`), an embedded 32-byte Ed25519 public key (`[80..112)`), a 64-byte RFC 8032 Ed25519 signature over header bytes `[0..80)` (`[112..176)`), and 16 reserved tail bytes (`[176..192)`), produced by `hvc build --attest [--attest-key <file>]` (using `--attest-key`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed when unset). `_hv_entry` verifies `.note.hv` integrity and embedded signatures at boot (rejecting non-zero key/sig bytes when `attested == 0` and enforcing `HV_TRUST_PUBKEY` pinned-signer equality when configured); external offline inspection uses `hvc inspect-bc --verify-note --pubkey <hex>`.
 - **Runtime Authorization (`CausalAuth`):**
   - `CausalAuth.ambient` — Permitted without session token (low-sensitivity operations).
   - `CausalAuth.delegated` — Permitted under a bounded automation token or parent session, subject to dynamic cadence step-up.
@@ -345,7 +346,7 @@ HV distinguishes who built the binary from who is driving it at runtime:
 
 When `CausalAuth.live_human` is triggered, the Broker solicits approval over a channel isolated from the Target:
 
-- **FIDO U2F HID Presence (Linux & FreeBSD):** On Linux (`/dev/hidraw*`) and FreeBSD (`HV_FIDO_HID_DEV=/dev/uhid*`), the Broker probes pre-fork for a FIDO HID device (`0xF1D0` usage page), duplicates the descriptor into a high Broker-only FD (`>= 64`, closed in the Target), and performs a CTAPHID user-presence touch check (`CTAPHID_INIT` -> `CTAPHID_WINK` -> `CTAPHID_MSG` U2F `INS_REGISTER` `0x05` touch-presence reply; full CTAP2 CBOR `GetAssertion` credential verification is planned).
+- **FIDO2 CTAP2 / U2F HID Presence (Linux & FreeBSD):** On Linux (`/dev/hidraw*`) and FreeBSD (`HV_FIDO_HID_DEV=/dev/uhid*`), the Broker probes pre-fork for a FIDO HID device (`0xF1D0` usage page) and duplicates the descriptor into a high Broker-only FD (`>= 64`, closed in the Target). When `HV_FIDO_PUBKEY` (64-hex Ed25519 key) and `HV_FIDO_CRED_ID` (hex credential ID, optional `HV_FIDO_RP_ID`) are configured, the Broker sends a CTAPHID CBOR (`0x90`, handling keepalive `0xBB` and continuation packets) `authenticatorGetAssertion` (`0x02`) request bound to a BLAKE3 challenge over the active intent/causal ID, checks the authenticator `UP` (`0x01`) flag, and verifies the Ed25519 signature over `authData || clientDataHash` inside the `@[nogc]` Broker. Without configured CTAP2 credential material, it falls back to a CTAPHID U2F `INS_REGISTER` (`0x05`) physical touch-presence check. (CI environments lack physical USB tokens; wire framing and Ed25519 assertion verification are tested via mock socketpair and unit vectors.)
 - **Exclusive Controlling Terminal / Console Fallback:** On POSIX, a `/dev/tty` descriptor opened and duplicated into a high Broker-only FD before `fork()` and closed in the Target prevents an AI driver controlling `stdin`/`stdout` pipes from spoofing confirmation. On Windows, the Broker opens non-inheritable `CONIN$`/`CONOUT$` console handles pre-fork. If neither channel is available (headless daemon or CI), `CausalAuth.live_human` transitions fail closed (`Err(HvErr.auth_unavailable)`).
 
 ### 8.3 Cadence Telemetry (`Event.ipc_burst`)
@@ -387,7 +388,7 @@ end
 - **Anti-Laundering & Implicit Flow:** Memory loads/stores join the address register's tag (blocking `table[tainted_byte]` lookup-table laundering). Conditional branches (`jz`/`jnz`) join the condition's `Origin` into `cur_pc_origin` (preventing literal loads inside untrusted branches from downgrading to `Origin.trusted`), charging `+1.0` bit (`+256` Q8.8) on forward untrusted branches and `0xFFFF` (`unbounded`) on backward untrusted loops. `taint_widen` is strictly monotonic (trapping `VmTrap.provenance_violation` on narrowing).
 - **Resource Metering & Rollback:** Enforces instruction fuel limits, a bounded 64-frame call stack, per-isolate capability allowlists (`allowed_caps`), `max_host_calls`, `VmPolicy.max_path_origin` (default `Origin.delegated`, rejecting prompt-injected `ai_output`/`net_untrusted` paths), embedded-NUL path rejection, fast isolate reset, and memory/register snapshot rollback (`rollback_keep_trap`).
 - **Host Capability Traps & Broker Ledger Bridging:** Guest `host_call` instructions yield cleanly to the enclosing `.hlv` Target host (`VmStatus.yield_host_call`), which forwards permitted calls through `with_intent` after calling `hv.hv_set_dynamic_flow(orig, pc_q8, res_q8)` so Broker Causal Ledger records preserve dynamic guest provenance.
-- **Explicit Limits:** `HVGM` v1 executes bytecode constructed with `HvgmBuilder` or assembled from `.hvsm` text via `assemble_hvsm` (`std/hv_sandbox.hln`); `hvc` does not yet compile `.hlv` source directly to `HVGM` bytecode.
+- **Direct `.hlv` Guest Compiler & Explicit Limits:** `HVGM` v1 bytecode can be constructed with `HvgmBuilder`, assembled from `.hvsm` text via `assemble_hvsm` (`std/hv_sandbox.hln`), or compiled directly from a safe pure/integer `.hlv` subset via `hvc build-guest` (supporting multi-function recursion with linear-memory stack spilling on `r31`, `if`/`unless`/`while`/`match`, integer/bitwise/shift/logic ops, `mem_load_u8`/`mem_load_u64`/`mem_store_u8`/`mem_store_u64`, `const_copy`, `taint_widen`, `get_origin`, `host_*` calls, and `@[max_branch_bits]`/`@[max_residual_bits]`, inspectable via `hvc inspect-guest`). The direct guest subset intentionally excludes GC classes, heap strings, structs, and generics; `HVGM` v1 remains an auditable `@[nogc]` bytecode interpreter rather than a JIT compiler.
 
 ---
 
@@ -397,12 +398,17 @@ end
 
 ```text
 hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]
+hvc run <entry.hlv> [build flags...] [-- <args...>]
+hvc test <file.hlv|dir> [build flags...]
 hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]
 hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]
+hvc inspect-ledger <file.hvlg> [--json] [--verify] [--sig <file.sig>] [--pubkey <hex>]
+hvc build-guest <entry.hlv> [-o <out.hvgm>] [--mem-pages <1..16>] [--max-branch-bits <N>] [--max-residual-bits <N>] [--entry <fn>] [--explain]
+hvc inspect-guest <file.hvgm>
 hvc keygen [-o <keyfile>]
 ```
 
-Key environment variables: `HV_HOME` (runtime/stdlib root; auto-detected relative to `hvc`), `HLC` (path to `hlc`), `CC` (C11 compiler for section objects), `HV_ATTEST_KEY` (32-byte raw or 64-hex Ed25519 attestation seed path/value), `HV_BROKER_KEY_FILE` (persistent Broker Ed25519/AEAD seed), `HV_LEDGER_OUT` (Broker causal ledger audit output file), and `HV_FIDO_HID_DEV` (FreeBSD FIDO HID device path).
+Key environment variables: `HV_HOME` (runtime/stdlib root; auto-detected relative to `hvc`), `HLC` (path to `hlc`), `CC` (C11 compiler for section objects), `HV_ATTEST_KEY` (32-byte raw or 64-hex Ed25519 attestation seed path/value), `HV_TRUST_PUBKEY` (64-hex Ed25519 pinned signer public key enforced at `_hv_entry` boot), `HV_BROKER_KEY_FILE` (persistent Broker Ed25519/AEAD seed), `HV_LEDGER_OUT` (Broker causal ledger audit output file), `HV_LEDGER_SIGN` / `HV_LEDGER_CHECKPOINT` (signed `"HVCP"` checkpoint sidecar generation), and `HV_FIDO_HID_DEV` / `HV_FIDO_PUBKEY` / `HV_FIDO_CRED_ID` / `HV_FIDO_RP_ID` (FIDO HID device and CTAP2 Ed25519 credential verification parameters).
 
 ### 10.2 Platform Isolation & Staging Matrix
 
@@ -410,8 +416,8 @@ Actual isolation depth and copy-on-write staging efficiency depend on the host O
 
 | Target Platform | Target Syscall Sandbox | Path Scope Mechanism | `EffectMode.staged` Backing | Out-of-Band `live_human` |
 | :--- | :--- | :--- | :--- | :--- |
-| FreeBSD (`x86_64`) | Capsicum (`cap_enter`, `cap_rights_limit`) | `openat` (`O_NOFOLLOW \| O_RESOLVE_BENEATH`) + component `O_NOFOLLOW \| O_DIRECTORY` walk | Extent-preserving `copy_file_range()` (ZFS Block Cloning) or shadow sibling + `renameat` + `fsync` | FIDO U2F `uhid` (`HV_FIDO_HID_DEV`) / exclusive `/dev/tty` |
-| Linux (`x86_64`, `aarch64`) | Default-deny `seccomp-bpf` allowlist (strict `W^X`) + Landlock LSM (ABI v1–v3+) | `openat2` (`RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS`) + component `O_NOFOLLOW \| O_DIRECTORY` walk | Extent-preserving `FICLONE` reflink (`btrfs`/`xfs`) or shadow sibling + `renameat` + `fsync` | FIDO U2F `hidraw` / exclusive `/dev/tty` |
+| FreeBSD (`x86_64`) | Capsicum (`cap_enter`, `cap_rights_limit`) | `openat` (`O_NOFOLLOW \| O_RESOLVE_BENEATH`) + component `O_NOFOLLOW \| O_DIRECTORY` walk | Extent-preserving `copy_file_range()` (ZFS Block Cloning) or shadow sibling + `renameat` + `fsync` | FIDO CTAP2/U2F `uhid` (`HV_FIDO_HID_DEV`) / exclusive `/dev/tty` |
+| Linux (`x86_64`, `aarch64`) | Default-deny `seccomp-bpf` allowlist (strict `W^X`) + Landlock LSM (ABI v1–v3+) | `openat2` (`RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS`) + component `O_NOFOLLOW \| O_DIRECTORY` walk | Extent-preserving `FICLONE` reflink (`btrfs`/`xfs`) or shadow sibling + `renameat` + `fsync` | FIDO CTAP2/U2F `hidraw` / exclusive `/dev/tty` |
 | macOS (`arm64`) | Seatbelt `(target self)` deny-default profile | Broker-held directory FD + component `O_NOFOLLOW \| O_DIRECTORY` walk | Extent-preserving APFS `clonefileat` + `renameat` + `fsync` (shadow sibling fallback) | Exclusive `/dev/tty` |
 | Windows (`x86_64`) | Fail-closed `CreateRestrictedToken` + Job Object + Win32k lockdown | Canonicalized directory scope + intermediate/leaf reparse-point checks | Shadow sibling + `MoveFileExA(REPLACE_EXISTING \| WRITE_THROUGH)` | Pre-fork non-inheritable Broker `CONIN$`/`CONOUT$` |
 
