@@ -22,10 +22,12 @@ echo "============================================================"
 cat > "$WORK/hostile_macos.c" <<'EOF'
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,7 +57,18 @@ int main(void) {
         if (fd >= 0) { close(fd); escaped |= (1 << 0); }
 
         int s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s >= 0) { close(s); escaped |= (1 << 1); }
+        if (s >= 0) {
+            /* Seatbelt denies network-outbound/inbound even if socket() allocates an unconnected FD. */
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            sin.sin_port = htons(1);
+            sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) escaped |= (1 << 1);
+            sin.sin_port = 0;
+            if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) escaped |= (1 << 1);
+            close(s);
+        }
 
         pid_t c = fork();
         if (c == 0) _exit(0);
@@ -71,7 +84,7 @@ int main(void) {
             fprintf(stderr, "FAIL: hostile C escaped macOS Seatbelt! mask=0x%x\n", escaped);
             _exit(50);
         }
-        printf("PASS [1/9] Hostile C inside Target: Seatbelt (target self) blocked open, socket, fork, execve, kill(ppid)\n");
+        printf("PASS [1/9] Hostile C inside Target: Seatbelt (target self) blocked open, socket connect/bind, fork, execve, kill(ppid)\n");
         fflush(stdout);
         _exit(0);
     }

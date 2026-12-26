@@ -2916,8 +2916,9 @@ int32_t hv_os_probe_ambient_socket(void) {
     if (fd < 0) {
         return -errno;
     }
-#if defined(__FreeBSD__)
-    /* FreeBSD Capsicum allows creating an unconnected socket FD, but denies connect()/bind() with ECAPMODE. */
+#if defined(__FreeBSD__) || defined(__APPLE__)
+    /* FreeBSD Capsicum and macOS Seatbelt allow creating an unconnected socket FD,
+     * while denying connect()/bind() with ECAPMODE/EPERM. */
     struct sockaddr_in sin;
     memset(&sin, 0, sizeof(sin));
     sin.sin_family = AF_INET;
