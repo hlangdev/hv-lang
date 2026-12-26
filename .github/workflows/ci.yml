@@ -3,8 +3,31 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "BENCHMARKS.md"
+      - "SECURITY.md"
+      - "CONTRIBUTING.md"
+      - "logo.png"
+      - "assets/**"
+      - "wiki/**"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "BENCHMARKS.md"
+      - "SECURITY.md"
+      - "CONTRIBUTING.md"
+      - "logo.png"
+      - "assets/**"
+      - "wiki/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux-x86_64:
@@ -27,7 +50,7 @@ jobs:
         run: make test
 
   macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
