@@ -7,6 +7,9 @@
 import "std/binary" as binary
 import "std/hex" as hex
 import "std/fs" as fs
+import "std/hash/sha384" as sha384
+import "std/crypto/ml_dsa_87" as mldsa87
+import "std/crypto/lms" as lms
 import "runtime/hv_types" as hvt
 import "runtime/hv_blake3" as b3
 import "runtime/hv_crypto" as cry
@@ -288,6 +291,200 @@ def build_note_hv_signed(
     i += 1
   end
   out
+end
+
+class AttestBundle
+  note: Array[U8]
+  pqc: Array[U8]
+
+  def initialize(@note: Array[U8], @pqc: Array[U8])
+  end
+end
+
+# Build 192-byte .note.hv + optional CNSA 2.0 .rodata.hv_pqc blob.
+# att_mode: 0=none, 1=ed25519 (legacy), 2=ml-dsa-87, 3=hybrid(ed25519+ml-dsa-87), 4=lms(sha256/192 H5 W8).
+def build_note_hv_pqc(
+  source_bytes: Slice[U8],
+  imported_files: Array[String],
+  hvbc_bytes: Slice[U8],
+  policy_flags: U16,
+  ffi_posture: U16,
+  att_mode: U16,
+  attest_seed: StaticArray[U8, 32],
+  lms_ident: StaticArray[U8, 16],
+  lms_q: U32
+) -> AttestBundle
+  if att_mode <= 1
+    n = build_note_hv_signed(source_bytes, imported_files, hvbc_bytes, policy_flags, ffi_posture, att_mode == 1, attest_seed)
+    return AttestBundle.new(n, Array[U8].new())
+  end
+  src_hash = compute_source_merkle(source_bytes, imported_files)
+  bc_hash = b3.hash(hvbc_bytes)
+  bc_sha384 = sha384.digest(hvbc_bytes)
+
+  out = Array[U8].new()
+  # [0..4) Magic "HVNT"
+  out.push(72)
+  out.push(86)
+  out.push(78)
+  out.push(84)
+  ver_u16 = hvt.hvbc_version()
+  out.push((ver_u16 & 0xFF).to_u8)
+  out.push(((ver_u16 >> 8) & 0xFF).to_u8)
+  out.push((policy_flags & 0xFF).to_u8)
+  out.push(((policy_flags >> 8) & 0xFF).to_u8)
+  out.push((ffi_posture & 0xFF).to_u8)
+  out.push(((ffi_posture >> 8) & 0xFF).to_u8)
+  out.push((att_mode & 0xFF).to_u8)
+  out.push(((att_mode >> 8) & 0xFF).to_u8)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  i: Usize = 0
+  while i < 32
+    out.push(src_hash[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    out.push(bc_hash[i])
+    i += 1
+  end
+
+  # Signed payload for PQC signature: NoteHv[0..80) || hvbc_sha384[48]
+  payload = StaticArray[U8, 128].zero()
+  i = 0
+  while i < 80
+    payload[i] = out[i]
+    i += 1
+  end
+  i = 0
+  while i < 48
+    payload[80 + i] = bc_sha384[i]
+    i += 1
+  end
+
+  # Build companion "HVPQ" blob
+  pqc = Array[U8].new()
+  pqc.push(72) # H
+  pqc.push(86) # V
+  pqc.push(80) # P
+  pqc.push(81) # Q
+  # version = 1
+  pqc.push(1)
+  pqc.push(0)
+
+  seed_mut = attest_seed
+  ident_mut = lms_ident
+  if att_mode == 2 or att_mode == 3
+    # alg = 2 (ML-DSA-87), pk_len = 2592, sig_len = 4627
+    pqc.push(2)
+    pqc.push(0)
+    pqc.push((2592 & 0xFF).to_u8)
+    pqc.push(((2592 >> 8) & 0xFF).to_u8)
+    pqc.push(0)
+    pqc.push(0)
+    pqc.push((4627 & 0xFF).to_u8)
+    pqc.push(((4627 >> 8) & 0xFF).to_u8)
+    pqc.push(0)
+    pqc.push(0)
+    i = 0
+    while i < 48
+      pqc.push(bc_sha384[i])
+      i += 1
+    end
+    pk = StaticArray[U8, 2592].zero()
+    sk = StaticArray[U8, 4896].zero()
+    sig = StaticArray[U8, 4627].zero()
+    _ = mldsa87.keygen_internal(seed_mut.as_slice, pk.as_slice, sk.as_slice)
+    _ = mldsa87.sign_deterministic(sk.as_slice, payload.as_slice, sig.as_slice)
+    i = 0
+    while i < 2592
+      pqc.push(pk[i])
+      i += 1
+    end
+    i = 0
+    while i < 4627
+      pqc.push(sig[i])
+      i += 1
+    end
+  else
+    # att_mode == 4: LMS SHA-256/192 H5 W8 (pk_len = 48, sig_len = 780)
+    pqc.push(4)
+    pqc.push(0)
+    pqc.push(48)
+    pqc.push(0)
+    pqc.push(0)
+    pqc.push(0)
+    pqc.push((780 & 0xFF).to_u8)
+    pqc.push(((780 >> 8) & 0xFF).to_u8)
+    pqc.push(0)
+    pqc.push(0)
+    i = 0
+    while i < 48
+      pqc.push(bc_sha384[i])
+      i += 1
+    end
+    lpk = StaticArray[U8, 48].zero()
+    lsig = StaticArray[U8, 780].zero()
+    crand_in = StaticArray[U8, 64].zero()
+    i = 0
+    while i < 32
+      crand_in[i] = seed_mut[i]
+      crand_in[32 + i] = bc_hash[i]
+      i += 1
+    end
+    crand_h = b3.hash(crand_in.as_slice)
+    _ = lms.keygen_m24_h5_w8(seed_mut.as_slice, ident_mut.as_slice, lpk.as_slice)
+    _ = lms.sign_m24_h5_w8(seed_mut.as_slice, ident_mut.as_slice, lms_q, crand_h.as_slice.slice(0, 24), payload.as_slice, lsig.as_slice)
+    i = 0
+    while i < 48
+      pqc.push(lpk[i])
+      i += 1
+    end
+    i = 0
+    while i < 780
+      pqc.push(lsig[i])
+      i += 1
+    end
+  end
+
+  pqc_bind = sha384.digest(pqc.as_slice)
+  if att_mode == 3
+    # Hybrid: Ed25519 pk+sig at [80..176) + 16-byte SHA-384(pqc) binding at [176..192).
+    epk = cry.ed25519_public_key(attest_seed)
+    esig = cry.ed25519_sign(attest_seed, out.as_slice.slice(0, 80))
+    i = 0
+    while i < 32
+      out.push(epk[i])
+      i += 1
+    end
+    i = 0
+    while i < 64
+      out.push(esig[i])
+      i += 1
+    end
+  else
+    # Pure PQC (ML-DSA-87 or LMS): full 48-byte SHA-384(pqc) at [80..128), zeroed [128..176).
+    i = 0
+    while i < 48
+      out.push(pqc_bind[i])
+      i += 1
+    end
+    i = 0
+    while i < 48
+      out.push(0)
+      i += 1
+    end
+  end
+  # [176..192) reserved_tail = first 16 bytes of SHA-384(pqc)
+  i = 0
+  while i < 16
+    out.push(pqc_bind[i])
+    i += 1
+  end
+  AttestBundle.new(out, pqc)
 end
 
 def build_note_hv_merkle(
@@ -997,15 +1194,85 @@ def find_note_hv_in_binary(bin: Slice[U8], expected_bc_hash: Slice[U8]) -> Array
   nil
 end
 
-def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_hex: String) -> I32
-  raw_res = fs.read_bytes(path)
+def find_hvpq_in_binary(raw: Slice[U8], expected_sha384: Slice[U8]) -> Array[U8]?
+  if raw.len < 64 or expected_sha384.len != 48
+    return nil
+  end
+  i: Usize = 0
+  while i + 64 <= raw.len
+    if raw[i] == 72 and raw[i + 1] == 86 and raw[i + 2] == 80 and raw[i + 3] == 81
+      ver_p = binary.get_u16_le(raw, i + 4)
+      alg_p = binary.get_u16_le(raw, i + 6)
+      pk_len = binary.get_u32_le(raw, i + 8).to_usize
+      sig_len = binary.get_u32_le(raw, i + 12).to_usize
+      tot = 64 + pk_len + sig_len
+      if ver_p == 1 and (alg_p == 2 or alg_p == 4) and tot >= 64 and tot <= 16384 and i + tot <= raw.len
+        match_h = true
+        k: Usize = 0
+        while k < 48
+          if raw[i + 16 + k] != expected_sha384[k]
+            match_h = false
+            break
+          end
+          k += 1
+        end
+        if match_h
+          out = Array[U8].new()
+          j: Usize = 0
+          while j < tot
+            out.push(raw[i + j])
+            j += 1
+          end
+          return out
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def resolve_pubkey_hex_input(arg: String) -> String
+  if arg.len == 0
+    return ""
+  end
+  txt = arg
+  if fs.exists(arg)
+    r_opt = fs.read_file(arg)
+    if r_opt != nil
+      txt = r_opt
+    end
+  end
+  # Trim ASCII whitespace
+  a: Usize = 0
+  while a < txt.len and (txt[a] == ' ' or txt[a] == '\t' or txt[a] == '\n' or txt[a] == '\r')
+    a += 1
+  end
+  b = txt.len
+  while b > a and (txt[b - 1] == ' ' or txt[b - 1] == '\t' or txt[b - 1] == '\n' or txt[b - 1] == '\r')
+    b -= 1
+  end
+  clean = txt.slice(a, b).to_string
+  if clean.len > 8 and clean.slice(0, 8).to_string == "mldsa87:"
+    return clean.slice(8, clean.len).to_string
+  elsif clean.len > 4 and clean.slice(0, 4).to_string == "lms:"
+    return clean.slice(4, clean.len).to_string
+  elsif clean.len > 8 and clean.slice(0, 8).to_string == "ed25519:"
+    return clean.slice(8, clean.len).to_string
+  end
+  clean
+end
+
+def inspect_binary_file_cnsa2(path: String, require_note: Bool, expected_pubkey_in: String, require_cnsa2: Bool) -> I32
+  expected_pubkey_hex = resolve_pubkey_hex_input(expected_pubkey_in)
+  res = fs.read_bytes(path)
   raw = Array[U8].new()
-  match raw_res
+  match res
   when .err(msg)
     puts("hvc inspect-bc: failed to read '#{path}': #{msg}")
     return 1
-  when .ok(bytes)
-    raw = bytes
+  when .ok(b)
+    raw = b
   end
   bc_opt = extract_elf64_section(raw.as_slice, ".rodata.hv_bc")
   if bc_opt == nil
@@ -1015,7 +1282,6 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
     end
   end
   if bc_opt == nil
-    # Mach-O (__RODATA,__hv_bc) and generic binary fallback using verified HVBC magic + BLAKE3 check.
     bc_opt = find_hvbc_in_rodata(raw.as_slice)
   end
   if bc_opt == nil
@@ -1029,7 +1295,6 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
     puts("hvc inspect-bc: HVBC verification FAILED (err=#{verr.to_u16})")
     return 126
   end
-
   puts("=== .rodata.hv_bc (VERIFIED OK) ===")
   puts("  version       : 0x000#{layout.header.version}")
   puts("  flags         : 0x#{layout.header.flags}")
@@ -1107,16 +1372,29 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
       att = binary.get_u16_le(note.as_slice, 10)
       src_hex = hex.encode(note.as_slice.slice(16, 48))
       bc_hex = hex.encode(note.as_slice.slice(48, 80))
-      actual_bc_h = b3.hash(bc.as_slice)
-      actual_bc_hex = hex.encode(actual_bc_h.as_slice)
+      pqc_bytes = Array[U8].new()
+      if att >= 2
+        pqc_opt = extract_elf64_section(raw.as_slice, ".rodata.hv_pqc")
+        if pqc_opt == nil
+          bc_s384 = sha384.digest(bc.as_slice)
+          pqc_opt = find_hvpq_in_binary(raw.as_slice, bc_s384.as_slice)
+        end
+        if pqc_opt != nil
+          pqc_bytes = pqc_opt
+        end
+      end
       puts("=== .note.hv ===")
-      puts("  policy_flags  : #{pflags} (1=strict, 0=audit)")
+      puts("  policy_flags  : #{pflags} (bit0=strict, bit1=cnsa2, bit2=cnsa2-strict)")
       puts("  ffi_posture   : #{ffi_p} (0=verified_opaque, 1=unverified)")
-      puts("  attested      : #{att}")
+      puts("  attested      : #{att} (0=none, 1=ed25519, 2=ml-dsa-87, 3=hybrid, 4=lms)")
       puts("  source_merkle : #{src_hex}")
       puts("  hvbc_blake3   : #{bc_hex}")
-      if ver.verify_note_hv(note.as_slice, bc.as_slice) != hvt.VerifyErr.ok
-        puts("  WARNING: .note.hv integrity/signature verification FAILED!")
+      if ver.verify_note_hv_pqc(note.as_slice, bc.as_slice, pqc_bytes.as_slice) != hvt.VerifyErr.ok
+        puts("  WARNING: .note.hv / .rodata.hv_pqc integrity/signature verification FAILED!")
+        return 126
+      end
+      if require_cnsa2 and att < 2
+        puts("  WARNING: --cnsa2 requires ML-DSA-87, Hybrid, or LMS attestation (got attested=#{att})!")
         return 126
       end
       if att == 1
@@ -1127,28 +1405,54 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
           puts("  WARNING: .note.hv Ed25519 public key mismatch (expected #{expected_pubkey_hex})!")
           return 126
         end
+      elsif att == 2 or att == 3 or att == 4
+        pq_pk_len = binary.get_u32_le(pqc_bytes.as_slice, 8).to_usize
+        pq_pk_sl = pqc_bytes.as_slice.slice(64, 64 + pq_pk_len)
+        pq_pk_hex = hex.encode(pq_pk_sl)
+        if att == 4
+          puts("  lms_pub       : #{pq_pk_hex}")
+        else
+          puts("  mldsa87_pub   : #{pq_pk_hex.slice(0, 64).to_string}.. (#{pq_pk_len}B)")
+        end
+        if expected_pubkey_hex.len > 0
+          matched_pk = (pq_pk_hex == expected_pubkey_hex)
+          if att == 3 and !matched_pk
+            epk_hex = hex.encode(note.as_slice.slice(80, 112))
+            if epk_hex == expected_pubkey_hex and !require_cnsa2
+              matched_pk = true
+            end
+          end
+          if !matched_pk
+            puts("  WARNING: .rodata.hv_pqc public key mismatch!")
+            return 126
+          end
+        end
       elsif expected_pubkey_hex.len > 0
         puts("  WARNING: --pubkey specified but .note.hv is not attested!")
         return 126
       end
       puts("  note_status   : VALID")
-    elsif require_note
+    elsif require_note or require_cnsa2
       puts("hvc inspect-bc: invalid .note.hv header in '#{path}'")
       return 126
     end
-  elsif require_note
+  elsif require_note or require_cnsa2
     puts("hvc inspect-bc: required '.note.hv' attestation note not found in '#{path}'")
     return 126
   end
   0
 end
 
+def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_hex: String) -> I32
+  inspect_binary_file_cnsa2(path, require_note, expected_pubkey_hex, false)
+end
+
 def inspect_binary_file_opts(path: String, require_note: Bool) -> I32
-  inspect_binary_file_full(path, require_note, "")
+  inspect_binary_file_cnsa2(path, require_note, "", false)
 end
 
 def inspect_binary_file(path: String) -> I32
-  inspect_binary_file_full(path, false, "")
+  inspect_binary_file_cnsa2(path, false, "", false)
 end
 
 def ledger_origin_name(raw: U8) -> String
@@ -1216,14 +1520,17 @@ def fmt_q8_i16(v: I16) -> String
 end
 
 # Inspect and cryptographically verify an HV_LEDGER_OUT (.hvlg) audit log and optional
-# signed Broker checkpoint (.sig / HVCP). Exits 126 on corruption, tamper, or pubkey mismatch.
-def inspect_ledger_file(
+# signed Broker checkpoint (.sig / HVCP v1 Ed25519 or v2 ML-DSA-87 + SHA-384). Exits 126 on
+# corruption, tamper, algorithm policy failure, or pubkey mismatch.
+def inspect_ledger_file_ex(
   path: String,
   json_out: Bool,
   require_sig: Bool,
   sig_path_in: String,
-  expected_pubkey_hex: String
+  expected_pubkey_in: String,
+  require_cnsa2: Bool
 ) -> I32
+  expected_pubkey_hex = resolve_pubkey_hex_input(expected_pubkey_in)
   raw_res = fs.read_bytes(path)
   raw = Array[U8].new()
   match raw_res
@@ -1254,6 +1561,7 @@ def inspect_ledger_file(
   count = body_len / 64
 
   chain = StaticArray[U8, 32].zero()
+  sha384_chain = StaticArray[U8, 48].zero()
   prev_cid: U64 = 0
   first_cid: U64 = 0
   last_cid: U64 = 0
@@ -1297,6 +1605,19 @@ def inspect_ledger_file(
       j += 1
     end
     chain = b3.hash(pair.as_slice)
+
+    pair384 = StaticArray[U8, 112].zero()
+    k = 0
+    while k < 48
+      pair384[k] = sha384_chain[k]
+      k += 1
+    end
+    j = 0
+    while j < 64
+      pair384[48 + j] = raw[off + j]
+      j += 1
+    end
+    sha384_chain = sha384.digest(pair384.as_slice)
     i += 1
   end
 
@@ -1306,8 +1627,9 @@ def inspect_ledger_file(
   end
 
   chain_hex = hex.encode(chain.as_slice)
+  sha384_chain_hex = hex.encode(sha384_chain.as_slice)
 
-  # Optional signed HVCP Broker checkpoint verification.
+  # Optional signed HVCP Broker checkpoint verification (v1 Ed25519 160B or v2 ML-DSA-87+SHA-384 7331B).
   eff_sig_path = sig_path_in
   if eff_sig_path.len == 0
     cand_sig = "#{path}.sig"
@@ -1317,6 +1639,7 @@ def inspect_ledger_file(
   end
 
   sig_status = "none"
+  sig_alg = ""
   sig_pub_hex = ""
   if eff_sig_path.len > 0
     sres = fs.read_bytes(eff_sig_path)
@@ -1328,36 +1651,74 @@ def inspect_ledger_file(
     when .ok(sb)
       sbytes = sb
     end
-    if sbytes.len != 160 or sbytes[0] != 72 or sbytes[1] != 86 or sbytes[2] != 67 or sbytes[3] != 80
+    if sbytes.len < 8 or sbytes[0] != 72 or sbytes[1] != 86 or sbytes[2] != 67 or sbytes[3] != 80
       puts("hvc inspect-ledger: invalid HVCP checkpoint header in '#{eff_sig_path}'")
       return 126
     end
     ck_ver = binary.get_u16_le(sbytes.as_slice, 4)
-    ck_cnt = binary.get_u64_le(sbytes.as_slice, 8)
-    ck_first = binary.get_u64_le(sbytes.as_slice, 16)
-    ck_last = binary.get_u64_le(sbytes.as_slice, 24)
-    ck_chain_hex = hex.encode(sbytes.as_slice.slice(32, 64))
-    pk_sl = sbytes.as_slice.slice(64, 96)
-    sig_sl = sbytes.as_slice.slice(96, 160)
-    sig_pub_hex = hex.encode(pk_sl)
-    if ck_ver != hvt.hvbc_version() or ck_cnt != count.to_u64 or ck_first != first_cid or ck_last != last_cid
-      puts("hvc inspect-ledger: HVCP checkpoint count/cid mismatch (expected count=#{count} first=#{first_cid} last=#{last_cid}, got count=#{ck_cnt} first=#{ck_first} last=#{ck_last})")
+    ck_alg = binary.get_u16_le(sbytes.as_slice, 6)
+    if ck_ver == hvt.hvcp_v2_version() and ck_alg == 2 and sbytes.len == 7331
+      ck_cnt = binary.get_u64_le(sbytes.as_slice, 8)
+      ck_first = binary.get_u64_le(sbytes.as_slice, 16)
+      ck_last = binary.get_u64_le(sbytes.as_slice, 24)
+      ck_chain_hex = hex.encode(sbytes.as_slice.slice(32, 64))
+      ck_s384_hex = hex.encode(sbytes.as_slice.slice(64, 112))
+      pk_sl = sbytes.as_slice.slice(112, 2704)
+      sig_sl = sbytes.as_slice.slice(2704, 7331)
+      sig_pub_hex = hex.encode(pk_sl)
+      if ck_cnt != count.to_u64 or ck_first != first_cid or ck_last != last_cid
+        puts("hvc inspect-ledger: HVCP v2 checkpoint count/cid mismatch (expected count=#{count} first=#{first_cid} last=#{last_cid}, got count=#{ck_cnt} first=#{ck_first} last=#{ck_last})")
+        return 126
+      end
+      if ck_chain_hex != chain_hex or ck_s384_hex != sha384_chain_hex
+        puts("hvc inspect-ledger: HVCP v2 BLAKE3/SHA-384 chain mismatch (tampered ledger)")
+        return 126
+      end
+      if !mldsa87.verify(pk_sl, sbytes.as_slice.slice(0, 112), sig_sl)
+        puts("hvc inspect-ledger: HVCP v2 ML-DSA-87 signature verification FAILED")
+        return 126
+      end
+      if expected_pubkey_hex.len > 0 and sig_pub_hex != expected_pubkey_hex
+        puts("hvc inspect-ledger: HVCP v2 ML-DSA-87 pubkey mismatch")
+        return 126
+      end
+      sig_status = "verified"
+      sig_alg = "ml-dsa-87-sha384"
+    elsif ck_ver == hvt.hvbc_version() and sbytes.len == 160
+      if require_cnsa2
+        puts("hvc inspect-ledger: --cnsa2 requires HVCP v2 ML-DSA-87+SHA-384 checkpoint (rejected legacy Ed25519 v1)")
+        return 126
+      end
+      ck_cnt = binary.get_u64_le(sbytes.as_slice, 8)
+      ck_first = binary.get_u64_le(sbytes.as_slice, 16)
+      ck_last = binary.get_u64_le(sbytes.as_slice, 24)
+      ck_chain_hex = hex.encode(sbytes.as_slice.slice(32, 64))
+      pk_sl = sbytes.as_slice.slice(64, 96)
+      sig_sl = sbytes.as_slice.slice(96, 160)
+      sig_pub_hex = hex.encode(pk_sl)
+      if ck_cnt != count.to_u64 or ck_first != first_cid or ck_last != last_cid
+        puts("hvc inspect-ledger: HVCP checkpoint count/cid mismatch (expected count=#{count} first=#{first_cid} last=#{last_cid}, got count=#{ck_cnt} first=#{ck_first} last=#{ck_last})")
+        return 126
+      end
+      if ck_chain_hex != chain_hex
+        puts("hvc inspect-ledger: HVCP BLAKE3 chain mismatch (tampered ledger)")
+        return 126
+      end
+      if !cry.ed25519_verify(pk_sl, sbytes.as_slice.slice(0, 64), sig_sl)
+        puts("hvc inspect-ledger: HVCP Ed25519 signature verification FAILED")
+        return 126
+      end
+      if expected_pubkey_hex.len > 0 and sig_pub_hex != expected_pubkey_hex
+        puts("hvc inspect-ledger: HVCP pubkey mismatch (expected #{expected_pubkey_hex}, got #{sig_pub_hex})")
+        return 126
+      end
+      sig_status = "verified"
+      sig_alg = "ed25519"
+    else
+      puts("hvc inspect-ledger: invalid HVCP checkpoint version/size in '#{eff_sig_path}' (ver=#{ck_ver}, alg=#{ck_alg}, len=#{sbytes.len})")
       return 126
     end
-    if ck_chain_hex != chain_hex
-      puts("hvc inspect-ledger: HVCP BLAKE3 chain mismatch (tampered ledger)")
-      return 126
-    end
-    if !cry.ed25519_verify(pk_sl, sbytes.as_slice.slice(0, 64), sig_sl)
-      puts("hvc inspect-ledger: HVCP Ed25519 signature verification FAILED")
-      return 126
-    end
-    if expected_pubkey_hex.len > 0 and sig_pub_hex != expected_pubkey_hex
-      puts("hvc inspect-ledger: HVCP pubkey mismatch (expected #{expected_pubkey_hex}, got #{sig_pub_hex})")
-      return 126
-    end
-    sig_status = "verified"
-  elsif require_sig or expected_pubkey_hex.len > 0
+  elsif require_sig or require_cnsa2 or expected_pubkey_hex.len > 0
     puts("hvc inspect-ledger: required HVCP checkpoint signature not found for '#{path}'")
     return 126
   end
@@ -1393,7 +1754,9 @@ def inspect_ledger_file(
     puts("  \"first_cid\": #{first_cid},")
     puts("  \"last_cid\": #{last_cid},")
     puts("  \"chain_blake3\": \"#{chain_hex}\",")
+    puts("  \"chain_sha384\": \"#{sha384_chain_hex}\",")
     puts("  \"checkpoint_status\": \"#{sig_status}\",")
+    puts("  \"checkpoint_alg\": \"#{sig_alg}\",")
     puts("  \"checkpoint_pubkey\": \"#{sig_pub_hex}\",")
     puts("  \"entries\": [")
     ei: Usize = 0
@@ -1426,8 +1789,13 @@ def inspect_ledger_file(
   puts("  version       : 0x000#{ver_n}")
   puts("  entries       : #{count} (cid #{first_cid}..#{last_cid})")
   puts("  chain_blake3  : #{chain_hex}")
+  puts("  chain_sha384  : #{sha384_chain_hex}")
   if sig_status == "verified"
-    puts("  checkpoint    : VERIFIED (ed25519_pub=#{sig_pub_hex})")
+    if sig_alg == "ml-dsa-87-sha384"
+      puts("  checkpoint    : VERIFIED (ml-dsa-87-sha384 pub=#{sig_pub_hex.slice(0, 64).to_string}.. 2592B)")
+    else
+      puts("  checkpoint    : VERIFIED (ed25519_pub=#{sig_pub_hex})")
+    end
   else
     puts("  checkpoint    : none")
   end
@@ -1449,4 +1817,14 @@ def inspect_ledger_file(
     ei2 += 1
   end
   0
+end
+
+def inspect_ledger_file(
+  path: String,
+  json_out: Bool,
+  require_sig: Bool,
+  sig_path_in: String,
+  expected_pubkey_hex: String
+) -> I32
+  inspect_ledger_file_ex(path, json_out, require_sig, sig_path_in, expected_pubkey_hex, false)
 end

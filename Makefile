@@ -24,6 +24,7 @@ test: build
 	./tests/e2e_dual_plane.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
 	./tests/adversarial_sandbox.sh "$(BUILD_DIR)/bin/hvc" "$(BUILD_DIR)/lib/hv_os.o"
 	./tests/hybrid_sandbox_test.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
+	./tests/cnsa2_e2e.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)" "$(BUILD_DIR)/lib/hv_os.o"
 
 install: build
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/hv-lang/runtime $(PREFIX)/share/hv-lang/std $(PREFIX)/share/hv-lang/lib

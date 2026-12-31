@@ -10,6 +10,8 @@ import "std/str" as str
 import "std/process" as proc
 import "std/env" as env
 import "std/path" as fpath
+import "std/crypto/ml_dsa_87" as mldsa87
+import "std/crypto/lms" as lms
 import "runtime/hv_types" as hvt
 import "runtime/hv_crypto" as cry
 import "compiler/parser" as par
@@ -93,6 +95,18 @@ def emit_cap_call_expr(cs: par.FlowCallSite) -> String
     return "hv.crypto_seal_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Crypto.unseal" and cs.args_raw.len >= 2
     return "hv.crypto_unseal_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Crypto.sign_mldsa87" and cs.args_raw.len >= 2
+    return "hv.crypto_sign_mldsa87_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Crypto.public_key_mldsa87" and cs.args_raw.len >= 1
+    return "hv.crypto_pubkey_mldsa87_call_ex(#{emit_arg_rewritten(cs, 0)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Crypto.seal_aes256_gcm" and cs.args_raw.len >= 2
+    return "hv.crypto_seal_aes256_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Crypto.unseal_aes256_gcm" and cs.args_raw.len >= 2
+    return "hv.crypto_unseal_aes256_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Crypto.kem_public_key" and cs.args_raw.len >= 1
+    return "hv.crypto_kem_pubkey_call_ex(#{emit_arg_rewritten(cs, 0)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+  elsif cs.callee == "Crypto.kem_decaps" and cs.args_raw.len >= 2
+    return "hv.crypto_kem_decaps_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Process.spawn" and cs.args_raw.len >= 3
     return "hv.process_spawn_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Process.spawn_argv" and cs.args_raw.len >= 3
@@ -521,16 +535,22 @@ def emit_target_hln_full(prog: par.HvProgram, worker_prefix: String, use_precomp
   bc_len_sym = "hv_embedded_bc_len"
   note_ptr_sym = "hv_embedded_note_ptr"
   note_len_sym = "hv_embedded_note_len"
+  pqc_ptr_sym = "hv_embedded_pqc_ptr"
+  pqc_len_sym = "hv_embedded_pqc_len"
   if worker_prefix.len > 0
     bc_ptr_sym = "#{worker_prefix}_hv_bc_ptr"
     bc_len_sym = "#{worker_prefix}_hv_bc_len"
     note_ptr_sym = "#{worker_prefix}_hv_note_ptr"
     note_len_sym = "#{worker_prefix}_hv_note_len"
+    pqc_ptr_sym = "#{worker_prefix}_hv_pqc_ptr"
+    pqc_len_sym = "#{worker_prefix}_hv_pqc_len"
   end
   out.push("extern \"C\" def hv_embedded_bc_ptr() -> Ptr[U8] = \"#{bc_ptr_sym}\"\n")
   out.push("extern \"C\" def hv_embedded_bc_len() -> Usize = \"#{bc_len_sym}\"\n")
   out.push("extern \"C\" def hv_embedded_note_ptr() -> Ptr[U8] = \"#{note_ptr_sym}\"\n")
   out.push("extern \"C\" def hv_embedded_note_len() -> Usize = \"#{note_len_sym}\"\n")
+  out.push("extern \"C\" def hv_embedded_pqc_ptr() -> Ptr[U8] = \"#{pqc_ptr_sym}\"\n")
+  out.push("extern \"C\" def hv_embedded_pqc_len() -> Usize = \"#{pqc_len_sym}\"\n")
 
   ii: Usize = 0
   while ii < prog.imports.len
@@ -654,12 +674,12 @@ def emit_target_hln_full(prog: par.HvProgram, worker_prefix: String, use_precomp
       out.push("\n@[export(\"#{worker_prefix}_run\")]\n")
       out.push("@[nogc]\n")
       out.push("def #{worker_prefix}_run() -> I32\n")
-      out.push("  #{boot_mod}.hv_boot_and_run_with_note(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), &__hv_target_main_c)\n")
+      out.push("  #{boot_mod}.hv_boot_and_run_with_pqc(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), hv_embedded_pqc_ptr(), hv_embedded_pqc_len(), &__hv_target_main_c)\n")
       out.push("end\n")
     else
       out.push("\n@[nogc]\n")
       out.push("def main() -> I32\n")
-      out.push("  #{boot_mod}.hv_boot_and_run_with_note(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), &__hv_target_main_c)\n")
+      out.push("  #{boot_mod}.hv_boot_and_run_with_pqc(hv_embedded_bc_ptr(), hv_embedded_bc_len(), hv_embedded_note_ptr(), hv_embedded_note_len(), hv_embedded_pqc_ptr(), hv_embedded_pqc_len(), &__hv_target_main_c)\n")
       out.push("end\n")
     end
   end
@@ -719,7 +739,7 @@ def format_c_byte_array(arr: Slice[U8]) -> String
   buf.as_slice.to_string
 end
 
-def emit_sections_c_opts(hvbc: Slice[U8], note: Slice[U8], worker_prefix: String) -> String
+def emit_sections_c_pqc(hvbc: Slice[U8], note: Slice[U8], pqc: Slice[U8], worker_prefix: String) -> String
   bc_list = format_c_byte_array(hvbc)
   nt_list = format_c_byte_array(note)
   sym_prefix = "hv_embedded"
@@ -728,27 +748,45 @@ def emit_sections_c_opts(hvbc: Slice[U8], note: Slice[U8], worker_prefix: String
     sym_prefix = "#{worker_prefix}_hv"
     var_prefix = "#{worker_prefix}_hv"
   end
-  s = "/* Generated by hvc: embedded .rodata.hv_bc and .note.hv sections */\n"
+  s = "/* Generated by hvc: embedded .rodata.hv_bc, .note.hv, and optional .rodata.hv_pqc sections */\n"
   s = "#{s}#include <stddef.h>\n#include <stdint.h>\n\n"
   s = "#{s}#if defined(__APPLE__)\n"
   s = "#{s}#define HV_SEC_BC __attribute__((section(\"__RODATA,__hv_bc\"), used))\n"
   s = "#{s}#define HV_SEC_NOTE __attribute__((section(\"__RODATA,__hv_note\"), used))\n"
+  s = "#{s}#define HV_SEC_PQC __attribute__((section(\"__RODATA,__hv_pqc\"), used))\n"
   s = "#{s}#elif defined(_MSC_VER)\n"
   s = "#{s}#pragma section(\".hv_bc\", read)\n"
   s = "#{s}#pragma section(\".hv_note\", read)\n"
+  s = "#{s}#pragma section(\".hv_pqc\", read)\n"
   s = "#{s}#define HV_SEC_BC __declspec(allocate(\".hv_bc\"))\n"
   s = "#{s}#define HV_SEC_NOTE __declspec(allocate(\".hv_note\"))\n"
+  s = "#{s}#define HV_SEC_PQC __declspec(allocate(\".hv_pqc\"))\n"
   s = "#{s}#else\n"
   s = "#{s}#define HV_SEC_BC __attribute__((section(\".rodata.hv_bc\"), used))\n"
   s = "#{s}#define HV_SEC_NOTE __attribute__((section(\".note.hv\"), used))\n"
+  s = "#{s}#define HV_SEC_PQC __attribute__((section(\".rodata.hv_pqc\"), used))\n"
   s = "#{s}#endif\n\n"
   s = "#{s}HV_SEC_BC static const uint8_t #{var_prefix}_bc_data[#{hvbc.len}] = {\n  #{bc_list}\n};\n\n"
   s = "#{s}HV_SEC_NOTE static const uint8_t #{var_prefix}_note_data[#{note.len}] = {\n  #{nt_list}\n};\n\n"
+  if pqc.len > 0
+    pq_list = format_c_byte_array(pqc)
+    s = "#{s}HV_SEC_PQC static const uint8_t #{var_prefix}_pqc_data[#{pqc.len}] = {\n  #{pq_list}\n};\n\n"
+    s = "#{s}const uint8_t *#{sym_prefix}_pqc_ptr(void) { return #{var_prefix}_pqc_data; }\n"
+    s = "#{s}size_t #{sym_prefix}_pqc_len(void) { return sizeof(#{var_prefix}_pqc_data); }\n"
+  else
+    s = "#{s}const uint8_t *#{sym_prefix}_pqc_ptr(void) { return #{var_prefix}_bc_data; }\n"
+    s = "#{s}size_t #{sym_prefix}_pqc_len(void) { return 0; }\n"
+  end
   s = "#{s}const uint8_t *#{sym_prefix}_bc_ptr(void) { return #{var_prefix}_bc_data; }\n"
   s = "#{s}size_t #{sym_prefix}_bc_len(void) { return sizeof(#{var_prefix}_bc_data); }\n"
   s = "#{s}const uint8_t *#{sym_prefix}_note_ptr(void) { return #{var_prefix}_note_data; }\n"
   s = "#{s}size_t #{sym_prefix}_note_len(void) { return sizeof(#{var_prefix}_note_data); }\n"
   s
+end
+
+def emit_sections_c_opts(hvbc: Slice[U8], note: Slice[U8], worker_prefix: String) -> String
+  empty = StaticArray[U8, 1].zero()
+  emit_sections_c_pqc(hvbc, note, empty.as_slice.slice(0, 0), worker_prefix)
 end
 
 def emit_sections_c(hvbc: Slice[U8], note: Slice[U8]) -> String
@@ -911,6 +949,164 @@ def decode_hex_seed32(s: String, out_seed: Ptr[StaticArray[U8, 32]]) -> Bool
   end
 end
 
+def decode_hex_fixed16(s: String, out16: Ptr[StaticArray[U8, 16]]) -> Bool
+  trimmed = str.trim(s)
+  if trimmed.len != 32
+    return false
+  end
+  dec = hex.decode(trimmed)
+  match dec
+  when .ok(bytes)
+    if bytes.len != 16
+      return false
+    end
+    i: Usize = 0
+    while i < 16
+      out16.*[i] = bytes[i]
+      i += 1
+    end
+    return true
+  when .err(_)
+    return false
+  end
+end
+
+def parse_attest_alg_mode(alg: String) -> U16
+  if alg == "ml-dsa-87" or alg == "mldsa87" or alg == "cnsa2"
+    return 2
+  elsif alg == "hybrid"
+    return 3
+  elsif alg == "lms"
+    return 4
+  elsif alg == "ed25519"
+    return 1
+  end
+  0
+end
+
+def load_attest_key_ex(
+  key_path: String,
+  requested_alg: String,
+  out_seed: Ptr[StaticArray[U8, 32]],
+  out_lms_ident: Ptr[StaticArray[U8, 16]],
+  out_alg_mode: Ptr[U16]
+) -> Bool
+  req_mode = parse_attest_alg_mode(requested_alg)
+  raw_text = ""
+  has_text = false
+  eff_path = key_path
+  if eff_path.len == 0
+    env_k = env.get("HV_ATTEST_KEY")
+    if env_k != nil and env_k.len > 0
+      trimmed_env = str.trim(env_k)
+      if str_starts_with_emit(trimmed_env, "mldsa87:") or str_starts_with_emit(trimmed_env, "lms:") or trimmed_env.len == 64
+        raw_text = trimmed_env
+        has_text = true
+      else
+        eff_path = env_k
+      end
+    end
+  end
+  if !has_text and eff_path.len > 0
+    raw_r = fs.read_bytes(eff_path)
+    match raw_r
+    when .ok(bytes)
+      if bytes.len == 32
+        i: Usize = 0
+        while i < 32
+          out_seed.*[i] = bytes[i]
+          i += 1
+        end
+        if req_mode > 0
+          out_alg_mode.* = req_mode
+        else
+          out_alg_mode.* = 1
+        end
+        if out_alg_mode.* == 4
+          if hv_os_random_bytes(&out_lms_ident.*[0], 16) != 0
+            return false
+          end
+        end
+        return true
+      end
+      raw_text = str.trim(bytes.as_slice.to_string)
+      has_text = true
+    when .err(msg)
+      proc.eputs("hvc build: failed to read attestation key '#{eff_path}': #{msg}")
+      return false
+    end
+  end
+
+  if has_text
+    if str_starts_with_emit(raw_text, "mldsa87:")
+      body = raw_text.slice(8, raw_text.len).to_string
+      if !decode_hex_seed32(body, out_seed)
+        proc.eputs("hvc build: invalid mldsa87:<64hex> attestation key")
+        return false
+      end
+      if req_mode == 3
+        out_alg_mode.* = 3
+      elsif req_mode == 0 or req_mode == 2
+        out_alg_mode.* = 2
+      else
+        proc.eputs("hvc build: mldsa87 key incompatible with --attest-alg=#{requested_alg}")
+        return false
+      end
+      return true
+    elsif str_starts_with_emit(raw_text, "lms:")
+      # Format: lms:<64hex_seed>:<32hex_ident>
+      if raw_text.len != 101 or raw_text.cstr[68] != 58
+        proc.eputs("hvc build: invalid lms:<64hex>:<32hex> attestation key")
+        return false
+      end
+      s_part = raw_text.slice(4, 68).to_string
+      id_part = raw_text.slice(69, 101).to_string
+      if !decode_hex_seed32(s_part, out_seed) or !decode_hex_fixed16(id_part, out_lms_ident)
+        proc.eputs("hvc build: invalid hex in lms attestation key")
+        return false
+      end
+      if req_mode != 0 and req_mode != 4
+        proc.eputs("hvc build: lms key incompatible with --attest-alg=#{requested_alg}")
+        return false
+      end
+      out_alg_mode.* = 4
+      return true
+    elsif decode_hex_seed32(raw_text, out_seed)
+      if req_mode > 0
+        out_alg_mode.* = req_mode
+      else
+        out_alg_mode.* = 1
+      end
+      if out_alg_mode.* == 4
+        if hv_os_random_bytes(&out_lms_ident.*[0], 16) != 0
+          return false
+        end
+      end
+      return true
+    else
+      proc.eputs("hvc build: invalid attestation key (expected mldsa87:<64hex>, lms:<64hex>:<32hex>, or 64-hex Ed25519 seed)")
+      return false
+    end
+  end
+
+  if hv_os_random_bytes(&out_seed.*[0], 32) != 0
+    proc.eputs("hvc build: failed to read CSPRNG bytes for ephemeral attestation key")
+    return false
+  end
+  if req_mode > 0
+    out_alg_mode.* = req_mode
+  else
+    out_alg_mode.* = 1
+  end
+  if out_alg_mode.* == 4
+    if hv_os_random_bytes(&out_lms_ident.*[0], 16) != 0
+      proc.eputs("hvc build: failed to read CSPRNG bytes for ephemeral LMS identifier")
+      return false
+    end
+  end
+  true
+end
+
 def load_attest_seed(key_path: String, out_seed: Ptr[StaticArray[U8, 32]]) -> Bool
   eff_path = key_path
   if eff_path.len == 0
@@ -951,14 +1147,74 @@ def load_attest_seed(key_path: String, out_seed: Ptr[StaticArray[U8, 32]]) -> Bo
   true
 end
 
-def generate_attest_key_file(out_path: String) -> I32
+def generate_attest_key_file_alg(out_path: String, alg: String) -> I32
   seed = StaticArray[U8, 32].zero()
   if hv_os_random_bytes(&seed[0], 32) != 0
     proc.eputs("hvc keygen: failed to read CSPRNG bytes")
     return 1
   end
-  pk = cry.ed25519_public_key(seed)
   seed_hex = hex.encode(seed.as_slice)
+  if alg == "ml-dsa-87" or alg == "mldsa87" or alg == "cnsa2"
+    pk = StaticArray[U8, 2592].zero()
+    sk = StaticArray[U8, 4896].zero()
+    if !mldsa87.keygen_internal(seed.as_slice, pk.as_slice, sk.as_slice)
+      proc.eputs("hvc keygen: ML-DSA-87 key derivation failed")
+      return 1
+    end
+    pk_hex = hex.encode(pk.as_slice)
+    if out_path.len > 0
+      if !fs.write_file(out_path, "mldsa87:#{seed_hex}\n")
+        proc.eputs("hvc keygen: failed to write '#{out_path}'")
+        return 1
+      end
+      pub_path = "#{out_path}.pub"
+      if !fs.write_file(pub_path, "mldsa87:#{pk_hex}\n")
+        proc.eputs("hvc keygen: failed to write '#{pub_path}'")
+        return 1
+      end
+      puts("wrote ML-DSA-87 (CNSA 2.0) seed to #{out_path}")
+      puts("wrote ML-DSA-87 public key (2592B) to #{pub_path}")
+      return 0
+    end
+    puts("mldsa87_seed:   mldsa87:#{seed_hex}")
+    puts("mldsa87_pubkey: mldsa87:#{pk_hex}")
+    return 0
+  elsif alg == "lms"
+    ident = StaticArray[U8, 16].zero()
+    if hv_os_random_bytes(&ident[0], 16) != 0
+      proc.eputs("hvc keygen: failed to read CSPRNG bytes for LMS I")
+      return 1
+    end
+    lpk = StaticArray[U8, 48].zero()
+    if !lms.keygen_m24_h5_w8(seed.as_slice, ident.as_slice, lpk.as_slice)
+      proc.eputs("hvc keygen: LMS key derivation failed")
+      return 1
+    end
+    id_hex = hex.encode(ident.as_slice)
+    pk_hex = hex.encode(lpk.as_slice)
+    if out_path.len > 0
+      if !fs.write_file(out_path, "lms:#{seed_hex}:#{id_hex}\n")
+        proc.eputs("hvc keygen: failed to write '#{out_path}'")
+        return 1
+      end
+      pub_path = "#{out_path}.pub"
+      if !fs.write_file(pub_path, "lms:#{pk_hex}\n")
+        proc.eputs("hvc keygen: failed to write '#{pub_path}'")
+        return 1
+      end
+      puts("wrote LMS (SP 800-208 SHA-256/192 H5 W8) seed to #{out_path}")
+      puts("wrote LMS public key (48B) to #{pub_path}")
+      return 0
+    end
+    puts("lms_seed:   lms:#{seed_hex}:#{id_hex}")
+    puts("lms_pubkey: lms:#{pk_hex}")
+    return 0
+  elsif alg != "ed25519"
+    proc.eputs("hvc keygen: unsupported algorithm '#{alg}' (expected ml-dsa-87, lms, or ed25519)")
+    return 1
+  end
+
+  pk = cry.ed25519_public_key(seed)
   pk_hex = hex.encode(pk.as_slice)
   if out_path.len > 0
     if !fs.write_file(out_path, "#{seed_hex}\n")
@@ -974,6 +1230,10 @@ def generate_attest_key_file(out_path: String) -> I32
   0
 end
 
+def generate_attest_key_file(out_path: String) -> I32
+  generate_attest_key_file_alg(out_path, "ed25519")
+end
+
 def cleanup_build_temps_ex(tmp_hln: String, tmp_sec_c: String, tmp_sec_o: String, tmp_os_o: String, tmp_mod_dir: String) -> Void
   cleanup_build_temps(tmp_hln, tmp_sec_c, tmp_sec_o, tmp_os_o)
   if tmp_mod_dir.len > 0 and fs.exists(tmp_mod_dir)
@@ -983,22 +1243,6 @@ end
 
 def is_safe_system_lib(name: String) -> Bool
   name == "c" or name == "m" or name == "pthread" or name == "dl" or name == "rt" or name == "util" or name == "execinfo" or name == "System" or name == "ws2_32" or name == "bcrypt" or name == "advapi32" or name == "kernel32"
-end
-
-def str_starts_with_emit(s: String, prefix: String) -> Bool
-  if s.len < prefix.len
-    return false
-  end
-  sp = s.cstr
-  pp = prefix.cstr
-  i: Usize = 0
-  while i < prefix.len
-    if sp[i] != pp[i]
-      return false
-    end
-    i += 1
-  end
-  true
 end
 
 def push_unique_path(out: Array[String], path: String) -> Void
@@ -1065,7 +1309,7 @@ def collect_link_libs_in_dirs(lib_name: String, dirs: Array[String]) -> Array[St
   found
 end
 
-def build_executable_ex(
+def build_executable_cnsa2(
   entry_path: String,
   src: String,
   prog: par.HvProgram,
@@ -1074,6 +1318,8 @@ def build_executable_ex(
   backend: String,
   attested: Bool,
   attest_key_path: String,
+  attest_alg: String,
+  crypto_profile: I32,
   opt_level: String,
   include_dirs: Array[String],
   lib_dirs: Array[String],
@@ -1132,19 +1378,35 @@ def build_executable_ex(
 
   pflags: U16 = 0
   if fres.policy_strict
-    pflags = 1
+    pflags = pflags | 1
+  end
+  if crypto_profile >= 1
+    pflags = pflags | hvt.note_flag_cnsa2()
+  end
+  if crypto_profile >= 2
+    pflags = pflags | hvt.note_flag_cnsa2_strict()
   end
   ffi_p: U16 = 0
   if fres.ffi_unverified
     ffi_p = 1
   end
   seed = StaticArray[U8, 32].zero()
+  lms_ident = StaticArray[U8, 16].zero()
+  att_mode: U16 = 0
   if attested
-    if !load_attest_seed(attest_key_path, &seed)
+    eff_alg = attest_alg
+    if eff_alg.len == 0 and crypto_profile >= 1 and attest_key_path.len == 0
+      eff_alg = "ml-dsa-87"
+    end
+    if !load_attest_key_ex(attest_key_path, eff_alg, &seed, &lms_ident, &att_mode)
+      return 1
+    end
+    if crypto_profile >= 2 and att_mode < 2
+      proc.eputs("hvc build: --crypto-profile=cnsa2-strict requires ML-DSA-87, Hybrid, or LMS attestation (--attest-alg ml-dsa-87|hybrid|lms)")
       return 1
     end
   end
-  note = bcg.build_note_hv_signed(src.slice(0, src.len), fres.imported_files, fres.hvbc_bytes.as_slice, pflags, ffi_p, attested, seed)
+  bundle = bcg.build_note_hv_pqc(src.slice(0, src.len), fres.imported_files, fres.hvbc_bytes.as_slice, pflags, ffi_p, att_mode, seed, lms_ident, 0)
 
   hv_root = resolve_hv_root()
   cc_bin = resolve_cc_bin()
@@ -1175,7 +1437,7 @@ def build_executable_ex(
   use_precompiled_rt = (rt_lib.len > 0)
 
   gen_hln = emit_target_hln_full(prog, worker_prefix, use_precompiled_rt, test_runner_mode)
-  sec_c = emit_sections_c_opts(fres.hvbc_bytes.as_slice, note.as_slice, worker_prefix)
+  sec_c = emit_sections_c_pqc(fres.hvbc_bytes.as_slice, bundle.note.as_slice, bundle.pqc.as_slice, worker_prefix)
 
   pid = proc.pid()
   tmp_dir = resolve_tmp_dir()
@@ -1319,6 +1581,26 @@ def build_executable_ex(
   0
 end
 
+def build_executable_ex(
+  entry_path: String,
+  src: String,
+  prog: par.HvProgram,
+  fres: flw.FlowResult,
+  out_bin: String,
+  backend: String,
+  attested: Bool,
+  attest_key_path: String,
+  opt_level: String,
+  include_dirs: Array[String],
+  lib_dirs: Array[String],
+  link_libs: Array[String],
+  extra_objs: Array[String],
+  worker_prefix: String,
+  test_runner_mode: Bool
+) -> I32
+  build_executable_cnsa2(entry_path, src, prog, fres, out_bin, backend, attested, attest_key_path, "", 0, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix, test_runner_mode)
+end
+
 def build_executable_full(
   entry_path: String,
   src: String,
@@ -1335,7 +1617,46 @@ def build_executable_full(
   extra_objs: Array[String],
   worker_prefix: String
 ) -> I32
-  build_executable_ex(entry_path, src, prog, fres, out_bin, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix, false)
+  build_executable_cnsa2(entry_path, src, prog, fres, out_bin, backend, attested, attest_key_path, "", 0, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix, false)
+end
+
+def run_executable_temp_cnsa2(
+  entry_path: String,
+  src: String,
+  prog: par.HvProgram,
+  fres: flw.FlowResult,
+  backend: String,
+  attested: Bool,
+  attest_key_path: String,
+  attest_alg: String,
+  crypto_profile: I32,
+  opt_level: String,
+  include_dirs: Array[String],
+  lib_dirs: Array[String],
+  link_libs: Array[String],
+  extra_objs: Array[String],
+  prog_args: Array[String],
+  test_runner_mode: Bool
+) -> I32
+  pid = proc.pid()
+  tmp_dir = resolve_tmp_dir()
+  ext = ""
+  if is_windows_host()
+    ext = ".exe"
+  end
+  tmp_bin = "#{tmp_dir}/hvc_run_#{pid}#{ext}"
+  brc = build_executable_cnsa2(entry_path, src, prog, fres, tmp_bin, backend, attested, attest_key_path, attest_alg, crypto_profile, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, "", test_runner_mode)
+  if brc != 0
+    if fs.exists(tmp_bin)
+      _ = fs.remove(tmp_bin)
+    end
+    return brc
+  end
+  rc = run_tool_argv(tmp_bin, prog_args)
+  if fs.exists(tmp_bin)
+    _ = fs.remove(tmp_bin)
+  end
+  rc
 end
 
 def run_executable_temp(
@@ -1354,25 +1675,7 @@ def run_executable_temp(
   prog_args: Array[String],
   test_runner_mode: Bool
 ) -> I32
-  pid = proc.pid()
-  tmp_dir = resolve_tmp_dir()
-  ext = ""
-  if is_windows_host()
-    ext = ".exe"
-  end
-  tmp_bin = "#{tmp_dir}/hvc_run_#{pid}#{ext}"
-  brc = build_executable_ex(entry_path, src, prog, fres, tmp_bin, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, "", test_runner_mode)
-  if brc != 0
-    if fs.exists(tmp_bin)
-      _ = fs.remove(tmp_bin)
-    end
-    return brc
-  end
-  rc = run_tool_argv(tmp_bin, prog_args)
-  if fs.exists(tmp_bin)
-    _ = fs.remove(tmp_bin)
-  end
-  rc
+  run_executable_temp_cnsa2(entry_path, src, prog, fres, backend, attested, attest_key_path, "", 0, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, prog_args, test_runner_mode)
 end
 
 def str_ends_with_emit(s: String, suffix: String) -> Bool

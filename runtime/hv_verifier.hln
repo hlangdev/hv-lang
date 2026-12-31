@@ -13,6 +13,9 @@
 #     ro_strings[ro_str_size]     (NUL-terminated UTF-8)
 
 import "std/binary" as binary
+import "std/hash/sha384" as sha384
+import "std/crypto/ml_dsa_87" as mldsa87
+import "std/crypto/lms" as lms
 import "runtime/hv_types" as hvt
 import "runtime/hv_blake3" as b3
 import "runtime/hv_crypto" as cry
@@ -333,9 +336,10 @@ def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
   hvt.VerifyErr.ok
 end
 
-# Verify embedded 192-byte .note.hv manifest structure, BLAKE3 commitment, and Ed25519 signature at _hv_entry.
+# Verify embedded 192-byte .note.hv manifest and optional companion .rodata.hv_pqc
+# CNSA 2.0 attestation blob (ML-DSA-87, Hybrid Ed25519+ML-DSA-87, or SP 800-208 LMS).
 @[nogc]
-def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
+def verify_note_hv_pqc(note: Slice[U8], hvbc: Slice[U8], pqc: Slice[U8]) -> hvt.VerifyErr
   if note.len < 192
     return hvt.VerifyErr.too_small
   end
@@ -361,33 +365,143 @@ def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
   pflags = binary.get_u16_le(note, 6)
   ffi_p = binary.get_u16_le(note, 8)
   rsv = binary.get_u32_le(note, 12)
-  if pflags > 1 or ffi_p > 1 or rsv != 0 or att > 1
+  if pflags > 7 or ffi_p > 1 or rsv != 0 or att > 4
     return hvt.VerifyErr.bad_hash
   end
-  # Reserved tail [176..192) must be zeroed.
-  ti: Usize = 176
-  while ti < 192
-    if note[ti] != 0
+
+  if att == 0
+    if pqc.len != 0
       return hvt.VerifyErr.bad_hash
     end
-    ti += 1
+    # Reject downgrade attacks flipping attested -> 0 on a signed manifest.
+    zi: Usize = 80
+    while zi < 192
+      if note[zi] != 0
+        return hvt.VerifyErr.bad_hash
+      end
+      zi += 1
+    end
+    return hvt.VerifyErr.ok
   end
+
   if att == 1
+    # Legacy Ed25519 attestation: forbidden under CNSA 2.0 strict flag (bit 2).
+    if (pflags & hvt.note_flag_cnsa2_strict()) != 0 or pqc.len != 0
+      return hvt.VerifyErr.bad_hash
+    end
+    ti: Usize = 176
+    while ti < 192
+      if note[ti] != 0
+        return hvt.VerifyErr.bad_hash
+      end
+      ti += 1
+    end
     pubkey = note.slice(80, 112)
     signed_hdr = note.slice(0, 80)
     sig = note.slice(112, 176)
     if !cry.ed25519_verify(pubkey, signed_hdr, sig)
       return hvt.VerifyErr.bad_hash
     end
-  else
-    # Reject downgrade attacks flipping attested=1 -> 0 on a signed manifest.
-    zi: Usize = 80
-    while zi < 176
-      if note[zi] != 0
+    return hvt.VerifyErr.ok
+  end
+
+  # Post-Quantum attestation modes: att == 2 (ML-DSA-87), 3 (Hybrid Ed25519+ML-DSA-87), 4 (LMS SHA-256/192).
+  if pqc.len < 64
+    return hvt.VerifyErr.too_small
+  end
+  # Magic "HVPQ"
+  if pqc[0] != 72 or pqc[1] != 86 or pqc[2] != 80 or pqc[3] != 81
+    return hvt.VerifyErr.bad_magic
+  end
+  pq_ver = binary.get_u16_le(pqc, 4)
+  pq_alg = binary.get_u16_le(pqc, 6)
+  pk_len = binary.get_u32_le(pqc, 8).to_usize
+  sig_len = binary.get_u32_le(pqc, 12).to_usize
+  if pq_ver != 1 or 64 + pk_len + sig_len != pqc.len
+    return hvt.VerifyErr.table_oob
+  end
+  if (att == 2 or att == 3) and (pq_alg != 2 or pk_len != 2592 or sig_len != 4627)
+    return hvt.VerifyErr.bad_hash
+  end
+  if att == 4 and pq_alg != 4
+    return hvt.VerifyErr.bad_hash
+  end
+
+  # Verify FIPS 180-4 SHA-384 digest of .rodata.hv_bc inside HVPQ [16..64).
+  actual_sha384 = sha384.digest(hvbc)
+  i = 0
+  while i < 48
+    if pqc[16 + i] != actual_sha384[i]
+      return hvt.VerifyErr.bad_hash
+    end
+    i += 1
+  end
+
+  # Verify SHA-384 binding between NoteHv and HVPQ blob.
+  pqc_bind = sha384.digest(pqc)
+  i = 0
+  while i < 16
+    if note[176 + i] != pqc_bind[i]
+      return hvt.VerifyErr.bad_hash
+    end
+    i += 1
+  end
+  if att == 2 or att == 4
+    i = 0
+    while i < 48
+      if note[80 + i] != pqc_bind[i]
         return hvt.VerifyErr.bad_hash
       end
-      zi += 1
+      i += 1
+    end
+    i = 128
+    while i < 176
+      if note[i] != 0
+        return hvt.VerifyErr.bad_hash
+      end
+      i += 1
+    end
+  else
+    # Hybrid att == 3: verify classical Ed25519 signature over NoteHv[0..80) as well.
+    pubkey_e = note.slice(80, 112)
+    signed_e = note.slice(0, 80)
+    sig_e = note.slice(112, 176)
+    if !cry.ed25519_verify(pubkey_e, signed_e, sig_e)
+      return hvt.VerifyErr.bad_hash
     end
   end
+
+  # Signed payload for PQC signature: NoteHv[0..80) || hvbc_sha384[48] = 128 bytes.
+  payload = StaticArray[U8, 128].zero()
+  i = 0
+  while i < 80
+    payload[i] = note[i]
+    i += 1
+  end
+  i = 0
+  while i < 48
+    payload[80 + i] = pqc[16 + i]
+    i += 1
+  end
+
+  pq_pk = pqc.slice(64, 64 + pk_len)
+  pq_sig = pqc.slice(64 + pk_len, 64 + pk_len + sig_len)
+  if pq_alg == 2
+    if !mldsa87.verify(pq_pk, payload.as_slice, pq_sig)
+      return hvt.VerifyErr.bad_hash
+    end
+  elsif pq_alg == 4
+    if !lms.verify(pq_pk, payload.as_slice, pq_sig)
+      return hvt.VerifyErr.bad_hash
+    end
+  else
+    return hvt.VerifyErr.bad_hash
+  end
   hvt.VerifyErr.ok
+end
+
+@[nogc]
+def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
+  empty = StaticArray[U8, 1].zero()
+  verify_note_hv_pqc(note, hvbc, empty.as_slice.slice(0, 0))
 end

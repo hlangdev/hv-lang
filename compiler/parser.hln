@@ -1258,7 +1258,7 @@ class HvParser
     elsif name == "Process.spawn" or name == "Process.spawn_argv" or name == "Process.spawn_argv_env"
       out_cap.* = hvt.Cap.process_spawn
       return true
-    elsif name == "Crypto.sign" or name == "Crypto.public_key" or name == "Crypto.seal" or name == "Crypto.unseal"
+    elsif name == "Crypto.sign" or name == "Crypto.public_key" or name == "Crypto.seal" or name == "Crypto.unseal" or name == "Crypto.sign_mldsa87" or name == "Crypto.public_key_mldsa87" or name == "Crypto.seal_aes256_gcm" or name == "Crypto.unseal_aes256_gcm" or name == "Crypto.kem_public_key" or name == "Crypto.kem_decaps"
       out_cap.* = hvt.Cap.crypto_sign
       return true
     elsif name == "Env.get"

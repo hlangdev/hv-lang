@@ -64,6 +64,9 @@ extern "C" def hv_os_dyn_flow_origin() -> U8 = "hv_os_dyn_flow_origin"
 extern "C" def hv_os_dyn_flow_pc_q8() -> U16 = "hv_os_dyn_flow_pc_q8"
 extern "C" def hv_os_dyn_flow_res_q8() -> U16 = "hv_os_dyn_flow_res_q8"
 extern "C" def hv_os_get_trust_pubkey(out_pk: Ptr[U8]) -> I32 = "hv_os_get_trust_pubkey"
+extern "C" def hv_os_get_trust_pubkey_ex(out_buf: Ptr[U8], cap: U32, out_len: Ptr[U32], out_alg: Ptr[U32]) -> I32 = "hv_os_get_trust_pubkey_ex"
+extern "C" def hv_os_set_crypto_profile(profile: I32) -> Void = "hv_os_set_crypto_profile"
+extern "C" def hv_os_get_crypto_profile() -> I32 = "hv_os_get_crypto_profile"
 extern "C" def hv_os_check_resolved_ip_allowed(host: Ptr[U8], resolved_ip: Ptr[U8]) -> I32 = "hv_os_check_resolved_ip_allowed"
 extern "C" def hv_os_ledger_write(entries_ptr: Ptr[U8], byte_len: U32) -> I32 = "hv_os_ledger_write"
 extern "C" def hv_os_ledger_has_sig() -> I32 = "hv_os_ledger_has_sig"
@@ -99,6 +102,17 @@ extern "C" def hv_os_load_fido_cred(
   out_cred_len: Ptr[U32],
   out_ed25519_pk: Ptr[U8]
 ) -> I32 = "hv_os_load_fido_cred"
+extern "C" def hv_os_load_fido_cred_ex(
+  out_rp_id: Ptr[U8],
+  rp_cap: U32,
+  out_cred_id: Ptr[U8],
+  cred_cap: U32,
+  out_cred_len: Ptr[U32],
+  out_pk: Ptr[U8],
+  pk_cap: U32,
+  out_pk_len: Ptr[U32],
+  out_alg: Ptr[U32]
+) -> I32 = "hv_os_load_fido_cred_ex"
 extern "C" def hv_os_fido_ctap2_assert(
   client_hash32: Ptr[U8],
   rp_id: Ptr[U8],
@@ -137,6 +151,15 @@ extern "C" def hv_boot_and_run_with_note(
   note_len: Usize,
   target_main: @[nogc] Fn() -> I32
 ) -> I32 = "hv_rt_boot_and_run_with_note"
+extern "C" def hv_boot_and_run_with_pqc(
+  hvbc_ptr: Ptr[U8],
+  hvbc_len: Usize,
+  note_ptr: Ptr[U8],
+  note_len: Usize,
+  pqc_ptr: Ptr[U8],
+  pqc_len: Usize,
+  target_main: @[nogc] Fn() -> I32
+) -> I32 = "hv_rt_boot_and_run_with_pqc"
 
 @[repr(U16)]
 enum IpcOp
@@ -164,6 +187,12 @@ enum IpcOp
   stream_write_next = 22
   stream_net_write = 23
   stream_net_read = 24
+  crypto_sign_mldsa87 = 25
+  crypto_pubkey_mldsa87 = 26
+  crypto_seal_aes256 = 27
+  crypto_unseal_aes256 = 28
+  crypto_kem_pubkey = 29
+  crypto_kem_decaps = 30
 end
 
 # Fixed 48-byte IPC request header over SOCK_SEQPACKET (payload lives in shared-memory SPSC buffer).

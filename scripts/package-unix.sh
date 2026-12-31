@@ -80,4 +80,18 @@ else
 fi
 
 printf '%s  %s.tar.gz\n' "$SHA" "$PKG_NAME" > "$OUT_DIR/SHA256SUMS-${TARGET}.txt"
+if command -v sha384sum >/dev/null 2>&1; then
+  SHA384="$(sha384sum "$TARBALL" | awk '{ print $1 }')"
+  printf '%s  %s.tar.gz\n' "$SHA384" "$PKG_NAME" > "$OUT_DIR/SHA384SUMS-${TARGET}.txt"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA384="$(shasum -a 384 "$TARBALL" | awk '{ print $1 }')"
+  printf '%s  %s.tar.gz\n' "$SHA384" "$PKG_NAME" > "$OUT_DIR/SHA384SUMS-${TARGET}.txt"
+fi
+if command -v sha512sum >/dev/null 2>&1; then
+  SHA512="$(sha512sum "$TARBALL" | awk '{ print $1 }')"
+  printf '%s  %s.tar.gz\n' "$SHA512" "$PKG_NAME" > "$OUT_DIR/SHA512SUMS-${TARGET}.txt"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA512="$(shasum -a 512 "$TARBALL" | awk '{ print $1 }')"
+  printf '%s  %s.tar.gz\n' "$SHA512" "$PKG_NAME" > "$OUT_DIR/SHA512SUMS-${TARGET}.txt"
+fi
 echo "Packaged $TARBALL ($SHA)"

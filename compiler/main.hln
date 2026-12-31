@@ -15,15 +15,15 @@ import "compiler/guest_emit" as gem
 def print_usage() -> Void
   puts("hvc 0.1.2 — HV (\"H Vigil\") Compiler & Policy Inspector")
   puts("Usage:")
-  puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]")
+  puts("  hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--attest-alg ml-dsa-87|hybrid|lms|ed25519] [--crypto-profile=default|cnsa2|cnsa2-strict] [--worker-entry <prefix>]")
   puts("  hvc run <entry.hlv> [build flags...] [-- <args...>]")
   puts("  hvc test <file.hlv|dir> [build flags...]")
   puts("  hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]")
-  puts("  hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]")
-  puts("  hvc inspect-ledger <file.hvlg> [--json] [--verify] [--sig <file.sig>] [--pubkey <hex>]")
+  puts("  hvc inspect-bc <binary> [--verify-note] [--pubkey <hex|file>] [--cnsa2]")
+  puts("  hvc inspect-ledger <file.hvlg> [--json] [--verify] [--sig <file.sig>] [--pubkey <hex|file>] [--cnsa2]")
   puts("  hvc build-guest <entry.hlv> [-o <out.hvgm>] [--mem-pages <1..16>] [--max-branch-bits <N>] [--max-residual-bits <N>] [--entry <fn>] [--explain]")
   puts("  hvc inspect-guest <file.hvgm>")
-  puts("  hvc keygen [-o <keyfile>]")
+  puts("  hvc keygen [-o <keyfile>] [--alg ml-dsa-87|lms|ed25519]")
 end
 
 def str_starts_with(s: String, prefix: String) -> Bool
@@ -178,18 +178,25 @@ def main() -> I32
 
   if cmd == "keygen"
     out_key = ""
+    key_alg = "ed25519"
     ki: Usize = 2
     while ki < argv.len
       ka = argv[ki]
       if ka == "-o" and ki + 1 < argv.len
         out_key = argv[ki + 1]
         ki += 2
+      elsif ka == "--alg" and ki + 1 < argv.len
+        key_alg = argv[ki + 1]
+        ki += 2
+      elsif str_starts_with(ka, "--alg=")
+        key_alg = str_tail(ka, 6)
+        ki += 1
       else
         proc.eputs("hvc keygen: unrecognized argument '#{ka}'")
         return 1
       end
     end
-    return em.generate_attest_key_file(out_key)
+    return em.generate_attest_key_file_alg(out_key, key_alg)
   end
 
   if cmd == "inspect-bc"
@@ -198,12 +205,17 @@ def main() -> I32
       return 1
     end
     require_note = false
+    require_cnsa2 = false
     expected_pk = ""
     bc_path = ""
     bi: Usize = 2
     while bi < argv.len
       ba = argv[bi]
       if ba == "--verify-note"
+        require_note = true
+        bi += 1
+      elsif ba == "--cnsa2"
+        require_cnsa2 = true
         require_note = true
         bi += 1
       elsif ba == "--pubkey" and bi + 1 < argv.len
@@ -226,7 +238,7 @@ def main() -> I32
       proc.eputs("hvc inspect-bc: missing <binary> path")
       return 1
     end
-    return bcg.inspect_binary_file_full(bc_path, require_note, expected_pk)
+    return bcg.inspect_binary_file_cnsa2(bc_path, require_note, expected_pk, require_cnsa2)
   end
 
   if cmd == "inspect-ledger"
@@ -237,6 +249,7 @@ def main() -> I32
     l_path = ""
     l_json = false
     l_verify = false
+    l_cnsa2 = false
     l_sig = ""
     l_pk = ""
     li: Usize = 2
@@ -246,6 +259,10 @@ def main() -> I32
         l_json = true
         li += 1
       elsif la == "--verify"
+        l_verify = true
+        li += 1
+      elsif la == "--cnsa2"
+        l_cnsa2 = true
         l_verify = true
         li += 1
       elsif la == "--sig" and li + 1 < argv.len
@@ -276,7 +293,7 @@ def main() -> I32
       proc.eputs("hvc inspect-ledger: missing <file.hvlg> path")
       return 1
     end
-    return bcg.inspect_ledger_file(l_path, l_json, l_verify, l_sig, l_pk)
+    return bcg.inspect_ledger_file_ex(l_path, l_json, l_verify, l_sig, l_pk, l_cnsa2)
   end
 
   if cmd == "inspect-guest"
@@ -407,6 +424,8 @@ def main() -> I32
   json_format = false
   attested = false
   attest_key_path = ""
+  attest_alg = ""
+  crypto_profile: I32 = 0
   worker_prefix = ""
   include_dirs = Array[String].new()
   lib_dirs = Array[String].new()
@@ -481,6 +500,48 @@ def main() -> I32
     elsif str_starts_with(a, "--attest-key=")
       attested = true
       attest_key_path = str_tail(a, 13)
+      i += 1
+    elsif a == "--attest-alg" and i + 1 < argv.len
+      attested = true
+      attest_alg = argv[i + 1]
+      if attest_alg != "ml-dsa-87" and attest_alg != "mldsa87" and attest_alg != "hybrid" and attest_alg != "lms" and attest_alg != "ed25519"
+        proc.eputs("hvc: invalid --attest-alg '#{attest_alg}' (expected ml-dsa-87, hybrid, lms, or ed25519)")
+        return 1
+      end
+      i += 2
+    elsif str_starts_with(a, "--attest-alg=")
+      attested = true
+      attest_alg = str_tail(a, 13)
+      if attest_alg != "ml-dsa-87" and attest_alg != "mldsa87" and attest_alg != "hybrid" and attest_alg != "lms" and attest_alg != "ed25519"
+        proc.eputs("hvc: invalid --attest-alg '#{attest_alg}' (expected ml-dsa-87, hybrid, lms, or ed25519)")
+        return 1
+      end
+      i += 1
+    elsif a == "--crypto-profile" and i + 1 < argv.len
+      cpv = argv[i + 1]
+      if cpv == "default"
+        crypto_profile = 0
+      elsif cpv == "cnsa2"
+        crypto_profile = 1
+      elsif cpv == "cnsa2-strict" or cpv == "cnsa2_strict"
+        crypto_profile = 2
+      else
+        proc.eputs("hvc: invalid --crypto-profile '#{cpv}' (expected default, cnsa2, or cnsa2-strict)")
+        return 1
+      end
+      i += 2
+    elsif str_starts_with(a, "--crypto-profile=")
+      cpv = str_tail(a, 17)
+      if cpv == "default"
+        crypto_profile = 0
+      elsif cpv == "cnsa2"
+        crypto_profile = 1
+      elsif cpv == "cnsa2-strict" or cpv == "cnsa2_strict"
+        crypto_profile = 2
+      else
+        proc.eputs("hvc: invalid --crypto-profile '#{cpv}' (expected default, cnsa2, or cnsa2-strict)")
+        return 1
+      end
       i += 1
     elsif str_starts_with(a, "--backend=")
       backend = str_tail(a, 10)
@@ -563,7 +624,7 @@ def main() -> I32
             end
             t_failed += 1
           else
-            trc = em.run_executable_temp(tf, tsrc_opt, tprog, tfres, backend, attested, attest_key_path, opt_level, t_inc, lib_dirs, link_libs, extra_objs, prog_args, true)
+            trc = em.run_executable_temp_cnsa2(tf, tsrc_opt, tprog, tfres, backend, attested, attest_key_path, attest_alg, crypto_profile, opt_level, t_inc, lib_dirs, link_libs, extra_objs, prog_args, true)
             if trc == 0
               t_passed += 1
             else
@@ -635,8 +696,8 @@ def main() -> I32
   end
 
   if cmd == "run"
-    return em.run_executable_temp(entry, src, prog, fres, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, prog_args, false)
+    return em.run_executable_temp_cnsa2(entry, src, prog, fres, backend, attested, attest_key_path, attest_alg, crypto_profile, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, prog_args, false)
   end
 
-  em.build_executable_full(entry, src, prog, fres, out_bin, backend, attested, attest_key_path, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix)
+  em.build_executable_cnsa2(entry, src, prog, fres, out_bin, backend, attested, attest_key_path, attest_alg, crypto_profile, opt_level, include_dirs, lib_dirs, link_libs, extra_objs, worker_prefix, false)
 end

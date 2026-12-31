@@ -179,6 +179,27 @@ static int hv_ipv6_is_private_or_special(const uint8_t ip[16]) {
     return 0;
 }
 
+static int32_t g_hv_crypto_profile = 0;
+
+void hv_os_set_crypto_profile(int32_t profile) {
+    if (profile > g_hv_crypto_profile) {
+        g_hv_crypto_profile = profile;
+    }
+}
+
+int32_t hv_os_get_crypto_profile(void) {
+    int32_t p = g_hv_crypto_profile;
+    const char *env = getenv("HV_CRYPTO_PROFILE");
+    if (env && env[0] != '\0') {
+        if (strcmp(env, "cnsa2-strict") == 0 || strcmp(env, "cnsa2_strict") == 0) {
+            if (2 > p) p = 2;
+        } else if (strcmp(env, "cnsa2") == 0 || strcmp(env, "pqc") == 0) {
+            if (1 > p) p = 1;
+        }
+    }
+    return p;
+}
+
 static int hv_decode_hex_buf(const char *s, size_t slen, uint8_t *out, size_t out_cap, uint32_t *out_len) {
     while (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r' || s[slen - 1] == ' ' || s[slen - 1] == '\t')) slen--;
     if (slen == 0 || (slen & 1) != 0) return -1;
@@ -194,11 +215,54 @@ static int hv_decode_hex_buf(const char *s, size_t slen, uint8_t *out, size_t ou
     return 0;
 }
 
-/* Parse key=value FIDO2 credential file:
+/* Decode HV_TRUST_PUBKEY buffer into raw bytes and algorithm tag:
+ *   alg 1 = Ed25519 (32B), alg 2 = ML-DSA-87 (2592B), alg 4 = LMS (48B or 56B). */
+static int hv_decode_trust_pubkey_buf(
+    const uint8_t *raw,
+    size_t raw_len,
+    uint8_t *out_buf,
+    uint32_t cap,
+    uint32_t *out_len,
+    uint32_t *out_alg
+) {
+    const char *s = (const char *)raw;
+    size_t len = raw_len;
+    while (len > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\n' || s[0] == '\r')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
+    uint32_t forced_alg = 0;
+    if (len > 8 && memcmp(s, "mldsa87:", 8) == 0) {
+        s += 8; len -= 8; forced_alg = 2;
+    } else if (len > 4 && memcmp(s, "lms:", 4) == 0) {
+        s += 4; len -= 4; forced_alg = 4;
+    } else if (len > 8 && memcmp(s, "ed25519:", 8) == 0) {
+        s += 8; len -= 8; forced_alg = 1;
+    }
+    uint32_t dec_len = 0;
+    if (hv_decode_hex_buf(s, len, out_buf, (size_t)cap, &dec_len) == 0) {
+        uint32_t alg = 0;
+        if (dec_len == 32) alg = 1;
+        else if (dec_len == 2592) alg = 2;
+        else if (dec_len == 48 || dec_len == 56) alg = 4;
+        if (alg == 0 || (forced_alg != 0 && forced_alg != alg)) return -1;
+        *out_len = dec_len;
+        *out_alg = alg;
+        return 0;
+    }
+    if (forced_alg == 0 && (raw_len == 32 || raw_len == 48 || raw_len == 56 || raw_len == 2592) && raw_len <= (size_t)cap) {
+        memcpy(out_buf, raw, raw_len);
+        *out_len = (uint32_t)raw_len;
+        *out_alg = (raw_len == 32) ? 1U : ((raw_len == 2592) ? 2U : 4U);
+        return 0;
+    }
+    return -1;
+}
+
+/* Parse key=value FIDO2 credential file (supports P-384 ES384 and legacy Ed25519):
  *   rp_id=hv.local
  *   cred_id=<hex>
- *   ed25519_pubkey=<64-hex> */
-static int hv_parse_fido_cred_text(
+ *   p384_pubkey=<192-hex or 194-hex>  (alg=2, CNSA 1.0/2.0 approved)
+ *   ed25519_pubkey=<64-hex>           (alg=1, legacy) */
+static int hv_parse_fido_cred_text_ex(
     const char *buf,
     size_t len,
     char *out_rp_id,
@@ -206,10 +270,13 @@ static int hv_parse_fido_cred_text(
     uint8_t *out_cred_id,
     uint32_t cred_cap,
     uint32_t *out_cred_len,
-    uint8_t out_pk[32]
+    uint8_t *out_pk,
+    uint32_t pk_cap,
+    uint32_t *out_pk_len,
+    uint32_t *out_alg
 ) {
     int has_cred = 0, has_pk = 0;
-    if (rp_cap <= 8) return -1;
+    if (rp_cap <= 8 || pk_cap < 97) return -1;
     memcpy(out_rp_id, "hv.local", 9);
     size_t pos = 0;
     while (pos < len) {
@@ -224,18 +291,26 @@ static int hv_parse_fido_cred_text(
             size_t llen = lend - lstart;
             if (llen > 6 && memcmp(line, "rp_id=", 6) == 0) {
                 size_t vlen = llen - 6;
-                if (vlen == 0 || vlen >= (size_t)rp_cap) {
-                    return -1;
-                }
+                if (vlen == 0 || vlen >= (size_t)rp_cap) return -1;
                 memcpy(out_rp_id, line + 6, vlen);
                 out_rp_id[vlen] = '\0';
             } else if (llen > 8 && memcmp(line, "cred_id=", 8) == 0) {
                 if (hv_decode_hex_buf(line + 8, llen - 8, out_cred_id, (size_t)cred_cap, out_cred_len) == 0) {
                     has_cred = 1;
                 }
+            } else if (llen > 12 && memcmp(line, "p384_pubkey=", 12) == 0) {
+                uint32_t pk_n = 0;
+                if (hv_decode_hex_buf(line + 12, llen - 12, out_pk, 97, &pk_n) == 0 &&
+                    (pk_n == 96 || (pk_n == 97 && out_pk[0] == 0x04))) {
+                    *out_pk_len = pk_n;
+                    *out_alg = 2;
+                    has_pk = 1;
+                }
             } else if (llen > 15 && memcmp(line, "ed25519_pubkey=", 15) == 0) {
                 uint32_t pk_n = 0;
                 if (hv_decode_hex_buf(line + 15, llen - 15, out_pk, 32, &pk_n) == 0 && pk_n == 32) {
+                    *out_pk_len = 32;
+                    *out_alg = 1;
                     has_pk = 1;
                 }
             }
@@ -244,6 +319,24 @@ static int hv_parse_fido_cred_text(
         while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
     }
     return (has_cred && has_pk) ? 1 : 0;
+}
+
+static int hv_parse_fido_cred_text(
+    const char *buf,
+    size_t len,
+    char *out_rp_id,
+    uint32_t rp_cap,
+    uint8_t *out_cred_id,
+    uint32_t cred_cap,
+    uint32_t *out_cred_len,
+    uint8_t out_pk[32]
+) {
+    uint8_t pk_tmp[97];
+    uint32_t pk_len = 0, alg = 0;
+    int rc = hv_parse_fido_cred_text_ex(buf, len, out_rp_id, rp_cap, out_cred_id, cred_cap, out_cred_len, pk_tmp, sizeof(pk_tmp), &pk_len, &alg);
+    if (rc != 1 || alg != 1 || pk_len != 32) return 0;
+    memcpy(out_pk, pk_tmp, 32);
+    return 1;
 }
 
 /* Minimal CBOR encoding helpers for CTAP2 authenticatorGetAssertion (command 0x02). */
@@ -511,6 +604,22 @@ int32_t hv_os_check_resolved_ip_allowed(const char *host, const char *resolved_i
         return hv_ipv6_is_private_or_special((const uint8_t *)&v6) ? 0 : 1;
     }
     return -1;
+}
+
+int32_t hv_os_get_trust_pubkey_ex(uint8_t *out_buf, uint32_t cap, uint32_t *out_len, uint32_t *out_alg) {
+    char val[6144];
+    DWORD vn = GetEnvironmentVariableA("HV_TRUST_PUBKEY", val, (DWORD)sizeof(val));
+    if (vn == 0) return 0;
+    if (vn >= sizeof(val)) return -1;
+    if (hv_decode_trust_pubkey_buf((const uint8_t *)val, (size_t)vn, out_buf, cap, out_len, out_alg) == 0) return 1;
+    HANDLE h = CreateFileA(val, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    uint8_t buf[6144];
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, (DWORD)sizeof(buf), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got == 0 || hv_decode_trust_pubkey_buf(buf, (size_t)got, out_buf, cap, out_len, out_alg) != 0) return -1;
+    return 1;
 }
 
 int32_t hv_os_get_trust_pubkey(uint8_t out_pk[32]) {
@@ -1479,9 +1588,65 @@ void hv_os_stage_abort(int32_t dir_fd, int32_t sfd, const char *stage_name) {
 }
 
 extern void *hl_tls_connect(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, char *err_buf, size_t err_cap);
+extern void *hl_tls_connect_profile(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, int32_t profile, char *err_buf, size_t err_cap);
 extern int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len);
 extern int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len);
 extern void hl_tls_close(void *tls_conn);
+
+int32_t hv_os_load_fido_cred_ex(
+    char *out_rp_id,
+    uint32_t rp_cap,
+    uint8_t *out_cred_id,
+    uint32_t cred_cap,
+    uint32_t *out_cred_len,
+    uint8_t *out_pk,
+    uint32_t pk_cap,
+    uint32_t *out_pk_len,
+    uint32_t *out_alg
+) {
+    char cpath[HV_MAX_PATH_LEN];
+    DWORD cn = GetEnvironmentVariableA("HV_FIDO_CRED_FILE", cpath, (DWORD)sizeof(cpath));
+    if (cn > 0) {
+        if (cn >= sizeof(cpath)) return -1;
+        HANDLE h = CreateFileA(cpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        char buf[2048];
+        DWORD got = 0;
+        BOOL ok = ReadFile(h, buf, (DWORD)(sizeof(buf) - 1), &got, NULL);
+        CloseHandle(h);
+        if (!ok || got == 0) return -1;
+        buf[got] = '\0';
+        return hv_parse_fido_cred_text_ex(buf, (size_t)got, out_rp_id, rp_cap, out_cred_id, cred_cap, out_cred_len, out_pk, pk_cap, out_pk_len, out_alg) == 1 ? 1 : -1;
+    }
+    char pk_env[256], cred_env[512], rp_env[128];
+    DWORD pkn = GetEnvironmentVariableA("HV_FIDO_PUBKEY", pk_env, (DWORD)sizeof(pk_env));
+    DWORD crn = GetEnvironmentVariableA("HV_FIDO_CRED_ID", cred_env, (DWORD)sizeof(cred_env));
+    if (pkn > 0 || crn > 0) {
+        if (pkn == 0 || pkn >= sizeof(pk_env) || crn == 0 || crn >= sizeof(cred_env)) return -1;
+        uint32_t pk_len = 0;
+        if (hv_decode_hex_buf(pk_env, (size_t)pkn, out_pk, (size_t)pk_cap, &pk_len) != 0) return -1;
+        if (pk_len == 32) {
+            *out_alg = 1;
+        } else if (pk_len == 96 || (pk_len == 97 && out_pk[0] == 0x04)) {
+            *out_alg = 2;
+        } else {
+            return -1;
+        }
+        *out_pk_len = pk_len;
+        if (hv_decode_hex_buf(cred_env, (size_t)crn, out_cred_id, (size_t)cred_cap, out_cred_len) != 0 || *out_cred_len == 0) return -1;
+        DWORD rpn = GetEnvironmentVariableA("HV_FIDO_RP_ID", rp_env, (DWORD)sizeof(rp_env));
+        if (rpn > 0) {
+            if (rpn >= sizeof(rp_env) || rpn >= rp_cap) return -1;
+            memcpy(out_rp_id, rp_env, (size_t)rpn + 1);
+        } else if (rp_cap > 8) {
+            memcpy(out_rp_id, "hv.local", 9);
+        } else {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
 
 int32_t hv_os_load_fido_cred(
     char *out_rp_id,
@@ -1647,8 +1812,12 @@ int64_t hv_os_net_dial_send(
         return (rn > 0) ? (int64_t)rn : 0;
     }
     if (is_tls || is_tls_insec) {
+        int32_t cprof = hv_os_get_crypto_profile();
+        if (cprof > 0 && is_tls_insec) { closesocket(s); WSACleanup(); return -2; }
         char ebuf[128];
-        void *tc = hl_tls_connect((int64_t)s, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        void *tc = (cprof > 0)
+            ? hl_tls_connect_profile((int64_t)s, host, 0, cprof, ebuf, sizeof(ebuf))
+            : hl_tls_connect((int64_t)s, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
         if (!tc) { closesocket(s); WSACleanup(); return -1; }
         if (data_len > 0 && hl_tls_write(tc, data, (size_t)data_len) < 0) {
             hl_tls_close(tc); WSACleanup(); return -1;
@@ -1723,8 +1892,12 @@ int32_t hv_os_net_dial_begin(const char *allow_csv, const char *host_port) {
     if (s == INVALID_SOCKET) { WSACleanup(); return ssrf_blocked ? -2 : -1; }
     void *tc = NULL;
     if (is_tls || is_tls_insec) {
+        int32_t cprof = hv_os_get_crypto_profile();
+        if (cprof > 0 && is_tls_insec) { closesocket(s); WSACleanup(); return -2; }
         char ebuf[128];
-        tc = hl_tls_connect((int64_t)s, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        tc = (cprof > 0)
+            ? hl_tls_connect_profile((int64_t)s, host, 0, cprof, ebuf, sizeof(ebuf))
+            : hl_tls_connect((int64_t)s, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
         if (!tc) { closesocket(s); WSACleanup(); return -1; }
     }
     g_win_net_streams[slot].used = 1;
@@ -2093,6 +2266,7 @@ extern void sandbox_free_error(char *errorbuf);
 /* Weak references to H runtime TLS helpers (resolved automatically in all HV binaries;
  * safely NULL when hv_os.o is linked standalone into bare C tests). */
 __attribute__((weak)) extern void *hl_tls_connect(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, char *err_buf, size_t err_cap);
+__attribute__((weak)) extern void *hl_tls_connect_profile(int64_t tcp_handle, const char *server_name, int32_t insecure_skip_verify, int32_t profile, char *err_buf, size_t err_cap);
 __attribute__((weak)) extern int64_t hl_tls_read(void *tls_conn, uint8_t *buf, size_t len);
 __attribute__((weak)) extern int64_t hl_tls_write(void *tls_conn, const uint8_t *buf, size_t len);
 __attribute__((weak)) extern void hl_tls_close(void *tls_conn);
@@ -2192,6 +2366,19 @@ int32_t hv_os_check_resolved_ip_allowed(const char *host, const char *resolved_i
         return hv_ipv6_is_private_or_special((const uint8_t *)&v6) ? 0 : 1;
     }
     return -1;
+}
+
+int32_t hv_os_get_trust_pubkey_ex(uint8_t *out_buf, uint32_t cap, uint32_t *out_len, uint32_t *out_alg) {
+    const char *v = getenv("HV_TRUST_PUBKEY");
+    if (!v || v[0] == '\0') return 0;
+    if (hv_decode_trust_pubkey_buf((const uint8_t *)v, strlen(v), out_buf, cap, out_len, out_alg) == 0) return 1;
+    int fd = open(v, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint8_t buf[6144];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0 || hv_decode_trust_pubkey_buf(buf, (size_t)n, out_buf, cap, out_len, out_alg) != 0) return -1;
+    return 1;
 }
 
 int32_t hv_os_get_trust_pubkey(uint8_t out_pk[32]) {
@@ -3984,6 +4171,58 @@ static int hv_ctaphid_recv_msg(int fd, const uint8_t cid[4], uint8_t expect_cmd,
     return -2;
 }
 
+int32_t hv_os_load_fido_cred_ex(
+    char *out_rp_id,
+    uint32_t rp_cap,
+    uint8_t *out_cred_id,
+    uint32_t cred_cap,
+    uint32_t *out_cred_len,
+    uint8_t *out_pk,
+    uint32_t pk_cap,
+    uint32_t *out_pk_len,
+    uint32_t *out_alg
+) {
+    const char *cpath = getenv("HV_FIDO_CRED_FILE");
+    if (cpath && cpath[0] != '\0') {
+        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        char buf[2048];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) return -1;
+        buf[n] = '\0';
+        return hv_parse_fido_cred_text_ex(buf, (size_t)n, out_rp_id, rp_cap, out_cred_id, cred_cap, out_cred_len, out_pk, pk_cap, out_pk_len, out_alg) == 1 ? 1 : -1;
+    }
+    const char *pk_env = getenv("HV_FIDO_PUBKEY");
+    const char *cred_env = getenv("HV_FIDO_CRED_ID");
+    if ((pk_env && pk_env[0] != '\0') || (cred_env && cred_env[0] != '\0')) {
+        if (!pk_env || pk_env[0] == '\0' || !cred_env || cred_env[0] == '\0') return -1;
+        uint32_t pk_len = 0;
+        if (hv_decode_hex_buf(pk_env, strlen(pk_env), out_pk, (size_t)pk_cap, &pk_len) != 0) return -1;
+        if (pk_len == 32) {
+            *out_alg = 1;
+        } else if (pk_len == 96 || (pk_len == 97 && out_pk[0] == 0x04)) {
+            *out_alg = 2;
+        } else {
+            return -1;
+        }
+        *out_pk_len = pk_len;
+        if (hv_decode_hex_buf(cred_env, strlen(cred_env), out_cred_id, (size_t)cred_cap, out_cred_len) != 0 || *out_cred_len == 0) return -1;
+        const char *rp_env = getenv("HV_FIDO_RP_ID");
+        if (rp_env && rp_env[0] != '\0') {
+            size_t rplen = strlen(rp_env);
+            if (rplen >= (size_t)rp_cap) return -1;
+            memcpy(out_rp_id, rp_env, rplen + 1);
+        } else if (rp_cap > 8) {
+            memcpy(out_rp_id, "hv.local", 9);
+        } else {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int32_t hv_os_load_fido_cred(
     char *out_rp_id,
     uint32_t rp_cap,
@@ -4221,12 +4460,19 @@ int64_t hv_os_net_dial_send(
         return (rn > 0) ? (int64_t)rn : 0;
     }
     if (is_tls || is_tls_insec) {
+        int32_t cprof = hv_os_get_crypto_profile();
+        if (cprof > 0 && is_tls_insec) {
+            close(fd);
+            return -2;
+        }
         if (!hl_tls_connect || !hl_tls_write || !hl_tls_read || !hl_tls_close) {
             close(fd);
             return -1;
         }
         char ebuf[128];
-        void *tc = hl_tls_connect((int64_t)fd, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        void *tc = (cprof > 0 && hl_tls_connect_profile)
+            ? hl_tls_connect_profile((int64_t)fd, host, 0, cprof, ebuf, sizeof(ebuf))
+            : hl_tls_connect((int64_t)fd, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
         if (!tc) {
             close(fd);
             return -1;
@@ -4313,12 +4559,19 @@ int32_t hv_os_net_dial_begin(const char *allow_csv, const char *host_port) {
     if (fd < 0) return ssrf_blocked ? -2 : -1;
     void *tc = NULL;
     if (is_tls || is_tls_insec) {
+        int32_t cprof = hv_os_get_crypto_profile();
+        if (cprof > 0 && is_tls_insec) {
+            close(fd);
+            return -2;
+        }
         if (!hl_tls_connect || !hl_tls_write || !hl_tls_read || !hl_tls_close) {
             close(fd);
             return -1;
         }
         char ebuf[128];
-        tc = hl_tls_connect((int64_t)fd, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
+        tc = (cprof > 0 && hl_tls_connect_profile)
+            ? hl_tls_connect_profile((int64_t)fd, host, 0, cprof, ebuf, sizeof(ebuf))
+            : hl_tls_connect((int64_t)fd, host, is_tls_insec ? 1 : 0, ebuf, sizeof(ebuf));
         if (!tc) { close(fd); return -1; }
     }
     g_posix_net_streams[slot].used = 1;

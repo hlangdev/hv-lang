@@ -87,6 +87,7 @@ enum HvErr
   net_denied = 15
   egress_exceeded = 16
   exec_failed = 17
+  crypto_policy_denied = 18
 end
 
 @[repr(U8)]
@@ -260,6 +261,56 @@ end
 @[nogc]
 def hvbc_version() -> U16
   0x0004
+end
+
+@[nogc]
+def hvcp_v2_version() -> U16
+  0x0005
+end
+
+# NoteHv.policy_flags bitmask:
+#   bit 0 (1): --policy=strict
+#   bit 1 (2): --crypto-profile=cnsa2 (CNSA 2.0 transitional: PQC preferred, P-384 stopgap)
+#   bit 2 (4): --crypto-profile=cnsa2-strict (CNSA 2.0 strict: ML-DSA-87/LMS/ML-KEM-1024/AES-256-GCM only)
+@[nogc]
+def note_flag_strict() -> U16
+  1
+end
+
+@[nogc]
+def note_flag_cnsa2() -> U16
+  2
+end
+
+@[nogc]
+def note_flag_cnsa2_strict() -> U16
+  4
+end
+
+# NoteHv.attested mode constants:
+@[nogc]
+def note_att_none() -> U16
+  0
+end
+
+@[nogc]
+def note_att_ed25519() -> U16
+  1
+end
+
+@[nogc]
+def note_att_mldsa87() -> U16
+  2
+end
+
+@[nogc]
+def note_att_hybrid() -> U16
+  3
+end
+
+@[nogc]
+def note_att_lms() -> U16
+  4
 end
 
 @[nogc]
