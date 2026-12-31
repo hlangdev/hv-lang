@@ -1,0 +1,16 @@
+Third-Party Notices for HV ("H Vigil")
+
+The HV source repository and release archives contain no vendored or statically
+bundled third-party libraries.
+
+Optional runtime integrations (such as host OpenSSL `libssl`/`libcrypto` loaded
+dynamically by H's `std/tls` on POSIX, Windows Schannel, and OS sandbox/FIDO
+system interfaces) are provided by the host operating system at runtime and are
+not bundled in HV release archives.
+
+Cryptographic modules under `runtime/hv_crypto.hln`, `runtime/hv_blake3.hln`,
+and H's `std/crypto/` and `std/hash/` are original implementations written from
+public specifications (RFC 8032, RFC 8439, BLAKE3, FIPS 180-4, FIPS 186-5,
+FIPS 197, FIPS 202, FIPS 203, FIPS 204, NIST SP 800-38D, and NIST SP 800-208 /
+RFC 8554). They contain no vendored or copied third-party cryptographic source
+code.

@@ -591,6 +591,16 @@ def ledger_chain_fold(meta: Ptr[BrokerLedgerMeta], entry_ptr: Ptr[hvt.LedgerEntr
 end
 
 @[nogc]
+priv def wipe_bytes(buf: Slice[U8]) -> Void
+  p = buf.ptr
+  i: Usize = 0
+  while i < buf.len
+    (&p[i]).volatile_store(0)
+    i += 1
+  end
+end
+
+@[nogc]
 def ensure_broker_mldsa(pqc: Ptr[BrokerPqcKeys], broker_key: StaticArray[U8, 32]) -> Void
   if pqc.mldsa_ready != 0
     return
@@ -618,6 +628,7 @@ def ensure_broker_mldsa(pqc: Ptr[BrokerPqcKeys], broker_key: StaticArray[U8, 32]
   dom[18] = 49
   seed = b3.keyed_hash32(broker_key, dom.as_slice)
   _ = mldsa87.keygen_internal(seed.as_slice, pqc.mldsa_pk.as_slice, pqc.mldsa_sk.as_slice)
+  wipe_bytes(seed.as_slice)
   pqc.mldsa_ready = 1
 end
 
@@ -652,6 +663,8 @@ def ensure_broker_mlkem(pqc: Ptr[BrokerPqcKeys], broker_key: StaticArray[U8, 32]
   d_seed = b3.keyed_hash32(broker_key, dom_d.as_slice)
   z_seed = b3.keyed_hash32(broker_key, dom_z.as_slice)
   _ = mlkem1024.keygen_internal(d_seed.as_slice, z_seed.as_slice, pqc.mlkem_ek.as_slice, pqc.mlkem_dk.as_slice)
+  wipe_bytes(d_seed.as_slice)
+  wipe_bytes(z_seed.as_slice)
   pqc.mlkem_ready = 1
 end
 
@@ -2525,6 +2538,11 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
     end
     ledger_flush(ledger, &ledger_len)
     write_signed_ledger_checkpoint(&ledger_meta, broker_key, broker_ed_pub, pqc_keys, baseline_buf)
+    wipe_bytes(broker_key.as_slice)
+    wipe_bytes(broker_aead_key.as_slice)
+    wipe_bytes(broker_aes_key.as_slice)
+    wipe_bytes(pqc_keys.mldsa_sk.as_slice)
+    wipe_bytes(pqc_keys.mlkem_dk.as_slice)
   end
 
   ipc.hv_os_wait_target()

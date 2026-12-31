@@ -25,6 +25,7 @@ test: build
 	./tests/adversarial_sandbox.sh "$(BUILD_DIR)/bin/hvc" "$(BUILD_DIR)/lib/hv_os.o"
 	./tests/hybrid_sandbox_test.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)"
 	./tests/cnsa2_e2e.sh "$(BUILD_DIR)/bin/hvc" "$(HLC)" "$(BUILD_DIR)/lib/hv_os.o"
+	./tests/hv_crypto_openssl_interop.sh "$(HLC)" .
 
 install: build
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/hv-lang/runtime $(PREFIX)/share/hv-lang/std $(PREFIX)/share/hv-lang/lib

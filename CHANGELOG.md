@@ -13,6 +13,12 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
   - **Broker CNSA 2.0 TLS 1.3 & FIDO2 CTAP2 P-384 (`ES384`):** Wired Broker `Net.send` TLS connections through H's `hl_tls_connect_profile` (enforcing TLS 1.3 + `TLS_AES_256_GCM_SHA384` + `MLKEM1024` and rejecting `tls+insecure://` under CNSA 2.0), and added ECDSA P-384 (`ES384`) CTAP2 `GetAssertion` verification (`p384_pubkey=` / `HV_FIDO_PUBKEY` 96B/97B) while rejecting Ed25519 CTAP2 assertions under CNSA 2.0.
   - **Release Signing & Verification:** Added `scripts/sign-release.sh` (SHA-384/SHA-512 + detached ML-DSA-87 / LMS release signing and verification), updated `scripts/package-unix.sh` to emit `SHA384SUMS` and `SHA512SUMS` alongside `SHA256SUMS`, and added `tests/cnsa2_e2e.sh` to `make test`.
 
+### Changed
+- **Crypto Constant-Time Hardening, Zeroization & Interop Verification (`runtime/{hv_crypto,hv_broker}.hln`, `tests/hv_crypto_openssl_interop.sh`, `Makefile`, `THIRD_PARTY_NOTICES.txt`, `scripts/package-unix.sh`, `SECURITY.md`):**
+  - Replaced division in `fe_car25519` with a branchless two's-complement shift in `runtime/hv_crypto.hln`, added `volatile_store` zeroization for transient Ed25519/ChaCha20/Poly1305 state and failed `aead_open_raw` plaintext outputs, and wiped transient PQC seeds and Broker keys on Broker shutdown in `runtime/hv_broker.hln`.
+  - Added `tests/hv_crypto_openssl_interop.sh` (bidirectional OpenSSL Ed25519 interop and RFC 8439 Section 2.8.2 ChaCha20-Poly1305 verification) wired into `Makefile` `test`.
+  - Added `THIRD_PARTY_NOTICES.txt` (and included it in `scripts/package-unix.sh`) and documented cryptographic scope and limits in `SECURITY.md`.
+
 ### Fixed
 - **Foreign native import & explicit `.hln` FFI audit guards (`compiler/flow.hln`, `tests/flow_test.hln`):** Rejected foreign C/C++/V native imports (`.hpp`, `.hh`, `.hxx`, `.h`, `.v`, case-insensitively) unconditionally under `--policy=strict` and required `--allow-trusted-ffi` (marking `FfiPosture.unverified` and hashing into `.note.hv` source Merkle) under `--policy=audit`, closing an FFI/ctor audit bypass when compiled with `hlc`'s native header/V import support. Also avoided double-appending `.hln`/`.hlv` in `resolve_hln_import*` and `resolve_hlv_import` so explicit `import "foo.hln"` declarations are always audited for unannotated `extern "C"`.
 

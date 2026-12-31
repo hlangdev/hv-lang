@@ -230,12 +230,24 @@ priv def fe_copy(dst: Ptr[I64], src: Ptr[I64]) -> Void
 end
 
 @[nogc]
+priv def zero_bytes(buf: Slice[U8]) -> Void
+  p = buf.ptr
+  i: Usize = 0
+  while i < buf.len
+    (&p[i]).volatile_store(0)
+    i += 1
+  end
+end
+
+@[nogc]
 priv def fe_car25519(o: Ptr[I64]) -> Void
   i: Usize = 0
   while i < 16
     v = o[i]
     rem = v & 0xFFFF
-    c = (v - rem) / 65536
+    d = (v - rem).to_u64
+    neg = d >> 63
+    c = ((d >> 16) | ((0.to_u64 - neg) << 48)).to_i64
     o[i] = rem
     if i < 15
       o[i + 1] += c
@@ -806,6 +818,13 @@ def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 6
     sig[32 + i] = s_bytes[i]
     i += 1
   end
+  zero_bytes(sbuf.as_slice)
+  zero_bytes(h.as_slice)
+  zero_bytes(a.as_slice)
+  zero_bytes(r_hash.as_slice)
+  zero_bytes(r.as_slice)
+  zero_bytes(k_hash.as_slice)
+  zero_bytes(k.as_slice)
   sig
 end
 
@@ -913,6 +932,7 @@ priv def chacha20_xor(key: Slice[U8], counter: U32, nonce: Slice[U8], input: Sli
       out[off + j] = input[off + j] ^ ks[j]
       j += 1
     end
+    zero_bytes(ks.as_slice)
     off += take
     ctr += 1
   end
@@ -1067,6 +1087,30 @@ struct Poly1305Ctx
   end
 
   @[nogc]
+  mut def wipe() -> Void
+    zero_bytes(@buf.as_slice)
+    @r0 = 0
+    @r1 = 0
+    @r2 = 0
+    @r3 = 0
+    @r4 = 0
+    @s1 = 0
+    @s2 = 0
+    @s3 = 0
+    @s4 = 0
+    @h0 = 0
+    @h1 = 0
+    @h2 = 0
+    @h3 = 0
+    @h4 = 0
+    @pad0 = 0
+    @pad1 = 0
+    @pad2 = 0
+    @pad3 = 0
+    @buf_len = 0
+  end
+
+  @[nogc]
   mut def finish() -> StaticArray[U8, 16]
     if @buf_len > 0
       self.block(@buf.as_slice, @buf_len)
@@ -1145,7 +1189,9 @@ priv def aead_poly_tag(otk: Slice[U8], aad: Slice[U8], ct: Slice[U8]) -> StaticA
   binary.put_u64_le(lens.as_slice, 0, aad.len.to_u64)
   binary.put_u64_le(lens.as_slice, 8, ct.len.to_u64)
   st.update(lens.as_slice)
-  st.finish()
+  tag = st.finish()
+  st.wipe()
+  tag
 end
 
 # Seal plaintext into out_ct (same len as pt) and return 16-byte Poly1305 tag.
@@ -1156,10 +1202,12 @@ def aead_seal_raw(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], pt: Slice[U8
   if pt.len > 0
     chacha20_xor(key, 1, nonce, pt, out_ct)
   end
-  aead_poly_tag(otk, aad, out_ct)
+  tag = aead_poly_tag(otk, aad, out_ct)
+  zero_bytes(otk_blk.as_slice)
+  tag
 end
 
-# Verify tag in constant time and decrypt ct into out_pt. Returns true iff authentic.
+# Verify tag in constant time and decrypt ct into out_pt. Zeros out_pt on failure.
 @[nogc]
 def aead_open_raw(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], ct: Slice[U8], tag: Slice[U8], out_pt: Slice[U8]) -> Bool
   if tag.len != 16
@@ -1168,7 +1216,13 @@ def aead_open_raw(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], ct: Slice[U8
   otk_blk = chacha20_block(key, 0, nonce)
   otk = otk_blk.as_slice.slice(0, 32)
   expected = aead_poly_tag(otk, aad, ct)
+  zero_bytes(otk_blk.as_slice)
   if !constant_time_eq(expected.as_slice, tag)
+    zi: Usize = 0
+    while zi < ct.len and zi < out_pt.len
+      (&out_pt.ptr[zi]).volatile_store(0)
+      zi += 1
+    end
     return false
   end
   if ct.len > 0

@@ -52,7 +52,7 @@ cp "$REPO_ROOT"/runtime/*.hln "$REPO_ROOT"/runtime/*.c "$REPO_ROOT"/runtime/*.h 
 cp "$REPO_ROOT"/std/*.hln "$PKG_DIR/share/hv-lang/std/"
 cp "$BUILD_DIR/lib/hv_os.o" "$PKG_DIR/share/hv-lang/lib/hv_os.o"
 cp "$BUILD_DIR/lib/libhv_runtime.a" "$PKG_DIR/share/hv-lang/lib/libhv_runtime.a"
-cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/SPEC.md" "$PKG_DIR/"
+cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/THIRD_PARTY_NOTICES.txt" "$REPO_ROOT/README.md" "$REPO_ROOT/SPEC.md" "$PKG_DIR/"
 
 mkdir -p "$OUT_DIR"
 TARBALL="$OUT_DIR/$PKG_NAME.tar.gz"
