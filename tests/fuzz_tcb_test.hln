@@ -567,3 +567,45 @@ def test_guest_compiler_bitwise_octal_shortcircuit_and_narrowing() -> Void
     t.assert_eq(iso.halt_value(), 413, "expected 4*100 + 1*10 + 3 = 413")
   end
 end
+
+def test_parser_fuzz_oom_and_nesting_regressions() -> Void
+  # 1. Embedded NUL / unexpected token inside generic type bracket must not spin/OOM.
+  raw = Array[U8].new()
+  head = "extern \"C\" def f(p: Ptr["
+  i: Usize = 0
+  while i < head.len
+    raw.push(head.cstr[i])
+    i += 1
+  end
+  raw.push(0)
+  raw.push(0)
+  tail = "U8]) -> Void\n"
+  j: Usize = 0
+  while j < tail.len
+    raw.push(tail.cstr[j])
+    j += 1
+  end
+  prog1 = par.parse_source(raw.as_slice.to_string)
+  t.assert(prog1.errors.len > 0, "malformed generic type reports parse error without OOM")
+
+  # 2. Deeply nested generic type (> 256 levels) hits nesting cap cleanly.
+  deep = "def g(x: "
+  k: I32 = 0
+  while k < 300
+    deep = "#{deep}Ptr["
+    k += 1
+  end
+  deep = "#{deep}U8"
+  k = 0
+  while k < 300
+    deep = "#{deep}]"
+    k += 1
+  end
+  deep = "#{deep}) -> Void\nend\n"
+  prog2 = par.parse_source(deep)
+  t.assert(prog2.errors.len > 0, "excessive generic nesting reports depth error cleanly")
+
+  # 3. Unclosed call parenthesis at EOF must not read tokens out of bounds.
+  prog3 = par.parse_source("def h() -> Void\n  foo(a, b\n")
+  t.assert(prog3.funcs.len == 1, "unclosed call expression parses safely without OOB")
+end

@@ -571,10 +571,27 @@ class HvParser
   toks: Array[lex.Tok]
   pos: Usize
   prog: HvProgram
+  depth: I64
 
   def initialize(@src: String, @toks: Array[lex.Tok])
     @pos = 0
     @prog = HvProgram.new()
+    @depth = 0
+  end
+
+  def enter_depth(line: I64, what: String) -> Bool
+    if @depth >= 256
+      self.add_err(line, "maximum nesting depth exceeded in #{what}")
+      return false
+    end
+    @depth += 1
+    true
+  end
+
+  def leave_depth() -> Void
+    if @depth > 0
+      @depth -= 1
+    end
   end
 
   def cur() -> lex.Tok
@@ -695,6 +712,9 @@ class HvParser
   def parse_type_with_origin(out_orig: Ptr[hvt.Origin], out_has_orig: Ptr[Bool]) -> String
     out_orig.* = hvt.Origin.trusted
     out_has_orig.* = false
+    if !self.enter_depth(self.cur().line, "type expression")
+      return ""
+    end
     buf = ""
     if self.cur().kind == lex.TokKind.type_ident or self.cur().kind == lex.TokKind.ident
       buf = self.advance().lexeme
@@ -716,7 +736,13 @@ class HvParser
           if self.cur().kind == lex.TokKind.int_lit
             buf = "#{buf}#{self.advance().lexeme}"
           else
+            before_pos = @pos
             sub_t = self.parse_type_with_origin(&sub_o, &sub_ho)
+            if @pos == before_pos
+              self.add_err(self.cur().line, "unexpected token '#{self.cur().lexeme}' in generic type")
+              _ = self.advance()
+              break
+            end
             if sub_ho
               if !out_has_orig.*
                 out_orig.* = sub_o
@@ -750,6 +776,7 @@ class HvParser
         end
       end
     end
+    self.leave_depth()
     buf
   end
 
@@ -957,15 +984,21 @@ class HvParser
 
   def parse_meta_unary() -> MetaExpr
     t = self.cur()
+    if !self.enter_depth(t.line, "meta expression")
+      _ = self.advance()
+      return MetaExpr.new(MetaExprKind.int_val, "0", t.line)
+    end
     if t.kind == lex.TokKind.bang or t.lexeme == "not"
       _ = self.advance()
       sub = self.parse_meta_unary()
+      self.leave_depth()
       u = MetaExpr.new(MetaExprKind.unary_not, "!", t.line)
       u.left = sub
       return u
     elsif t.kind == lex.TokKind.minus
       _ = self.advance()
       sub_m = self.parse_meta_unary()
+      self.leave_depth()
       if sub_m.kind == MetaExprKind.int_val or sub_m.kind == MetaExprKind.float_q8
         sub_m.int_v = 0 - sub_m.int_v
         return sub_m
@@ -976,7 +1009,9 @@ class HvParser
       b.right = sub_m
       return b
     end
-    self.parse_meta_primary()
+    res = self.parse_meta_primary()
+    self.leave_depth()
+    res
   end
 
   def parse_meta_mul() -> MetaExpr
@@ -1064,6 +1099,9 @@ class HvParser
 
   def parse_meta_block() -> Array[MetaStmt]
     stmts = Array[MetaStmt].new()
+    if !self.enter_depth(self.cur().line, "meta block")
+      return stmts
+    end
     self.skip_nl()
     while self.cur().kind != lex.TokKind.eof and self.cur().lexeme != "end" and self.cur().lexeme != "else" and self.cur().lexeme != "elsif"
       t = self.cur()
@@ -1099,6 +1137,7 @@ class HvParser
       end
       self.skip_nl()
     end
+    self.leave_depth()
     stmts
   end
 
@@ -1388,6 +1427,9 @@ class HvParser
   # Scan a raw source string literal (`"..."`) for `#{...}` interpolations and extract
   # referenced variables and nested calls so string interpolation cannot launder provenance.
   def extract_interp_from_raw_str(raw_lit: String, line: I64, out_refs: Array[String], out_calls: Array[FlowCallSite]) -> Void
+    if !self.enter_depth(line, "string interpolation")
+      return
+    end
     p = raw_lit.cstr
     n = raw_lit.len
     i: Usize = 0
@@ -1480,6 +1522,7 @@ class HvParser
         i += 1
       end
     end
+    self.leave_depth()
   end
 
   def is_compound_assign_tok(k: lex.TokKind) -> Bool
@@ -1526,11 +1569,15 @@ class HvParser
         if t.kind == lex.TokKind.lparen
           paren_d += 1
         elsif t.kind == lex.TokKind.rparen
-          paren_d -= 1
+          if paren_d > 0
+            paren_d -= 1
+          end
         elsif t.kind == lex.TokKind.lbracket
           brack_d += 1
         elsif t.kind == lex.TokKind.rbracket
-          brack_d -= 1
+          if brack_d > 0
+            brack_d -= 1
+          end
         elsif t.kind == lex.TokKind.ident
           if t.lexeme != "and" and t.lexeme != "or" and t.lexeme != "not" and t.lexeme != "true" and t.lexeme != "false" and t.lexeme != "nil"
             out_refs.push(t.lexeme)
@@ -1720,7 +1767,10 @@ class HvParser
       end
       i += 1
     end
-    # Ensure this call spans the full expression (ignoring optional trailing '?').
+    # Ensure this call closed cleanly and spans the full expression (ignoring optional trailing '?').
+    if depth != 0 or i >= end_idx
+      return nil
+    end
     close_pos = i
     if close_pos + 1 < end_idx and @toks[close_pos + 1].kind == lex.TokKind.question
       cs.has_qmark = true
@@ -1818,6 +1868,9 @@ class HvParser
 
   def parse_flow_block() -> Array[FlowStmt]
     stmts = Array[FlowStmt].new()
+    if !self.enter_depth(self.cur().line, "block")
+      return stmts
+    end
     self.skip_nl()
     while self.cur().kind != lex.TokKind.eof
       w = self.cur().lexeme
@@ -2118,6 +2171,7 @@ class HvParser
       end
       self.skip_nl()
     end
+    self.leave_depth()
     stmts
   end
 
