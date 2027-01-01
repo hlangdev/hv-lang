@@ -2,16 +2,16 @@
 
 HV (`.hlv`) is a security-hardened userspace dialect of the **H** programming language. It keeps H's syntax, compile-time `nil` safety, native LLVM and C11 codegen (`--backend=llvm|c11`), and `@[nogc]` memory model, then wraps application code in a kernel-partitioned Broker and Target runtime.
 
-The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the H toolchain (`hlc`). The current specification is Draft `v0.1.0` and the compiler version is `0.1.0`.
+The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the H toolchain (`hlc`). The current specification is Draft `v0.1.2` and the compiler version is `0.1.3`.
 
 ## Documentation Map
 
 | Page | What it covers |
 | :--- | :--- |
-| [Getting Started](Getting-Started.md) | Installing `hvc`, building `libhv_runtime.a` and `hvc` from source, CLI commands (`--format=json`, `--attest`), and env vars |
+| [Getting Started](Getting-Started.md) | Installing `hvc`, building `libhv_runtime.a` and `hvc` from source, all CLI subcommands (`build`, `run`, `test`, `check`, `inspect-bc`, `inspect-ledger`, `build-guest`, `inspect-guest`, `keygen`), and env vars |
 | [HV vs H](HV-vs-H.md) | Differences between `.hln` and `.hlv` and when to use each |
-| [Dual-Plane and Sandbox](Dual-Plane-and-Sandbox.md) | `_hv_entry` boot steps, default-deny Linux `seccomp-bpf` allowlist + W^X, OS isolation matrix, `Fs.stat`/`Fs.list_dir`, and binary-safe I/O helpers |
-| [Hybrid Guest VM](Hybrid-Guest-VM.md) | Optional in-Target `@[nogc]` `HVGM` Guest Security VM, `std/hv_sandbox`, `.hvsm` assembler, dynamic provenance shadow tags, fuel limits, and snapshot rollback |
+| [Dual-Plane and Sandbox](Dual-Plane-and-Sandbox.md) | `_hv_entry` boot steps, default-deny Linux `seccomp-bpf` allowlist + W^X, OS isolation matrix, `HV_SPAWN_*` child limits, `Fs.stat`/`Fs.list_dir`, and binary-safe I/O helpers |
+| [Hybrid Guest VM](Hybrid-Guest-VM.md) | Optional in-Target `@[nogc]` `HVGM` Guest Security VM, direct `.hlv` -> `HVGM` compilation (`hvc build-guest`), `std/hv_sandbox`, `.hvsm` assembler, dynamic provenance shadow tags, fuel limits, and snapshot rollback |
 | [Provenance and Intents](Provenance-and-Intents.md) | `Origin` lattice, `pc_bits`, `res_bits`, `with_intent`, Broker-authoritative `DcaEdge.flags`, 32-slot staged CoW + read-your-own-writes, `HV_LEDGER_OUT`, and transitive FFI checks |
 | [HVBC and Policy Engine](HVBC-and-Policy-Engine.md) | `meta` blocks, loop-free bytecode, `@[nogc]` verifier rules, exact ABI layouts, cadence telemetry, and `CausalAuth` |
 | [Host-Worker Mode](Host-Worker-Mode.md) | Spawning isolated HV workers from plain-H multi-threaded or GPU hosts and building `--worker-entry` libraries |

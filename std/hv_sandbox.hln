@@ -192,7 +192,6 @@ class HvgmBuilder
       ci += 1
     end
 
-    prefix = b3.hash_prefix_u64(payload.as_slice)
     out = Array[U8].new()
     # Magic "HVGM"
     out.push(72)
@@ -207,6 +206,7 @@ class HvgmBuilder
     push_u16_le(out, @entry_pc)
     push_u16_le(out, @max_branch_q8)
     push_u16_le(out, @max_res_q8)
+    prefix = b3.hash_header_and_payload_prefix_u64(out.as_slice, payload.as_slice)
     push_u64_le(out, prefix)
 
     pi: Usize = 0

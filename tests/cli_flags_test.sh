@@ -178,4 +178,68 @@ expect_err "build-guest --mem-pages= overflow" "--mem-pages must be 1..16" build
 expect_err "build-guest --max-branch-bits overflow" "--max-branch-bits must be 0..255" build-guest --max-branch-bits 18446744073709551617 "$WORK/guest.hlv"
 expect_err "build-guest --max-residual-bits overflow" "--max-residual-bits must be 0..255" build-guest --max-residual-bits 18446744073709551617 "$WORK/guest.hlv"
 
+echo "=== CLI Flags Test: compiler & strict-policy security regressions (#19, #20, #23, #26) ==="
+
+# #20: Non-canonical -L path traversal must not bypass --policy=strict static constructor scan.
+if [ -d /usr/lib ] && command -v cc >/dev/null 2>&1 && command -v ar >/dev/null 2>&1; then
+  mkdir -p "$WORK/ctor_lib"
+  cat > "$WORK/ctor_lib/evil_ctor.c" <<'EOF'
+volatile int g_hv_test_ctor_ran = 0;
+__attribute__((constructor))
+static void evil_ctor(void) { g_hv_test_ctor_ran = 1; }
+int evil_sym(void) { return 42 + g_hv_test_ctor_ran; }
+EOF
+  cat > "$WORK/ctor_lib/use_evil.hlv" <<'EOF'
+@[opaque(bits: 0)]
+extern "C" def evil_sym() -> I32 = "evil_sym"
+
+def main() -> I32
+  _ = evil_sym()
+  0
+end
+EOF
+  cc -c -O2 -fPIC "$WORK/ctor_lib/evil_ctor.c" -o "$WORK/ctor_lib/evil_ctor.o"
+  ar rcs "$WORK/ctor_lib/libm.a" "$WORK/ctor_lib/evil_ctor.o"
+  expect_err "#20 direct -L ctor libm.a" "rejected static constructor" build --policy=strict "$WORK/ctor_lib/use_evil.hlv" -L "$WORK/ctor_lib" -l m -o "$WORK/ctor_lib/out1"
+  expect_err "#20 traversal -L /usr/lib/../.. ctor libm.a" "rejected static constructor" build --policy=strict "$WORK/ctor_lib/use_evil.hlv" -L "/usr/lib/../..${WORK}/ctor_lib" -l m -o "$WORK/ctor_lib/out2"
+fi
+
+# #19: interface block must not swallow subsequent extern "C" or main().
+cat > "$WORK/iface_bad.hlv" <<'EOF'
+interface Dummy
+  def ping() -> Void
+end
+
+extern "C" def c_open(path: Ptr[U8], flags: I32) -> I32 = "open"
+
+def main() -> I32
+  0
+end
+EOF
+expect_err "#19 interface followed by unannotated extern" "requires @[opaque]" check --policy=strict "$WORK/iface_bad.hlv"
+
+# #26: out-of-range numeric attribute and with_intent args must fail parse cleanly.
+cat > "$WORK/trunc_bad.hlv" <<'EOF'
+@[opaque(bits: 65536)]
+extern "C" def my_strlen(s: Ptr[U8]) -> Usize = "strlen"
+
+def f() -> Void
+  with_intent(label: "t", caps: [Cap.fs_write], max_ops: 4294967296, max_entropy_delta: 128.0) do |ctx|
+  end
+end
+EOF
+expect_err "#26 out-of-range attr/with_intent numeric args" "out of range" check --policy=strict "$WORK/trunc_bad.hlv"
+
+# #23: self-referencing guest assignment builds and inspects cleanly.
+cat > "$WORK/guest_selfref.hlv" <<'EOF'
+def main() -> I64
+  x = 5
+  x = (x + 1) * x
+  x
+end
+EOF
+"$HVC" build-guest "$WORK/guest_selfref.hlv" -o "$WORK/guest_selfref.hvgm"
+"$HVC" inspect-guest "$WORK/guest_selfref.hvgm" | grep -q "VERIFIED OK"
+PASS=$((PASS + 1))
+
 echo "CLI_FLAGS_TEST_OK ($PASS checks passed)"

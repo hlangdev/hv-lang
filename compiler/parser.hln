@@ -10,12 +10,14 @@ class HvAttr
   name: String
   int_arg: I64
   has_int_arg: Bool
+  int_arg_overflow: Bool
   str_args: Array[String]
   line: I64
 
   def initialize(@name: String, @line: I64)
     @int_arg = 0
     @has_int_arg = false
+    @int_arg_overflow = false
     @str_args = Array[String].new()
   end
 end
@@ -237,10 +239,12 @@ end
 class MatchArm
   pattern_raw: String
   is_else: Bool
+  bound_vars: Array[String]
   body: Array[FlowStmt]
   line: I64
 
   def initialize(@pattern_raw: String, @is_else: Bool, @line: I64)
+    @bound_vars = Array[String].new()
     @body = Array[FlowStmt].new()
   end
 end
@@ -446,7 +450,8 @@ def parse_event_variant(s: String) -> hvt.EventKind?
   nil
 end
 
-def parse_int_str(s: String) -> I64
+def parse_int_str_checked(s: String, out_overflow: Ptr[Bool]) -> I64
+  out_overflow.* = false
   p = s.cstr
   n = s.len
   i: Usize = 0
@@ -455,7 +460,7 @@ def parse_int_str(s: String) -> I64
     neg = true
     i = 1
   end
-  base: I64 = 10
+  base: U64 = 10
   if i + 2 <= n and p[i] == 48
     if p[i + 1] == 120 or p[i + 1] == 88
       base = 16
@@ -468,7 +473,11 @@ def parse_int_str(s: String) -> I64
       i += 2
     end
   end
-  v: I64 = 0
+  max_lim: U64 = 9223372036854775807
+  if neg
+    max_lim = 9223372036854775808
+  end
+  v: U64 = 0
   while i < n
     c = p[i]
     if c != 95
@@ -480,20 +489,34 @@ def parse_int_str(s: String) -> I64
       elsif base == 16 and c >= 97 and c <= 102
         d = (c - 87).to_i64
       end
-      if d >= 0 and d < base
-        v = v * base + d
+      if d >= 0 and d.to_u64 < base
+        du = d.to_u64
+        if v > (max_lim - du) / base
+          out_overflow.* = true
+          return 0
+        end
+        v = v * base + du
       end
     end
     i += 1
   end
   if neg
-    return 0 - v
+    if v == 9223372036854775808
+      return -9223372036854775807 - 1
+    end
+    return 0 - v.to_i64
   end
-  v
+  v.to_i64
+end
+
+def parse_int_str(s: String) -> I64
+  ovf = false
+  parse_int_str_checked(s, &ovf)
 end
 
 # Convert decimal string like "1.4" or "0.5" into deterministic Q8.8 integer (1.0 == 256).
-def parse_float_q8(s: String) -> I64
+def parse_float_q8_checked(s: String, out_overflow: Ptr[Bool]) -> I64
+  out_overflow.* = false
   p = s.cstr
   n = s.len
   i: Usize = 0
@@ -502,20 +525,26 @@ def parse_float_q8(s: String) -> I64
     neg = true
     i = 1
   end
-  int_p: I64 = 0
+  max_int_p: U64 = 36028797018963966
+  int_p: U64 = 0
   while i < n and p[i] != 46
     if p[i] >= 48 and p[i] <= 57
-      int_p = int_p * 10 + (p[i] - 48).to_i64
+      du = (p[i] - 48).to_u64
+      if int_p > (max_int_p - du) / 10
+        out_overflow.* = true
+        return 0
+      end
+      int_p = int_p * 10 + du
     end
     i += 1
   end
-  frac_num: I64 = 0
-  frac_den: I64 = 1
+  frac_num: U64 = 0
+  frac_den: U64 = 1
   if i < n and p[i] == 46
     i += 1
     while i < n and frac_den < 1000000
       if p[i] >= 48 and p[i] <= 57
-        frac_num = frac_num * 10 + (p[i] - 48).to_i64
+        frac_num = frac_num * 10 + (p[i] - 48).to_u64
         frac_den = frac_den * 10
       end
       i += 1
@@ -523,9 +552,14 @@ def parse_float_q8(s: String) -> I64
   end
   q8 = int_p * 256 + ((frac_num * 256 + (frac_den / 2)) / frac_den)
   if neg
-    return 0 - q8
+    return 0 - q8.to_i64
   end
-  q8
+  q8.to_i64
+end
+
+def parse_float_q8(s: String) -> I64
+  ovf = false
+  parse_float_q8_checked(s, &ovf)
 end
 
 def is_block_opener(w: String) -> Bool
@@ -603,19 +637,39 @@ class HvParser
           elsif t.kind == lex.TokKind.rparen
             depth -= 1
             _ = self.advance()
+          elsif t.kind == lex.TokKind.minus and self.peek(1).kind == lex.TokKind.int_lit
+            _ = self.advance()
+            nt_neg = self.advance()
+            ovf_neg = false
+            a.int_arg = parse_int_str_checked("-#{nt_neg.lexeme}", &ovf_neg)
+            a.int_arg_overflow = ovf_neg
+            a.has_int_arg = true
           elsif t.kind == lex.TokKind.int_lit
-            a.int_arg = parse_int_str(t.lexeme)
+            ovf_pos = false
+            a.int_arg = parse_int_str_checked(t.lexeme, &ovf_pos)
+            a.int_arg_overflow = ovf_pos
             a.has_int_arg = true
             _ = self.advance()
           elsif t.kind == lex.TokKind.ident and self.peek(1).kind == lex.TokKind.colon
             _ = self.advance()
             _ = self.advance()
-            vt = self.advance()
-            if vt.kind == lex.TokKind.int_lit
-              a.int_arg = parse_int_str(vt.lexeme)
+            if self.cur().kind == lex.TokKind.minus and self.peek(1).kind == lex.TokKind.int_lit
+              _ = self.advance()
+              vt_neg = self.advance()
+              ovf_kn = false
+              a.int_arg = parse_int_str_checked("-#{vt_neg.lexeme}", &ovf_kn)
+              a.int_arg_overflow = ovf_kn
               a.has_int_arg = true
             else
-              a.str_args.push(vt.lexeme)
+              vt = self.advance()
+              if vt.kind == lex.TokKind.int_lit
+                ovf_k = false
+                a.int_arg = parse_int_str_checked(vt.lexeme, &ovf_k)
+                a.int_arg_overflow = ovf_k
+                a.has_int_arg = true
+              else
+                a.str_args.push(vt.lexeme)
+              end
             end
           elsif t.kind == lex.TokKind.type_ident and self.peek(1).kind == lex.TokKind.dot
             _ = self.advance()
@@ -763,8 +817,12 @@ class HvParser
       if attrs[ai].name == "opaque"
         ex.has_opaque = true
         if attrs[ai].has_int_arg
-          ex.opaque_bits = attrs[ai].int_arg.to_u16
-          ex.has_explicit_bits = true
+          if attrs[ai].int_arg_overflow or attrs[ai].int_arg < 0 or attrs[ai].int_arg > 65535
+            self.add_err(attrs[ai].line, "@[opaque(bits: ...)] value out of range (expected 0..65535)")
+          else
+            ex.opaque_bits = attrs[ai].int_arg.to_u16
+            ex.has_explicit_bits = true
+          end
         end
       end
       ai += 1
@@ -1129,15 +1187,74 @@ class HvParser
         spec.path_prefix = self.advance().lexeme
         spec.has_path_prefix = true
       elsif kt.lexeme == "max_ops"
-        spec.max_ops = parse_int_str(self.advance().lexeme).to_u32
+        neg_mo = false
+        if self.cur().kind == lex.TokKind.minus
+          neg_mo = true
+          _ = self.advance()
+        end
+        vt_mo = self.advance()
+        if vt_mo.kind != lex.TokKind.int_lit
+          self.add_err(vt_mo.line, "with_intent 'max_ops' expects an integer literal (0..4294967295)")
+        else
+          ovf_mo = false
+          v_mo = parse_int_str_checked(vt_mo.lexeme, &ovf_mo)
+          if neg_mo or ovf_mo or v_mo < 0 or v_mo > 4294967295
+            self.add_err(vt_mo.line, "with_intent 'max_ops' value out of range (expected 0..4294967295)")
+          else
+            spec.max_ops = v_mo.to_u32
+          end
+        end
       elsif kt.lexeme == "egress_bytes_max"
-        spec.egress_bytes_max = parse_int_str(self.advance().lexeme).to_u32
+        neg_eg = false
+        if self.cur().kind == lex.TokKind.minus
+          neg_eg = true
+          _ = self.advance()
+        end
+        vt_eg = self.advance()
+        if vt_eg.kind != lex.TokKind.int_lit
+          self.add_err(vt_eg.line, "with_intent 'egress_bytes_max' expects an integer literal (0..4294967295)")
+        else
+          ovf_eg = false
+          v_eg = parse_int_str_checked(vt_eg.lexeme, &ovf_eg)
+          if neg_eg or ovf_eg or v_eg < 0 or v_eg > 4294967295
+            self.add_err(vt_eg.line, "with_intent 'egress_bytes_max' value out of range (expected 0..4294967295)")
+          else
+            spec.egress_bytes_max = v_eg.to_u32
+          end
+        end
       elsif kt.lexeme == "max_entropy_delta"
+        neg_ed = false
+        if self.cur().kind == lex.TokKind.minus
+          neg_ed = true
+          _ = self.advance()
+        end
         vt = self.advance()
         if vt.kind == lex.TokKind.float_lit
-          spec.max_entropy_delta_q8 = parse_float_q8(vt.lexeme).to_i16
+          ovf_ed = false
+          raw_ed = vt.lexeme
+          if neg_ed
+            raw_ed = "-#{raw_ed}"
+          end
+          q8_ed = parse_float_q8_checked(raw_ed, &ovf_ed)
+          if ovf_ed or q8_ed < -32768 or q8_ed > 32767
+            self.add_err(vt.line, "with_intent 'max_entropy_delta' out of Q8.8 I16 range (-128.0..127.996)")
+          else
+            spec.max_entropy_delta_q8 = q8_ed.to_i16
+          end
+        elsif vt.kind == lex.TokKind.int_lit
+          ovf_edi = false
+          raw_edi = vt.lexeme
+          if neg_ed
+            raw_edi = "-#{raw_edi}"
+          end
+          v_edi = parse_int_str_checked(raw_edi, &ovf_edi)
+          if ovf_edi or v_edi < -128 or v_edi > 127
+            self.add_err(vt.line, "with_intent 'max_entropy_delta' out of Q8.8 I16 range (-128..127)")
+          else
+            spec.max_entropy_delta_q8 = (v_edi * 256).to_i16
+          end
         else
-          spec.max_entropy_delta_q8 = (parse_int_str(vt.lexeme) * 256).to_i16
+          self.add_err(vt.line, "with_intent 'max_entropy_delta' expects a numeric literal")
         end
       elsif kt.lexeme == "mode"
         if self.cur().lexeme == "EffectMode"
@@ -1617,6 +1734,40 @@ class HvParser
     cs
   end
 
+  def is_pat_keyword(w: String) -> Bool
+    w == "_" or w == "true" or w == "false" or w == "nil" or w == "and" or w == "or" or w == "not" or w == "if" or w == "when" or w == "else" or w == "end"
+  end
+
+  def extract_pattern_bindings(start_idx: Usize, end_idx: Usize) -> Array[String]
+    out = Array[String].new()
+    i = start_idx
+    pdepth: I64 = 0
+    while i < end_idx
+      tk = @toks[i]
+      if tk.kind == lex.TokKind.lparen
+        pdepth += 1
+      elsif tk.kind == lex.TokKind.rparen
+        if pdepth > 0
+          pdepth -= 1
+        end
+      elsif pdepth == 0 and tk.kind == lex.TokKind.ident and tk.lexeme == "if"
+        break
+      elsif tk.kind == lex.TokKind.ident and !self.is_pat_keyword(tk.lexeme)
+        prev_is_dot = (i > start_idx and @toks[i - 1].kind == lex.TokKind.dot)
+        next_is_dot_or_lp = (i + 1 < end_idx and (@toks[i + 1].kind == lex.TokKind.dot or @toks[i + 1].kind == lex.TokKind.lparen))
+        if !prev_is_dot and !next_is_dot_or_lp
+          if pdepth > 0
+            out.push(tk.lexeme)
+          elsif start_idx + 1 == end_idx or (i + 1 < end_idx and @toks[i + 1].lexeme == "if")
+            out.push(tk.lexeme)
+          end
+        end
+      end
+      i += 1
+    end
+    out
+  end
+
   def parse_match_stmt(target_var: String) -> FlowStmt
     ln = self.cur().line
     _ = self.advance() # match
@@ -1637,11 +1788,14 @@ class HvParser
       if self.cur().lexeme == "when"
         wln = self.cur().line
         _ = self.advance()
+        pat_start = @pos
         dummy_refs = Array[String].new()
         hd2 = false
         pat = self.parse_line_expr(dummy_refs, &hd2)
+        pat_end = @pos
         self.skip_nl()
         arm = MatchArm.new(pat, false, wln)
+        arm.bound_vars = self.extract_pattern_bindings(pat_start, pat_end)
         arm.body = self.parse_flow_block()
         st.arms.push(arm)
       elsif self.cur().lexeme == "else"
@@ -2022,10 +2176,18 @@ class HvParser
         fn_decl.is_nogc = true
       elsif a.name == "max_branch_bits"
         fn_decl.has_max_branch = true
-        fn_decl.max_branch_bits = a.int_arg.to_u16
+        if !a.has_int_arg or a.int_arg_overflow or a.int_arg < 0 or a.int_arg > 65535
+          self.add_err(a.line, "@[max_branch_bits(...)] value out of range (expected 0..65535)")
+        else
+          fn_decl.max_branch_bits = a.int_arg.to_u16
+        end
       elsif a.name == "max_residual_bits"
         fn_decl.has_max_residual = true
-        fn_decl.max_residual_bits = a.int_arg.to_u16
+        if !a.has_int_arg or a.int_arg_overflow or a.int_arg < 0 or a.int_arg > 65535
+          self.add_err(a.line, "@[max_residual_bits(...)] value out of range (expected 0..65535)")
+        else
+          fn_decl.max_residual_bits = a.int_arg.to_u16
+        end
       elsif a.name == "ambient_caps"
         si: Usize = 0
         while si < a.str_args.len
@@ -2079,6 +2241,7 @@ class HvParser
 
   def capture_passthrough_block(start_byte: Usize) -> Void
     opener_kw = self.cur().lexeme
+    opener_line = self.cur().line
     is_type_with_methods = (opener_kw == "struct" or opener_kw == "class")
     depth: I64 = 1
     _ = self.advance() # opener keyword
@@ -2087,11 +2250,16 @@ class HvParser
     while depth > 0 and self.cur().kind != lex.TokKind.eof
       t = self.advance()
       end_byte = t.end_pos
-      if is_block_opener(t.lexeme)
-        depth += 1
-      elsif t.lexeme == "end"
+      if t.kind == lex.TokKind.ident and is_block_opener(t.lexeme)
+        if !(opener_kw == "interface" and t.lexeme == "def")
+          depth += 1
+        end
+      elsif t.kind == lex.TokKind.ident and t.lexeme == "end"
         depth -= 1
       end
+    end
+    if depth != 0
+      self.add_err(opener_line, "unterminated '#{opener_kw}' block (reached EOF before matching 'end')")
     end
     block_end_pos = @pos
     pass_idx = @prog.passthroughs.len

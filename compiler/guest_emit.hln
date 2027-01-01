@@ -920,7 +920,8 @@ class GuestCompiler
             _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_xor, lreg, lreg, 23))
           end
         else
-          self.compile_expr_str(st.rhs_raw, lreg, 23, st.line)
+          self.compile_expr_str(st.rhs_raw, 23, 24, st.line)
+          _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, lreg, 23, 0))
         end
         if st.has_target_origin
           _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.taint_widen, lreg, st.target_origin.to_u8.to_u16))

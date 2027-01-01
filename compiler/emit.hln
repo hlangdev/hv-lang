@@ -1013,11 +1013,25 @@ def push_unique_path(out: Array[String], path: String) -> Void
 end
 
 def is_in_std_lib_dir(path: String, std_dirs: Array[String]) -> Bool
+  canon_p = ""
+  match fs.realpath(path)
+  when .ok(rp)
+    canon_p = rp
+  when .err(_)
+    return false
+  end
   i: Usize = 0
   while i < std_dirs.len
-    pfx = "#{std_dirs[i]}/"
-    if str_starts_with_emit(path, pfx)
-      return true
+    match fs.realpath(std_dirs[i])
+    when .ok(canon_d)
+      pfx = "#{canon_d}/"
+      if str_ends_with_emit(canon_d, "/")
+        pfx = canon_d
+      end
+      if str_starts_with_emit(canon_p, pfx)
+        return true
+      end
+    when .err(_)
     end
     i += 1
   end

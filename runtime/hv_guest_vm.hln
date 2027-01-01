@@ -448,9 +448,10 @@ def verify_hvgm(img: Slice[U8], out_layout: Ptr[HvgmLayout]) -> VmVerifyErr
     return VmVerifyErr.section_oob
   end
 
-  # Verify BLAKE3 integrity prefix over payload bytes [32..total_len).
+  # Verify BLAKE3 integrity prefix over header bytes [0..24) and payload bytes [32..total_len).
+  header24 = img.slice(0, 24)
   payload = img.slice(32, total_len)
-  actual_prefix = b3.hash_prefix_u64(payload)
+  actual_prefix = b3.hash_header_and_payload_prefix_u64(header24, payload)
   if actual_prefix != hdr.blake3_prefix
     return VmVerifyErr.bad_hash
   end
@@ -1153,10 +1154,7 @@ def vm_resume_bytes(
   in_res = tag_res_q8(vm.pending.joined_tag)
   eff_res = sat_add_q8(in_res, res_charge_q8)
   eff_pc = max_u16(tag_pc_q8(vm.pending.joined_tag), vm.cur_pc_q8)
-  eff_orig = hvt.origin_join(ret_orig, vm.cur_pc_origin)
-  if host_cap_reads_arg1_payload(vm.pending.cap_id)
-    eff_orig = hvt.origin_join(tag_origin(vm.pending.joined_tag), eff_orig)
-  end
+  eff_orig = hvt.origin_join(hvt.origin_join(tag_origin(vm.pending.joined_tag), ret_orig), vm.cur_pc_origin)
   out_tag = pack_tag(eff_orig, eff_pc, eff_res)
   i: Usize = 0
   while i < data.len

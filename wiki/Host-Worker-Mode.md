@@ -40,12 +40,13 @@ typedef struct HvHostConn {
 } HvHostConn;
 
 int32_t hv_os_host_spawn(const char *worker_path, const char *arg1, HvHostConn *out_conn);
+int32_t hv_os_host_spawn_verified(const char *worker_path, const char *arg1, const char *trust_pubkey_hex, HvHostConn *out_conn);
 int32_t hv_os_host_send(const HvHostConn *conn, uint32_t msg_type, const uint8_t *data, uint32_t len);
 int64_t hv_os_host_recv(const HvHostConn *conn, uint32_t *out_msg_type, uint8_t *out_buf, uint32_t cap);
 int32_t hv_os_host_close(HvHostConn *conn);
 ```
 
-`hv_os_host_recv` returns the payload length (`>= 0`) on success, `-1` on EOF or error, and `-2` if the frame exceeds `cap`. `hv_os_host_close` closes both pipes, waits for the worker to exit, and returns its exit code.
+`hv_os_host_spawn_verified` (and `hv_host.spawn_verified` in `std/hv_host.hln`) passes `HV_TRUST_PUBKEY` strictly in the spawned worker's environment block without mutating process-global environment variables. `hv_os_host_recv` returns the payload length (`>= 0`) on success, `-1` on EOF or error, and `-2` if the frame exceeds `cap`. `hv_os_host_close` closes both pipes, waits for the worker to exit, and returns its exit code.
 
 ## Plain-H Host API (`std/hv_host.hln`)
 

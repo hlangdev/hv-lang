@@ -107,8 +107,9 @@ def test_fuzz_hvbc_verifier_resilience() -> Void
       if mut_buf.len > 40
         idx2 = 36 + (xorshift64(&seed) % (mut_buf.len - 36).to_u64).to_usize
         mut_buf[idx2] = (xorshift64(&seed) & 0xFF).to_u8
+        h_sl = mut_buf.as_slice.slice(0, 24)
         p_sl = mut_buf.as_slice.slice(32, mut_buf.len)
-        hp = b3.hash_prefix_u64(p_sl)
+        hp = b3.hash_header_and_payload_prefix_u64(h_sl, p_sl)
         bi: Usize = 0
         while bi < 8
           mut_buf[24 + bi] = ((hp >> (bi * 8).to_u64) & 0xFF).to_u8
@@ -217,7 +218,7 @@ def test_fuzz_hvgm_verifier_and_execution() -> Void
       # Flip bytecode & repair BLAKE3 prefix to fuzz structural verifier AND VM runtime safety!
       idx = 32 + (xorshift64(&rng) % (mb.len - 32).to_u64).to_usize
       mb[idx] = (xorshift64(&rng) & 0xFF).to_u8
-      hp = b3.hash_prefix_u64(mb.as_slice.slice(32, mb.len))
+      hp = b3.hash_header_and_payload_prefix_u64(mb.as_slice.slice(0, 24), mb.as_slice.slice(32, mb.len))
       bi: Usize = 0
       while bi < 8
         mb[24 + bi] = ((hp >> (bi * 8).to_u64) & 0xFF).to_u8

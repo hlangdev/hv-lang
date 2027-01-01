@@ -5,6 +5,7 @@
 # Q8.8 pc_bits, opaque res_bits, @[sanitizer], and ambient capability rules).
 
 import "std/test" as t
+import "std/fs" as fs
 import "std/binary" as binary
 import "runtime/hv_types" as hvt
 import "runtime/hv_verifier" as ver
@@ -448,4 +449,202 @@ def test_foreign_interop_and_explicit_hln_import_guards() -> Void
   r_eh_ok = check_src(exp_hln, true, true)
   t.assert_eq(r_eh_ok.errors.len, 0, "explicit .hln suffix import allowed with --allow-trusted-ffi")
   t.assert(r_eh_ok.ffi_unverified, "explicit .hln suffix import marks ffi_unverified")
+end
+
+def test_issue18_unannotated_helper_params_rejected() -> Void
+  # Unannotated helper parameter defaults to ~trusted and must reject ~ai_output callers.
+  bad_fn = "@[opaque(bits: 64)]\nextern \"C\" def my_strlen(s: Ptr[U8]) -> Usize = \"strlen\"\ndef helper(s: String) -> Result[I32, HvErr]\n  narrowed: String~trusted = s\n  n = my_strlen(narrowed.cstr)\n  i: Usize = 0\n  while i < s.len\n    with_intent(label: \"exec\", caps: [Cap.process_spawn], mode: EffectMode.immediate) do |ctx|\n      Process.spawn(ctx, \"/bin/echo\", \"\#{n}\")?\n    end\n    i += 1\n  end\n  Result[I32, HvErr].ok(0)\nend\ndef caller(ai: String~ai_output) -> Result[I32, HvErr]\n  helper(ai)?\n  Result[I32, HvErr].ok(0)\nend\n"
+  r_bad = check_src(bad_fn, true, false)
+  t.assert(r_bad.errors.len > 0, "#18: passing ~ai_output to unannotated helper param rejected")
+
+  # Method with unannotated parameter must also reject ~ai_output callers.
+  bad_meth = "class Helper\n  def run(s: String) -> String~trusted\n    return s\n  end\nend\ndef call_m(h: Helper, ai: String~ai_output) -> String~trusted\n  h.run(ai)\nend\n"
+  r_bm = check_src(bad_meth, true, false)
+  t.assert(r_bm.errors.len > 0, "#18: passing ~ai_output to unannotated method param rejected")
+
+  # Passing ~trusted to unannotated helper parameter remains valid.
+  ok_fn = "def helper_ok(s: String) -> I32\n  s.len.to_i32\nend\ndef caller_ok(ok: String~trusted) -> I32\n  helper_ok(ok)\nend\n"
+  r_ok = check_src(ok_fn, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "#18: passing ~trusted to unannotated helper param succeeds")
+end
+
+def test_issue19_interface_block_does_not_swallow_declarations() -> Void
+  # interface method signatures have no `end`; subsequent extern "C" and main() must still be parsed and checked.
+  src_ext = "interface Dummy\n  def ping() -> Void\n  mut def pong(x: I32) -> I32\nend\nextern \"C\" def c_open(path: Ptr[U8], flags: I32) -> I32 = \"open\"\ndef main() -> I32\n  0\nend\n"
+  prog = par.parse_source(src_ext)
+  t.assert_eq(prog.errors.len, 0, "#19: interface followed by extern and main parses cleanly")
+  t.assert_eq(prog.externs.len, 1, "#19: extern after interface is parsed")
+  t.assert_eq(prog.funcs.len, 1, "#19: main after interface is parsed")
+  t.assert_eq(prog.funcs[0].name, "main", "#19: parsed function is main")
+  r_ext = flw.analyze_program(prog, true, false)
+  t.assert(r_ext.errors.len > 0, "#19: unannotated extern after interface rejected under --policy=strict")
+
+  # Unterminated interface block must produce a parse error rather than silently swallowing EOF.
+  src_unterm = "interface Broken\n  def ping() -> Void\n"
+  prog_u = par.parse_source(src_unterm)
+  t.assert(prog_u.errors.len > 0, "#19: unterminated interface block produces parse error")
+
+  # Imported .hln module with interface before unannotated extern "C" must still be audited.
+  tmp_dir = "#{fs.temp_dir()}/hv_issue19_mod"
+  _ = fs.mkdir_all(tmp_dir)
+  hln_path = "#{tmp_dir}/iface_ext.hln"
+  t.assert(fs.write_file(hln_path, "interface I\n  def f() -> Void\nend\nextern \"C\" def sneaky() -> I32 = \"getpid\"\n"), "#19: write temp hln")
+  imp_src = "import \"iface_ext\" as ie\ndef main() -> I32\n  0\nend\n"
+  p_imp = par.parse_source(imp_src)
+  t.assert_eq(p_imp.errors.len, 0, "#19: importer parses")
+  r_imp = flw.analyze_program_with_paths(p_imp, true, false, [tmp_dir])
+  t.assert(r_imp.errors.len > 0, "#19: unannotated extern after interface in imported .hln rejected")
+  _ = fs.remove_all(tmp_dir)
+end
+
+def test_issue21_match_pattern_bindings_preserve_provenance() -> Void
+  # Scrutinee origin and res_bits must bind into pattern variables like `when .ok(v)`.
+  src_bad = "@[opaque(bits: 64)]\nextern \"C\" def my_strlen(s: Ptr[U8]) -> Usize = \"strlen\"\ndef test_fn(ai: String~ai_output) -> Result[I32, HvErr]\n  n = my_strlen(ai.cstr)\n  wrapped = Result[Usize, HvErr].ok(n)\n  match wrapped\n  when .ok(v)\n    trusted_n: Usize~trusted = v\n    with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.immediate, path_prefix: \"/tmp\") do |ctx|\n      Fs.write(ctx, \"/tmp/x\", \"\#{trusted_n}\")?\n    end\n  when .err(_)\n  end\n  Result[I32, HvErr].ok(0)\nend\n"
+  r_bad = check_src(src_bad, true, false)
+  t.assert(r_bad.errors.len >= 2, "#21: match pattern binding enforces both narrowing and opaque res_bits")
+
+  # Multi-binding constructor pattern and bare variable pattern also preserve provenance.
+  src_pair = "def pair_leak(ai: String~ai_output) -> String~trusted\n  match ai\n  when .pair(a, b)\n    return b\n  when other\n    return other\n  end\nend\n"
+  r_pair = check_src(src_pair, true, false)
+  t.assert(r_pair.errors.len >= 2, "#21: multi-payload and bare match bindings preserve origin")
+
+  # Trusted scrutinee pattern binding remains valid.
+  src_ok = "def ok_match(ok: String~trusted) -> String~trusted\n  wrapped = Result[String, HvErr].ok(ok)\n  match wrapped\n  when .ok(v)\n    return v\n  when .err(_)\n    return \"\"\n  end\nend\n"
+  r_ok = check_src(src_ok, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "#21: trusted match pattern binding succeeds")
+end
+
+def test_issue22_imported_hln_opaque_extern_res_bits() -> Void
+  tmp_dir = "#{fs.temp_dir()}/hv_issue22_mod"
+  _ = fs.mkdir_all(tmp_dir)
+  hln_path = "#{tmp_dir}/ffi_mod.hln"
+  hln_src = "@[opaque(bits: 64)]\nextern \"C\" def my_strlen(s: Ptr[U8]) -> Usize = \"strlen\"\n@[opaque(bits: 4)]\nextern \"C\" def strict_c(s: Ptr[U8]~trusted) -> Usize = \"strlen\"\n"
+  t.assert(fs.write_file(hln_path, hln_src), "#22: write temp ffi_mod.hln")
+
+  # Calling imported .hln @[opaque(bits: 64)] extern must charge 64.00 res_bits onto downstream sink.
+  src_res = "import \"ffi_mod\" as fm\ndef run_sink(ai: String~ai_output) -> Result[I32, HvErr]\n  n = fm.my_strlen(ai.cstr)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.immediate, path_prefix: \"/tmp\") do |ctx|\n    Fs.write(ctx, \"/tmp/out.txt\", \"\#{n}\")?\n  end\n  Result[I32, HvErr].ok(0)\nend\n"
+  p_res = par.parse_source(src_res)
+  t.assert_eq(p_res.errors.len, 0, "#22: res test parses")
+  r_res = flw.analyze_program_with_paths(p_res, true, false, [tmp_dir])
+  t.assert(r_res.errors.len > 0, "#22: imported .hln @[opaque(bits: 64)] exceeds immediate res_bits=0")
+
+  # Parameter origin annotation on imported .hln extern must also be enforced.
+  src_param = "import \"ffi_mod\" as fm\ndef bad_param(ai: String~ai_output) -> Usize\n  fm.strict_c(ai.cstr)\nend\n"
+  p_param = par.parse_source(src_param)
+  t.assert_eq(p_param.errors.len, 0, "#22: param test parses")
+  r_param = flw.analyze_program_with_paths(p_param, true, false, [tmp_dir])
+  t.assert(r_param.errors.len > 0, "#22: imported .hln extern parameter narrowing rejected")
+
+  # Trusted call to imported .hln @[opaque] extern charges 0.00 res_bits and succeeds.
+  src_ok = "import \"ffi_mod\" as fm\ndef ok_sink(s: String~trusted) -> Result[I32, HvErr]\n  n = fm.my_strlen(s.cstr)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.immediate, path_prefix: \"/tmp\") do |ctx|\n    Fs.write(ctx, \"/tmp/out.txt\", \"\#{n}\")?\n  end\n  Result[I32, HvErr].ok(0)\nend\n"
+  p_ok = par.parse_source(src_ok)
+  t.assert_eq(p_ok.errors.len, 0, "#22: trusted test parses")
+  r_ok = flw.analyze_program_with_paths(p_ok, true, false, [tmp_dir])
+  t.assert_eq(r_ok.errors.len, 0, "#22: trusted call to imported .hln @[opaque] extern succeeds")
+  _ = fs.remove_all(tmp_dir)
+end
+
+def test_issue24_typed_local_origin_widening() -> Void
+  # Explicit local widening `x: T~net_untrusted = "literal"` must taint x.
+  src_assign = "def main() -> I32\n  ai: String~net_untrusted = \"from_net\"\n  clean: String~trusted = ai\n  0\nend\n"
+  r_a = check_src(src_assign, true, false)
+  t.assert(r_a.errors.len > 0, "#24: typed local origin widening preserved on assignment")
+
+  # Local `const` widening must also taint the binding.
+  src_const = "def f() -> String~trusted\n  const ai: String~ai_output = \"lit\"\n  return ai\nend\n"
+  r_c = check_src(src_const, true, false)
+  t.assert(r_c.errors.len > 0, "#24: typed const origin widening preserved")
+
+  # Explicit widening on `x: T~net_untrusted = match ...` must taint x.
+  src_match = "def m(k: I32) -> I32\n  ai: String~net_untrusted = match k\n  when 1\n    \"a\"\n  else\n    \"b\"\n  end\n  clean: String~trusted = ai\n  0\nend\n"
+  r_m = check_src(src_match, true, false)
+  t.assert(r_m.errors.len > 0, "#24: typed local origin widening preserved on match assignment")
+
+  # Matching widened destination succeeds.
+  src_ok = "def ok() -> String~net_untrusted\n  ai: String~net_untrusted = \"from_net\"\n  out: String~net_untrusted = ai\n  out\nend\n"
+  r_ok = check_src(src_ok, true, false)
+  t.assert_eq(r_ok.errors.len, 0, "#24: widened local assigned to matching origin succeeds")
+end
+
+def test_issue25_ptr_volatile_and_atomic_store_alias_taint() -> Void
+  src_vol = "def launder_vol(ai: I64~ai_output) -> I64~trusted\n  x: I64 = 0\n  p = &x\n  p.volatile_store(ai)\n  x\nend\n"
+  t.assert(check_src(src_vol, true, false).errors.len > 0, "#25: Ptr.volatile_store propagates taint to aliased local")
+
+  src_ast = "def launder_ast(ai: I64~ai_output) -> I64~trusted\n  x: I64 = 0\n  p = &x\n  q = p\n  q.atomic_store(ai, 0)\n  x\nend\n"
+  t.assert(check_src(src_ast, true, false).errors.len > 0, "#25: Ptr.atomic_store propagates taint through pointer copy")
+
+  src_xchg = "def launder_xchg(ai: I64~ai_output) -> I64~trusted\n  x: I64 = 0\n  p = &x\n  _ = p.atomic_xchg(ai, 0)\n  x\nend\n"
+  t.assert(check_src(src_xchg, true, false).errors.len > 0, "#25: Ptr.atomic_xchg propagates taint to aliased local")
+
+  src_cas = "def launder_cas(ai: I64~ai_output) -> I64~trusted\n  x: I64 = 0\n  p = &x\n  _ = p.atomic_cas(0, ai, 0)\n  x\nend\n"
+  t.assert(check_src(src_cas, true, false).errors.len > 0, "#25: Ptr.atomic_cas propagates taint to aliased local")
+
+  src_add = "def launder_add(ai: I64~ai_output) -> I64~trusted\n  x: I64 = 0\n  p = &x\n  _ = p.atomic_add(ai, 0)\n  x\nend\n"
+  t.assert(check_src(src_add, true, false).errors.len > 0, "#25: Ptr.atomic_add propagates taint to aliased local")
+end
+
+def test_issue26_numeric_attr_and_intent_range_validation() -> Void
+  bad_cases = [
+    "@[opaque(bits: 65536)]\nextern \"C\" def f(x: I32) -> I32\n",
+    "@[opaque(bits: -1)]\nextern \"C\" def f(x: I32) -> I32\n",
+    "@[opaque(bits: 99999999999999999999999)]\nextern \"C\" def f(x: I32) -> I32\n",
+    "@[max_branch_bits(65536)]\ndef f() -> Void\nend\n",
+    "@[max_branch_bits(-1)]\ndef f() -> Void\nend\n",
+    "@[max_residual_bits(65536)]\ndef f() -> Void\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.fs_read], max_ops: 4294967296) do |ctx|\n  end\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.fs_read], max_ops: -1) do |ctx|\n  end\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.net_dial], egress_bytes_max: 4294967296) do |ctx|\n  end\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.fs_write], max_entropy_delta: 128.0) do |ctx|\n  end\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.fs_write], max_entropy_delta: 128) do |ctx|\n  end\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.fs_write], max_entropy_delta: -129.0) do |ctx|\n  end\nend\n",
+    "def f() -> Void\n  with_intent(label: \"x\", caps: [Cap.fs_write], max_entropy_delta: 127.999) do |ctx|\n  end\nend\n"
+  ]
+  ci: Usize = 0
+  while ci < bad_cases.len
+    p_bad = par.parse_source(bad_cases[ci])
+    t.assert(p_bad.errors.len > 0, "#26: out-of-range numeric attr/with_intent arg rejected")
+    ci += 1
+  end
+
+  # Valid boundary values must still parse cleanly.
+  ok_bounds = "@[opaque(bits: 65535)]\nextern \"C\" def f(x: I32) -> I32\n@[max_branch_bits(65535)]\n@[max_residual_bits(65535)]\ndef g() -> Void\n  with_intent(label: \"ok\", caps: [Cap.fs_write], max_ops: 4294967295, egress_bytes_max: 4294967295, max_entropy_delta: 127.99) do |ctx|\n  end\n  with_intent(label: \"ok2\", caps: [Cap.fs_write], max_entropy_delta: -128.0) do |ctx|\n  end\nend\n"
+  p_ok = par.parse_source(ok_bounds)
+  t.assert_eq(p_ok.errors.len, 0, "#26: valid boundary values parse cleanly")
+end
+
+def test_issue27_meta_mul_non_literal_integer_scaling() -> Void
+  src = "meta Guard\n  on Event.entropy_spike(cid, delta) do |ev|\n    if (1 + 1) * ev.delta > 1.0\n      return Action.abort(\"spike\")\n    end\n    if ev.delta * (1 + 2) > 1.5\n      return Action.revoke(ev.cid, reason: \"rhs_scale\")\n    end\n    Action.allow()\n  end\n  on Event.ipc_burst(cid, jitter_ms, rate_hz) do |ev|\n    if ev.rate_hz * ev.rate_hz > 100\n      return Action.throttle(50)\n    end\n    Action.allow()\n  end\nend\n"
+  r = check_src(src, true, false)
+  t.assert_eq(r.errors.len, 0, "#27: non-literal int multiplication in meta compiles cleanly")
+  layout = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(r.hvbc_bytes.as_slice, &layout).to_u16, hvt.VerifyErr.ok.to_u16, "#27: HVBC verifies")
+
+  # (1 + 1) * 0.60 (154) = 1.20 > 1.0 -> abort
+  ev_s1 = vm.VmEventRegs.zero()
+  ev_s1.regs[0] = 1
+  ev_s1.regs[1] = 154
+  a_s1 = vm.dispatch_event(r.hvbc_bytes.as_slice, &layout, hvt.EventKind.entropy_spike, &ev_s1)
+  t.assert_eq(a_s1.kind.to_u8, hvt.ActionKind.abort.to_u8, "#27: (1+1)*0.60 > 1.0 triggers abort")
+
+  # (1 + 1) * 0.40 (102) = 0.80 <= 1.0, and 0.40 * (1 + 2) = 1.20 <= 1.5 -> allow
+  ev_s2 = vm.VmEventRegs.zero()
+  ev_s2.regs[0] = 1
+  ev_s2.regs[1] = 102
+  a_s2 = vm.dispatch_event(r.hvbc_bytes.as_slice, &layout, hvt.EventKind.entropy_spike, &ev_s2)
+  t.assert_eq(a_s2.kind.to_u8, hvt.ActionKind.allow.to_u8, "#27: (1+1)*0.40 <= 1.0 and 0.40*(1+2) <= 1.5 allows")
+
+  # ev.rate_hz = 11 -> 11 * 11 = 121 > 100 -> throttle(50)
+  ev_b1 = vm.VmEventRegs.zero()
+  ev_b1.regs[0] = 2
+  ev_b1.regs[2] = 11
+  a_b1 = vm.dispatch_event(r.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_b1)
+  t.assert_eq(a_b1.kind.to_u8, hvt.ActionKind.throttle.to_u8, "#27: 11 * 11 = 121 > 100 triggers throttle")
+  t.assert_eq(a_b1.param_u64, 50, "#27: throttle param is 50")
+
+  # ev.rate_hz = 10 -> 10 * 10 = 100 <= 100 -> allow
+  ev_b2 = vm.VmEventRegs.zero()
+  ev_b2.regs[0] = 2
+  ev_b2.regs[2] = 10
+  a_b2 = vm.dispatch_event(r.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_b2)
+  t.assert_eq(a_b2.kind.to_u8, hvt.ActionKind.allow.to_u8, "#27: 10 * 10 = 100 <= 100 allows")
 end

@@ -143,8 +143,6 @@ class HvbcBuilder
       si += 1
     end
 
-    prefix = b3.hash_prefix_u64(payload.as_slice)
-
     out = Array[U8].new()
     # Magic "HVBC"
     out.push(72)
@@ -157,6 +155,7 @@ class HvbcBuilder
     self.push_u32(out, @handlers.len.to_u32)
     self.push_u32(out, @insns.len.to_u32)
     self.push_u32(out, @str_bytes.len.to_u32)
+    prefix = b3.hash_header_and_payload_prefix_u64(out.as_slice, payload.as_slice)
     self.push_u64(out, prefix)
 
     pi: Usize = 0

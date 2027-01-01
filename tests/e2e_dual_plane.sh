@@ -1048,6 +1048,10 @@ try:
             tls = ctx.wrap_socket(conn, server_side=True)
             data = tls.recv(4096)
             tls.sendall(b"TLS:" + data)
+            try:
+                tls.unwrap()
+            except Exception:
+                pass
             tls.close()
         except Exception:
             conn.close()
@@ -1861,7 +1865,8 @@ def main() -> I32
 end
 EOF
 "$HVC" build /tmp/hv_e2e29/spawn_e2e.hlv -o /tmp/hv_e2e29/spawn_e2e
-HV_BROKER_KEY_FILE=/tmp/hv_e2e29/nonexistent_key HV_LEDGER_OUT=/tmp/hv_e2e29/l.hvlg /tmp/hv_e2e29/spawn_e2e | grep -q "MULTI_ARG_SPAWN_AND_SCRUB_OK"
+printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > /tmp/hv_e2e29/broker.key
+HV_BROKER_KEY_FILE=/tmp/hv_e2e29/broker.key HV_LEDGER_OUT=/tmp/hv_e2e29/l.hvlg /tmp/hv_e2e29/spawn_e2e | grep -q "MULTI_ARG_SPAWN_AND_SCRUB_OK"
 rm -rf /tmp/hv_e2e29
 echo "MULTI_ARG_SPAWN_AND_SCRUB_OK"
 

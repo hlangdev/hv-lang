@@ -188,6 +188,8 @@ class FlowChecker
   include_dirs: Array[String]
   imported_hlv: Array[ImportedHlvMod]
   hlv_aliases: Array[HlvAliasEntry]
+  imported_hln: Array[ImportedHlvMod]
+  hln_aliases: Array[HlvAliasEntry]
   summary_tainted_mode: Bool
 
   def initialize(@prog: par.HvProgram, @policy_strict: Bool, @allow_trusted_ffi: Bool)
@@ -204,6 +206,8 @@ class FlowChecker
     @include_dirs = Array[String].new()
     @imported_hlv = Array[ImportedHlvMod].new()
     @hlv_aliases = Array[HlvAliasEntry].new()
+    @imported_hln = Array[ImportedHlvMod].new()
+    @hln_aliases = Array[HlvAliasEntry].new()
     @summary_tainted_mode = false
     self.register_meta_flags(prog)
   end
@@ -263,6 +267,29 @@ class FlowChecker
     nil
   end
 
+  def find_imported_hln_by_alias(alias_p: String) -> ImportedHlvMod?
+    ai: Usize = 0
+    while ai < @hln_aliases.len
+      ae = @hln_aliases[ai]
+      if ae.owner_prog == @cur_prog and ae.alias == alias_p
+        return ae.target
+      end
+      ai += 1
+    end
+    nil
+  end
+
+  def find_imported_hln_by_file(file_path: String) -> ImportedHlvMod?
+    mi: Usize = 0
+    while mi < @imported_hln.len
+      if @imported_hln[mi].file_path == file_path
+        return @imported_hln[mi]
+      end
+      mi += 1
+    end
+    nil
+  end
+
   def find_extern(name: String) -> par.HvExternDecl?
     i: Usize = 0
     while i < @cur_prog.externs.len
@@ -283,6 +310,16 @@ class FlowChecker
             return m_opt.prog.externs[ei]
           end
           ei += 1
+        end
+      end
+      m_hln = self.find_imported_hln_by_alias(alias_p)
+      if m_hln != nil
+        ehi: Usize = 0
+        while ehi < m_hln.prog.externs.len
+          if m_hln.prog.externs[ehi].name == sym_p
+            return m_hln.prog.externs[ehi]
+          end
+          ehi += 1
         end
       end
     end
@@ -539,10 +576,14 @@ class FlowChecker
       end
       j += 1
     end
+    base = mod_path
     if has_slash and last_slash + 1 < mod_path.len
-      return mod_path.slice(last_slash + 1, mod_path.len).to_string
+      base = mod_path.slice(last_slash + 1, mod_path.len).to_string
     end
-    mod_path
+    if (self.ends_with_ci(base, ".hln") or self.ends_with_ci(base, ".hlv")) and base.len > 4
+      return base.slice(0, base.len - 4).to_string
+    end
+    base
   end
 
   def ends_with_ci(s: String, sfx: String) -> Bool
@@ -878,25 +919,36 @@ class FlowChecker
         else
           from_h_std = false
           cand = self.resolve_hln_import_ex(mod_path, &from_h_std)
-          if cand.len > 0 and !self.is_hv_own_stdlib_file(mod_path, cand) and !self.is_visited_mod(visited, cand)
-            visited.push(cand)
-            src_opt = fs.read_file(cand)
-            if src_opt != nil
-              sub_prog = par.parse_source(src_opt)
-              ei: Usize = 0
-              while ei < sub_prog.externs.len
-                ex = sub_prog.externs[ei]
-                is_builtin_panic = (from_h_std and mod_path == "std/result" and ex.c_sym == "hl_panic")
-                if !ex.has_opaque and !is_builtin_panic
-                  if @allow_trusted_ffi
-                    @res.ffi_unverified = true
-                  else
-                    self.add_err(ex.line, "imported .hln module '#{cand}' declares unannotated extern \"C\" def '#{ex.name}' without @[opaque]")
+          if cand.len > 0 and !self.is_hv_own_stdlib_file(mod_path, cand)
+            alias_hln = self.extract_import_alias(imports[ii], mod_path)
+            if !self.is_visited_mod(visited, cand)
+              visited.push(cand)
+              src_opt = fs.read_file(cand)
+              if src_opt != nil
+                sub_prog = par.parse_source(src_opt)
+                ei: Usize = 0
+                while ei < sub_prog.externs.len
+                  ex = sub_prog.externs[ei]
+                  is_builtin_panic = (from_h_std and mod_path == "std/result" and ex.c_sym == "hl_panic")
+                  if !ex.has_opaque and !is_builtin_panic
+                    if @allow_trusted_ffi
+                      @res.ffi_unverified = true
+                    else
+                      self.add_err(ex.line, "imported .hln module '#{cand}' declares unannotated extern \"C\" def '#{ex.name}' without @[opaque]")
+                    end
                   end
+                  ei += 1
                 end
-                ei += 1
+                ihln = ImportedHlvMod.new(mod_path, alias_hln, cand, sub_prog)
+                @imported_hln.push(ihln)
+                @hln_aliases.push(HlvAliasEntry.new(owner, alias_hln, ihln))
+                self.scan_hln_imports_recursive(sub_prog, sub_prog.imports, visited, depth + 1)
               end
-              self.scan_hln_imports_recursive(sub_prog, sub_prog.imports, visited, depth + 1)
+            else
+              existing_hln = self.find_imported_hln_by_file(cand)
+              if existing_hln != nil
+                @hln_aliases.push(HlvAliasEntry.new(owner, alias_hln, existing_hln))
+              end
             end
           end
         end
@@ -994,7 +1046,7 @@ class FlowChecker
   end
 
   def is_mutating_method_name(mname: String) -> Bool
-    if mname == "push" or mname == "set" or mname == "put" or mname == "insert" or mname == "append" or mname == "extend" or mname == "write" or mname == "add" or mname == "push_str" or mname == "push_bytes" or mname == "push_back" or mname == "push_front" or mname == "swap" or mname == "replace" or mname == "fill" or mname == "copy_from"
+    if mname == "push" or mname == "set" or mname == "put" or mname == "insert" or mname == "append" or mname == "extend" or mname == "write" or mname == "add" or mname == "push_str" or mname == "push_bytes" or mname == "push_back" or mname == "push_front" or mname == "swap" or mname == "replace" or mname == "fill" or mname == "copy_from" or mname == "volatile_store" or mname == "atomic_store" or mname == "atomic_xchg" or mname == "atomic_cas" or mname == "atomic_add" or mname == "atomic_sub" or mname == "atomic_and" or mname == "atomic_or" or mname == "atomic_xor"
       return true
     end
     i: Usize = 0
@@ -1261,7 +1313,7 @@ class FlowChecker
       if emit_mode
         upi: Usize = 0
         while upi < uf.params.len and upi < arg_origins.len
-          if uf.params[upi].has_origin and arg_origins[upi].to_u8 > uf.params[upi].origin.to_u8
+          if arg_origins[upi].to_u8 > uf.params[upi].origin.to_u8
             self.add_err(cs.line, "cannot implicitly narrow provenance from '~#{origin_name(arg_origins[upi])}' to '~#{origin_name(uf.params[upi].origin)}' for parameter '#{uf.params[upi].name}' of '#{uf.name}'")
           end
           upi += 1
@@ -1358,7 +1410,7 @@ class FlowChecker
           if emit_mode
             mpi: Usize = 0
             while mpi < mf.params.len and mpi < arg_origins.len
-              if mf.params[mpi].has_origin and arg_origins[mpi].to_u8 > mf.params[mpi].origin.to_u8
+              if arg_origins[mpi].to_u8 > mf.params[mpi].origin.to_u8
                 self.add_err(cs.line, "cannot implicitly narrow provenance from '~#{origin_name(arg_origins[mpi])}' to '~#{origin_name(mf.params[mpi].origin)}' for parameter '#{mf.params[mpi].name}' of method '#{mf.name}'")
               end
               mpi += 1
@@ -1520,6 +1572,9 @@ class FlowChecker
         if emit_mode and st.has_target_origin and ro.to_u8 > st.target_origin.to_u8 and !fn_decl.is_sanitizer
           self.add_err(st.line, "cannot implicitly narrow provenance from '~#{origin_name(ro)}' to '~#{origin_name(st.target_origin)}' on assignment to '#{st.target_var}'")
         end
+        if st.has_target_origin and !st.has_declassify
+          ro = hvt.origin_join(ro, st.target_origin)
+        end
         alias_tgt = st.rhs_alias_var
         if alias_tgt.len == 0 and st.rhs_call == nil and st.rhs_refs.len == 1 and !st.is_compound_assign
           src_av = self.lookup_var(env, st.rhs_refs[0])
@@ -1659,6 +1714,11 @@ class FlowChecker
         while ai < st.arms.len
           arm_states = self.clone_u16_array(pre_m)
           arm_env = self.clone_env(env)
+          bi: Usize = 0
+          while bi < st.arms[ai].bound_vars.len
+            self.set_var(arm_env, st.arms[ai].bound_vars[bi], so, branch_pc, sr)
+            bi += 1
+          end
           ao_m = hvt.Origin.trusted
           ap_m = branch_pc
           ar_m: U16 = 0
@@ -1691,6 +1751,9 @@ class FlowChecker
         if st.target_var.len > 0
           if emit_mode and st.has_target_origin and mo.to_u8 > st.target_origin.to_u8 and !fn_decl.is_sanitizer
             self.add_err(st.line, "cannot implicitly narrow provenance from '~#{origin_name(mo)}' to '~#{origin_name(st.target_origin)}' on match assignment to '#{st.target_var}'")
+          end
+          if st.has_target_origin and !st.has_declassify
+            mo = hvt.origin_join(mo, st.target_origin)
           end
           self.set_var(env, st.target_var, mo, mp, mr)
         end
@@ -2131,6 +2194,17 @@ class FlowChecker
     false
   end
 
+  def emit_scale_q8(dst: U8, src: U8) -> Void
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, src, src))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+    _ = @builder.emit(hvt.encode_rrr(hvt.HvbcOp.add, dst, dst, dst))
+  end
+
   def emit_meta_expr(kind: hvt.EventKind, e: par.MetaExpr, dst_reg: U8, next_scratch: U8) -> U8
     if e.kind == par.MetaExprKind.var_ref
       ridx = self.event_field_reg_opt(kind, e.text)
@@ -2171,24 +2245,56 @@ class FlowChecker
       if s2 >= 32
         s2 = 31
       end
+      l_is_q8 = self.is_q8_meta_expr(kind, le)
+      r_is_q8 = self.is_q8_meta_expr(kind, re)
       is_q8_cmp_or_add = (e.text == "+" or e.text == "-" or e.text == "<" or e.text == "<=" or e.text == ">" or e.text == ">=" or e.text == "==" or e.text == "!=")
+      scale_l = false
+      scale_r = false
+      if e.text == "*"
+        if !l_is_q8 and r_is_q8
+          scale_l = true
+        elsif l_is_q8 and !r_is_q8
+          scale_r = true
+        elsif !l_is_q8 and !r_is_q8
+          # Plain integer product via MUL_Q8: scale exactly one operand by 256 so ((a*b*256)>>8) == a*b.
+          if le.kind == par.MetaExprKind.int_val and re.kind != par.MetaExprKind.int_val
+            scale_l = true
+          else
+            scale_r = true
+          end
+        end
+      elsif is_q8_cmp_or_add
+        if !l_is_q8 and r_is_q8
+          scale_l = true
+        elsif l_is_q8 and !r_is_q8
+          scale_r = true
+        end
+      end
       rl: U8 = 0
-      if (e.text == "*" and le.kind == par.MetaExprKind.int_val and re.kind != par.MetaExprKind.int_val) or (is_q8_cmp_or_add and le.kind == par.MetaExprKind.int_val and self.is_q8_meta_expr(kind, re))
+      if scale_l and le.kind == par.MetaExprKind.int_val
         self.emit_load_const(s1, le.int_v * 256)
         rl = s1
       else
         rl = self.emit_meta_expr(kind, le, s1, s2)
+        if scale_l
+          self.emit_scale_q8(s1, rl)
+          rl = s1
+        end
       end
       next_after_r = s2 + 1
       if next_after_r >= 32
         next_after_r = 31
       end
       rr: U8 = 0
-      if (e.text == "*" and re.kind == par.MetaExprKind.int_val) or (is_q8_cmp_or_add and re.kind == par.MetaExprKind.int_val and self.is_q8_meta_expr(kind, le))
+      if scale_r and re.kind == par.MetaExprKind.int_val
         self.emit_load_const(s2, re.int_v * 256)
         rr = s2
       else
         rr = self.emit_meta_expr(kind, re, s2, next_after_r)
+        if scale_r
+          self.emit_scale_q8(s2, rr)
+          rr = s2
+        end
       end
       op = hvt.HvbcOp.cmp_eq
       if e.text == "+"

@@ -269,9 +269,10 @@ def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
     return hvt.VerifyErr.table_oob
   end
 
-  # Verify BLAKE3 integrity prefix over payload bytes [32..total_len).
+  # Verify BLAKE3 integrity prefix over header bytes [0..24) and payload bytes [32..total_len).
+  header24 = img.slice(0, 24)
   payload = img.slice(32, out_layout.total_len)
-  actual_prefix = b3.hash_prefix_u64(payload)
+  actual_prefix = b3.hash_header_and_payload_prefix_u64(header24, payload)
   if actual_prefix != out_layout.header.blake3_prefix
     return hvt.VerifyErr.bad_hash
   end

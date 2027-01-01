@@ -20,7 +20,7 @@ Every `HVGM` binary begins with an exact 32-byte `@[repr(C)]` header (`static_as
 - `mem_pages`: requested 4 KiB linear memory pages (`1..16`, clamped by `VmPolicy.max_mem_bytes`)
 - `entry_pc`: initial PC in `[0..code_count)`
 - `max_branch_q8`, `max_res_q8`: module Q8.8 provenance caps (clamped via `min(policy, module)`)
-- `blake3_prefix`: first 64 bits (LE) of BLAKE3 over `[32..total_len)`
+- `blake3_prefix`: first 64 bits (LE) of BLAKE3 over header `[0..24)` and payload `[32..total_len)`
 
 Before executing instruction `0`, `verify_hvgm` checks magic, version, exact image length (`total_len == img.len`, rejecting trailing unhashed bytes), BLAKE3 hash prefix, opcodes, register indices (`< 32`), jump/call target bounds, and host capability IDs in a single O(N) pass.
 
@@ -48,7 +48,7 @@ HV_SANDBOX_MODE=bench100 ./build/hv_sandbox
 
 `HV_SANDBOX_MODE=run` executes a `.hvsm` script loaded via Broker-scoped `Fs.read` inside `/tmp/hv_sandbox_scope/`, rolling back both staged Broker writes and the VM memory snapshot (`rollback_keep_trap`) if the guest traps or the Broker revokes an operation.
 
-## Explicit Limits
+## Direct `.hlv` -> `HVGM` Compilation & Explicit Limits
 
-- `HVGM` v1 executes verified bytecode assembled via `HvgmBuilder` or `assemble_hvsm`; `hvc` does not yet compile `.hlv` source directly to `HVGM` bytecode.
+- `hvc build-guest <entry.hlv> [-o <out.hvgm>] [--mem-pages <1..16>] [--max-branch-bits <N>] [--max-residual-bits <N>] [--entry <fn>] [--explain]` compiles a safe pure/integer `.hlv` subset (multi-function recursion via linear-memory stack `r31`, control flow, arithmetic/bitwise/logic, linear memory ops, `const_copy`, `taint_widen`, `get_origin`, and `host_*` calls) directly to verified `HVGM` v1 bytecode, and `hvc inspect-guest <file.hvgm>` verifies and disassembles the resulting image.
 - The Guest VM is an interpreter designed for small trusted computing base and auditable bounds/provenance enforcement, not JIT compute throughput. Keep heavy native compute in compiled `.hlv` / `@[nogc]` Target code.

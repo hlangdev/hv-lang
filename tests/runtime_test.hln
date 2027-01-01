@@ -6,12 +6,126 @@
 
 import "std/test" as t
 import "std/fs" as fs
+import "std/env" as env
+import "std/binary" as binary
+import "std/net" as net
+import "std/thread" as thread
+import "std/hv_host" as hv_host
 import "runtime/hv_types" as hvt
+import "runtime/hv_ipc" as ipc
 import "runtime/hv_verifier" as ver
 import "runtime/hv_vm" as vm
 import "runtime/hv_broker" as brk
 import "compiler/parser" as par
 import "compiler/flow" as flw
+
+@[cfg(not(windows))]
+extern "C" def c_fork() -> I32 = "fork"
+@[cfg(not(windows))]
+extern "C" def c_waitpid(pid: I32, status: Ptr[I32], opts: I32) -> I32 = "waitpid"
+@[cfg(not(windows))]
+extern "C" def c_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[U8], optlen: U32) -> I32 = "setsockopt"
+@[cfg(not(windows))]
+extern "C" def c_close_fd(fd: I32) -> I32 = "close"
+
+@[cfg(linux)]
+def posix_sol_socket() -> I32
+  1
+end
+
+@[cfg(linux)]
+def posix_so_linger() -> I32
+  13
+end
+
+@[cfg(any(macos, freebsd))]
+def posix_sol_socket() -> I32
+  0xFFFF
+end
+
+@[cfg(any(macos, freebsd))]
+def posix_so_linger() -> I32
+  0x0080
+end
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct PosixLinger
+  l_onoff: I32
+  l_linger: I32
+end
+
+@[nogc]
+def copy_cstr_to_shm(dst: Ptr[U8], src: Ptr[U8]) -> U32
+  i: Usize = 0
+  while src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  i.to_u32
+end
+
+@[nogc]
+def copy_bytes_to_shm(dst: Ptr[U8], src: Ptr[U8], len: Usize) -> Void
+  i: Usize = 0
+  while i < len
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def bytes_eq_cstr(buf: Ptr[U8], len: Usize, expected: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while i < len
+    if expected[i] == 0 or buf[i] != expected[i]
+      return false
+    end
+    i += 1
+  end
+  expected[len] == 0
+end
+
+@[nogc]
+def target_ipc_call(req: Ptr[ipc.IpcReq], resp: Ptr[ipc.IpcResp]) -> Bool
+  ipc.hv_os_ipc_lock()
+  s_rc = ipc.hv_os_target_send(bitcast[Ptr[U8]](req), sizeof[ipc.IpcReq]().to_u32)
+  r_rc = ipc.hv_os_target_recv(bitcast[Ptr[U8]](resp), sizeof[ipc.IpcResp]().to_u32)
+  ipc.hv_os_ipc_unlock()
+  s_rc == 0 and r_rc == 0
+end
+
+@[nogc]
+def target_noop_ok() -> I32
+  0
+end
+
+@[cfg(not(windows))]
+def run_dual_plane_in_child(hvbc: Slice[U8], target_fn: @[nogc] Fn() -> I32) -> I32
+  pid = c_fork()
+  if pid < 0
+    return -1
+  end
+  if pid == 0
+    rc = brk.hv_boot_and_run_with_note(hvbc.ptr, hvbc.len, hvbc.ptr, 0, target_fn)
+    ipc.hv_os_exit(rc)
+  end
+  st: I32 = 0
+  _ = c_waitpid(pid, &st, 0)
+  if (st & 0x7F) == 0
+    return (st >> 8) & 0xFF
+  end
+  128 + (st & 0x7F)
+end
+
+def compile_hvbc_from_src(src: String) -> Array[U8]
+  prog = par.parse_source(src)
+  t.assert_eq(prog.errors.len, 0, "parse errors == 0")
+  fres = flw.analyze_program(prog, true, false)
+  t.assert_eq(fres.errors.len, 0, "flow errors == 0")
+  fres.hvbc_bytes
+end
 
 def test_service_guard_hvbc_and_dca() -> Void
   src_opt = fs.read_file("examples/service_guard.hlv")
@@ -81,4 +195,860 @@ def test_cbit_for_ipc_op_mapping() -> Void
   t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.crypto_seal.to_u16), hvt.cap_bit(hvt.Cap.crypto_sign), "crypto_seal cap bit")
   t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.process_spawn.to_u16), hvt.cap_bit(hvt.Cap.process_spawn), "process_spawn cap bit")
   t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.enter_intent.to_u16), 0, "enter_intent has no single cap bit")
+end
+
+def test_issue28_broker_key_file_fail_closed() -> Void
+  prev = env.get("HV_BROKER_KEY_FILE")
+  seed = StaticArray[U8, 32].zero()
+
+  # 1. Missing HV_BROKER_KEY_FILE must fail closed (-1)
+  _ = env.set("HV_BROKER_KEY_FILE", "/tmp/hv_rt_i28_does_not_exist.key")
+  t.assert_eq(ipc.hv_os_load_broker_key(&seed[0]), -1, "missing HV_BROKER_KEY_FILE returns -1")
+
+  # 2. Corrupt HV_BROKER_KEY_FILE must fail closed (-1)
+  corrupt_path = "/tmp/hv_rt_i28_corrupt.key"
+  _ = fs.write_file(corrupt_path, "not-a-valid-key\n")
+  _ = env.set("HV_BROKER_KEY_FILE", corrupt_path)
+  t.assert_eq(ipc.hv_os_load_broker_key(&seed[0]), -1, "corrupt HV_BROKER_KEY_FILE returns -1")
+
+  # 3. Empty HV_BROKER_KEY_FILE must fail closed (-1)
+  empty_path = "/tmp/hv_rt_i28_empty.key"
+  _ = fs.write_file(empty_path, "")
+  _ = env.set("HV_BROKER_KEY_FILE", empty_path)
+  t.assert_eq(ipc.hv_os_load_broker_key(&seed[0]), -1, "empty HV_BROKER_KEY_FILE returns -1")
+
+  # 4. Valid 64-hex HV_BROKER_KEY_FILE loads deterministically
+  valid_path = "/tmp/hv_rt_i28_valid.key"
+  _ = fs.write_file(valid_path, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n")
+  _ = env.set("HV_BROKER_KEY_FILE", valid_path)
+  t.assert_eq(ipc.hv_os_load_broker_key(&seed[0]), 0, "valid HV_BROKER_KEY_FILE returns 0")
+  t.assert_eq(seed[0].to_i32, 0x00, "decoded seed[0]")
+  t.assert_eq(seed[1].to_i32, 0x01, "decoded seed[1]")
+  t.assert_eq(seed[31].to_i32, 0x1F, "decoded seed[31]")
+
+  # 5. Unset HV_BROKER_KEY_FILE falls back to CSPRNG (0)
+  _ = env.unset("HV_BROKER_KEY_FILE")
+  t.assert_eq(ipc.hv_os_load_broker_key(&seed[0]), 0, "unset HV_BROKER_KEY_FILE uses CSPRNG")
+
+  # 6. End-to-end Broker boot exits 126 when HV_BROKER_KEY_FILE is corrupt or missing
+  run_issue28_boot_check(corrupt_path)
+
+  _ = fs.c_remove_file(corrupt_path.cstr)
+  _ = fs.c_remove_file(empty_path.cstr)
+  _ = fs.c_remove_file(valid_path.cstr)
+  if prev != nil
+    _ = env.set("HV_BROKER_KEY_FILE", prev)
+  else
+    _ = env.unset("HV_BROKER_KEY_FILE")
+  end
+end
+
+@[cfg(not(windows))]
+def run_issue28_boot_check(corrupt_path: String) -> Void
+  hvbc = compile_hvbc_from_src("def main() -> I32\n  0\nend\n")
+  _ = env.set("HV_BROKER_KEY_FILE", corrupt_path)
+  rc1 = run_dual_plane_in_child(hvbc.as_slice, &target_noop_ok)
+  t.assert_eq(rc1, 126, "Broker exits 126 on corrupt HV_BROKER_KEY_FILE")
+  _ = env.set("HV_BROKER_KEY_FILE", "/tmp/hv_rt_i28_missing_boot.key")
+  rc2 = run_dual_plane_in_child(hvbc.as_slice, &target_noop_ok)
+  t.assert_eq(rc2, 126, "Broker exits 126 on missing HV_BROKER_KEY_FILE")
+  _ = env.unset("HV_BROKER_KEY_FILE")
+end
+
+@[cfg(windows)]
+def run_issue28_boot_check(corrupt_path: String) -> Void
+  _ = corrupt_path
+end
+
+def test_issue31_host_spawn_verified_no_env_race() -> Void
+  run_issue31_posix()
+end
+
+@[cfg(not(windows))]
+def run_issue31_posix() -> Void
+  prev = env.get("HV_TRUST_PUBKEY")
+  sentinel = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  _ = env.set("HV_TRUST_PUBKEY", sentinel)
+
+  script_path = "/tmp/hv_rt_i31_check.sh"
+  _ = fs.write_file(script_path, "#!/bin/sh\n[ \"$HV_TRUST_PUBKEY\" = \"$1\" ] || exit 42\nexit 0\n")
+  _ = fs.c_fs_chmod(script_path.cstr, 448)
+
+  keys = [
+    "1111111111111111111111111111111111111111111111111111111111111111",
+    "2222222222222222222222222222222222222222222222222222222222222222",
+    "3333333333333333333333333333333333333333333333333333333333333333",
+    "4444444444444444444444444444444444444444444444444444444444444444"
+  ]
+  mismatches = [0, 0, 0, 0]
+  spawn_errs = [0, 0, 0, 0]
+
+  t0 = thread.spawn(fn() -> Void do
+    k = keys[0]
+    i: I32 = 0
+    while i < 15
+      c = hv_host.HostConn.zero()
+      rc = hv_host.hv_os_host_spawn_verified(script_path.cstr, k.cstr, k.cstr, &c)
+      if rc != 0
+        spawn_errs[0] += 1
+      else
+        ex = hv_host.hv_os_host_close(&c)
+        if ex != 0
+          mismatches[0] += 1
+        end
+      end
+      i += 1
+    end
+  end)
+  t1 = thread.spawn(fn() -> Void do
+    k = keys[1]
+    i: I32 = 0
+    while i < 15
+      c = hv_host.HostConn.zero()
+      rc = hv_host.hv_os_host_spawn_verified(script_path.cstr, k.cstr, k.cstr, &c)
+      if rc != 0
+        spawn_errs[1] += 1
+      else
+        ex = hv_host.hv_os_host_close(&c)
+        if ex != 0
+          mismatches[1] += 1
+        end
+      end
+      i += 1
+    end
+  end)
+  t2 = thread.spawn(fn() -> Void do
+    k = keys[2]
+    i: I32 = 0
+    while i < 15
+      c = hv_host.HostConn.zero()
+      rc = hv_host.hv_os_host_spawn_verified(script_path.cstr, k.cstr, k.cstr, &c)
+      if rc != 0
+        spawn_errs[2] += 1
+      else
+        ex = hv_host.hv_os_host_close(&c)
+        if ex != 0
+          mismatches[2] += 1
+        end
+      end
+      i += 1
+    end
+  end)
+  t3 = thread.spawn(fn() -> Void do
+    k = keys[3]
+    i: I32 = 0
+    while i < 15
+      c = hv_host.HostConn.zero()
+      rc = hv_host.hv_os_host_spawn_verified(script_path.cstr, k.cstr, k.cstr, &c)
+      if rc != 0
+        spawn_errs[3] += 1
+      else
+        ex = hv_host.hv_os_host_close(&c)
+        if ex != 0
+          mismatches[3] += 1
+        end
+      end
+      i += 1
+    end
+  end)
+
+  _ = t0.join()
+  _ = t1.join()
+  _ = t2.join()
+  _ = t3.join()
+
+  total_err = spawn_errs[0] + spawn_errs[1] + spawn_errs[2] + spawn_errs[3]
+  total_mis = mismatches[0] + mismatches[1] + mismatches[2] + mismatches[3]
+  t.assert_eq(total_err, 0, "60 concurrent verified spawns had 0 spawn errors")
+  t.assert_eq(total_mis, 0, "60 concurrent verified spawns received exact HV_TRUST_PUBKEY")
+  after = env.get("HV_TRUST_PUBKEY") ?? ""
+  t.assert_eq(after, sentinel, "parent HV_TRUST_PUBKEY was never mutated")
+
+  _ = fs.c_remove_file(script_path.cstr)
+  if prev != nil
+    _ = env.set("HV_TRUST_PUBKEY", prev)
+  else
+    _ = env.unset("HV_TRUST_PUBKEY")
+  end
+end
+
+@[cfg(windows)]
+def run_issue31_posix() -> Void
+end
+
+@[nogc]
+def target_issue32_guard() -> I32
+  shm = ipc.hv_os_shm_ptr()
+  req = ipc.IpcReq.zero()
+  resp = ipc.IpcResp.zero()
+
+  req.op = ipc.IpcOp.enter_intent.to_u16
+  req.intent_id = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 10
+  end
+
+  # Op 1: fs_read with pc_bits_q8=1024 > max_pc_q8=256 -> revoked, DCA advances to 1
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_read.to_u16
+  req.intent_id = 1
+  req.call_site_id = 1
+  req.origin = hvt.Origin.ai_output.to_u8
+  req.pc_bits_q8 = 1024
+  req.max_pc_q8 = 256
+  req.flags = 1
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i32/a.txt")
+  if !target_ipc_call(&req, &resp)
+    return 11
+  end
+  if resp.err_code != hvt.HvErr.revoked.to_u16
+    return 12
+  end
+  if resp.dca_state != 1
+    return 13
+  end
+
+  # Op 2: env_get at call_site_id=2 -> must succeed without intent_violation / SIGKILL
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.env_get.to_u16
+  req.intent_id = 1
+  req.call_site_id = 2
+  req.origin = hvt.Origin.trusted.to_u8
+  req.pc_bits_q8 = 0
+  req.max_pc_q8 = 256
+  req.flags = 1
+  req.path_len = copy_cstr_to_shm(shm, "PATH")
+  if !target_ipc_call(&req, &resp)
+    return 14
+  end
+  if resp.err_code != hvt.HvErr.ok.to_u16
+    return 15
+  end
+  if resp.dca_state != 2
+    return 16
+  end
+
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.exit_intent.to_u16
+  req.intent_id = 1
+  req.flags = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 17
+  end
+  0
+end
+
+@[nogc]
+def target_issue32_burst() -> I32
+  shm = ipc.hv_os_shm_ptr()
+  req = ipc.IpcReq.zero()
+  resp = ipc.IpcResp.zero()
+
+  req.op = ipc.IpcOp.enter_intent.to_u16
+  req.intent_id = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 20
+  end
+
+  revoked_seen: I32 = 0
+  i: I32 = 0
+  while i < 6
+    req = ipc.IpcReq.zero()
+    req.op = ipc.IpcOp.env_get.to_u16
+    req.intent_id = 1
+    req.call_site_id = 1
+    req.origin = hvt.Origin.trusted.to_u8
+    req.path_len = copy_cstr_to_shm(shm, "PATH")
+    if !target_ipc_call(&req, &resp)
+      return 21
+    end
+    if resp.err_code == hvt.HvErr.revoked.to_u16
+      revoked_seen += 1
+    elsif resp.err_code != hvt.HvErr.ok.to_u16
+      return 22
+    end
+    i += 1
+  end
+
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.exit_intent.to_u16
+  req.intent_id = 1
+  req.flags = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 23
+  end
+  if revoked_seen == 0
+    return 24
+  end
+  0
+end
+
+def test_issue32_pre_op_guard_and_burst_ledger_and_dca() -> Void
+  run_issue32_posix()
+end
+
+@[cfg(not(windows))]
+def run_issue32_posix() -> Void
+  _ = fs.c_mkdir("/tmp/hv_rt_i32", 448)
+  _ = fs.write_file("/tmp/hv_rt_i32/a.txt", "hello")
+  ledger1 = "/tmp/hv_rt_i32/guard.hvlg"
+  ledger2 = "/tmp/hv_rt_i32/burst.hvlg"
+  _ = fs.c_remove_file(ledger1.cstr)
+  _ = fs.c_remove_file(ledger2.cstr)
+
+  src1 = "meta W32a\n  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|\n    return Action.revoke(ev.cid, reason: \"pc\")\n  end\nend\n\n@[max_branch_bits(1)]\ndef main() -> I32\n  with_intent(\n    label: \"i32_guard\",\n    caps: [Cap.fs_read, Cap.env_read],\n    mode: EffectMode.staged,\n    path_prefix: \"/tmp/hv_rt_i32\",\n    max_ops: 4,\n    auth: CausalAuth.delegated\n  ) do |ctx|\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i32/a.txt\")\n    _ = Env.get(ctx, \"PATH\")\n  end\n  0\nend\n"
+  hvbc1 = compile_hvbc_from_src(src1)
+
+  prev_lo = env.get("HV_LEDGER_OUT")
+  _ = env.set("HV_LEDGER_OUT", ledger1)
+  rc1 = run_dual_plane_in_child(hvbc1.as_slice, &target_issue32_guard)
+  t.assert_eq(rc1, 0, "pre-op guard revoke advances DCA and allows subsequent env_get")
+
+  raw1_opt = fs.read_file(ledger1)
+  t.assert(raw1_opt != nil, "guard ledger exists")
+  if raw1_opt != nil
+    raw1 = raw1_opt
+    t.assert_eq(raw1.len, 136, "guard ledger has header + 2 entries (no missing cid)")
+    if raw1.len == 136
+      sl1 = ipc.hv_os_make_slice_u8(raw1.cstr, raw1.len)
+      cid0 = binary.get_u64_le(sl1, 8)
+      dca0 = binary.get_u16_le(sl1, 8 + 20)
+      os0 = binary.get_u16_le(sl1, 8 + 22)
+      st0 = (os0 >> 8) & 0xFF
+      cid1 = binary.get_u64_le(sl1, 72)
+      par1 = binary.get_u64_le(sl1, 72 + 8)
+      dca1 = binary.get_u16_le(sl1, 72 + 20)
+      os1 = binary.get_u16_le(sl1, 72 + 22)
+      st1 = (os1 >> 8) & 0xFF
+      t.assert_eq(cid0, 2, "entry 0 cid == 2 (following enter_intent cid 1)")
+      t.assert_eq(dca0, 1, "entry 0 dca_state == 1")
+      t.assert_eq(st0, hvt.CommitStatus.revoked.to_u16, "entry 0 status == revoked")
+      t.assert_eq(cid1, 3, "entry 1 cid == 3")
+      t.assert_eq(par1, 2, "entry 1 parent_cid == 2")
+      t.assert_eq(dca1, 2, "entry 1 dca_state == 2")
+      t.assert_eq(st1, hvt.CommitStatus.committed.to_u16, "entry 1 status == committed")
+    end
+  end
+
+  src2 = "meta W32b\n  on Event.ipc_burst(cid, jitter_ms, rate_hz) do |ev|\n    return Action.revoke(ev.cid, reason: \"burst\")\n  end\nend\n\ndef main() -> I32\n  with_intent(\n    label: \"i32_burst\",\n    caps: [Cap.env_read],\n    mode: EffectMode.immediate,\n    max_ops: 10,\n    auth: CausalAuth.delegated\n  ) do |ctx|\n    i: I32 = 0\n    while i < 6\n      _ = Env.get(ctx, \"PATH\")\n      i += 1\n    end\n  end\n  0\nend\n"
+  hvbc2 = compile_hvbc_from_src(src2)
+  _ = env.set("HV_LEDGER_OUT", ledger2)
+  rc2 = run_dual_plane_in_child(hvbc2.as_slice, &target_issue32_burst)
+  t.assert_eq(rc2, 0, "ipc_burst revoke logs ledger and advances DCA cleanly")
+
+  raw2_opt = fs.read_file(ledger2)
+  t.assert(raw2_opt != nil, "burst ledger exists")
+  if raw2_opt != nil
+    raw2 = raw2_opt
+    t.assert_eq(raw2.len, 392, "burst ledger has header + all 6 entries")
+    if raw2.len == 392
+      sl2 = ipc.hv_os_make_slice_u8(raw2.cstr, raw2.len)
+      rev_entries: I32 = 0
+      k: Usize = 0
+      prev_cid: U64 = 0
+      while k < 6
+        off = 8 + k * 64
+        ek_cid = binary.get_u64_le(sl2, off)
+        ek_par = binary.get_u64_le(sl2, off + 8)
+        ek_st = (binary.get_u16_le(sl2, off + 22) >> 8) & 0xFF
+        t.assert_eq(ek_cid, (k + 2).to_u64, "burst entry cid contiguous")
+        t.assert_eq(ek_par, prev_cid, "burst entry parent_cid chained")
+        if ek_st == hvt.CommitStatus.revoked.to_u16
+          rev_entries += 1
+        end
+        prev_cid = ek_cid
+        k += 1
+      end
+      t.assert(rev_entries >= 1, "burst ledger recorded revoked entries")
+    end
+  end
+
+  if prev_lo != nil
+    _ = env.set("HV_LEDGER_OUT", prev_lo)
+  else
+    _ = env.unset("HV_LEDGER_OUT")
+  end
+  _ = fs.c_remove_file(ledger1.cstr)
+  _ = fs.c_remove_file(ledger2.cstr)
+  _ = fs.c_remove_file("/tmp/hv_rt_i32/a.txt")
+  _ = fs.c_fs_rmdir("/tmp/hv_rt_i32")
+end
+
+@[cfg(windows)]
+def run_issue32_posix() -> Void
+end
+
+def test_issue33_net_recv_error_and_tls_listen_reject() -> Void
+  reply = StaticArray[U8, 8].zero()
+  req_buf = StaticArray[U8, 64].zero()
+  # 1. tls:// and tls+insecure:// listeners must fail closed (-1), never downgrade to plaintext TCP
+  t.assert_eq(
+    ipc.hv_os_net_listen_once("tls://127.0.0.1:19872", "tls://127.0.0.1:19872", &reply[0], 0, &req_buf[0], 64),
+    -1,
+    "tls:// listener rejected"
+  )
+  t.assert_eq(
+    ipc.hv_os_net_listen_once("tls+insecure://127.0.0.1:19872", "tls+insecure://127.0.0.1:19872", &reply[0], 0, &req_buf[0], 64),
+    -1,
+    "tls+insecure:// listener rejected"
+  )
+  t.assert_eq(
+    ipc.hv_os_net_listen_once("127.0.0.1:19873", "tls://127.0.0.1:19872", &reply[0], 0, &req_buf[0], 64),
+    -2,
+    "disallowed tls:// listener returns -2 (net_denied)"
+  )
+  run_issue33_rst_posix()
+end
+
+@[cfg(not(windows))]
+def run_issue33_rst_posix() -> Void
+  # 2. Local TCP peer resets connection with SO_LINGER {1, 0} -> both dial_send and stream_read return -1
+  lh = net.c_net_tcp_listen("127.0.0.1", 0)
+  t.assert(lh >= 0, "RST test listener bound")
+  if lh < 0
+    return
+  end
+  port = net.c_net_local_port(lh)
+  srv = thread.spawn(fn() -> Void do
+    c: I32 = 0
+    while c < 2
+      ch = net.c_net_tcp_accept(lh)
+      if ch >= 0
+        ling = PosixLinger.new(1, 0)
+        _ = c_setsockopt(ch.to_i32, posix_sol_socket(), posix_so_linger(), bitcast[Ptr[U8]](&ling), sizeof[PosixLinger]().to_u32)
+        _ = c_close_fd(ch.to_i32)
+      end
+      c += 1
+    end
+    net.c_net_close(lh)
+  end)
+
+  hp = "127.0.0.1:#{port}"
+  msg = "hello"
+  out_buf = StaticArray[U8, 64].zero()
+  rc_dial = ipc.hv_os_net_dial_send(hp.cstr, hp.cstr, msg.cstr, msg.len.to_u32, &out_buf[0], 64)
+  t.assert_eq(rc_dial, -1, "hv_os_net_dial_send returns -1 on ECONNRESET")
+
+  slot = ipc.hv_os_net_dial_begin(hp.cstr, hp.cstr)
+  t.assert(slot >= 0, "hv_os_net_dial_begin connects to RST peer")
+  if slot >= 0
+    _ = ipc.hv_os_net_stream_write(slot, msg.cstr, msg.len.to_u32)
+    _ = ipc.hv_os_net_stream_finish_write(slot)
+    rc_stream = ipc.hv_os_net_stream_read(slot, &out_buf[0], 64)
+    ipc.hv_os_net_stream_close(slot)
+    t.assert_eq(rc_stream, -1, "hv_os_net_stream_read returns -1 on ECONNRESET")
+  end
+  _ = srv.join()
+end
+
+@[cfg(windows)]
+def run_issue33_rst_posix() -> Void
+end
+
+@[nogc]
+def target_issue34_staged_slashes() -> I32
+  shm = ipc.hv_os_shm_ptr()
+  req = ipc.IpcReq.zero()
+  resp = ipc.IpcResp.zero()
+
+  req.op = ipc.IpcOp.enter_intent.to_u16
+  req.intent_id = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 30
+  end
+
+  # 1. Stage write via single slash
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_write.to_u16
+  req.intent_id = 1
+  req.call_site_id = 1
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub/f.txt")
+  copy_bytes_to_shm(&shm[req.path_len.to_usize + 1], "STAGED_NEW", 10)
+  req.data_len = 10
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 31
+  end
+
+  # 2. Read via single slash -> STAGED_NEW
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_read.to_u16
+  req.intent_id = 1
+  req.call_site_id = 2
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub/f.txt")
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 32
+  end
+  if !bytes_eq_cstr(shm, resp.data_len.to_usize, "STAGED_NEW")
+    return 33
+  end
+
+  # 3. Read via double slash -> MUST ALSO return STAGED_NEW
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_read.to_u16
+  req.intent_id = 1
+  req.call_site_id = 3
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub//f.txt")
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 34
+  end
+  if !bytes_eq_cstr(shm, resp.data_len.to_usize, "STAGED_NEW")
+    return 35
+  end
+
+  # 4. Failed replacement write (entropy spike -> Action.degrade(Cap.env_read)) must preserve STAGED_NEW
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_write.to_u16
+  req.intent_id = 1
+  req.call_site_id = 4
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub///f.txt")
+  off_hi = req.path_len.to_usize + 1
+  bi: Usize = 0
+  while bi < 256
+    shm[off_hi + bi] = bi.to_u8
+    bi += 1
+  end
+  req.data_len = 256
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.cap_denied.to_u16
+    return 36
+  end
+
+  # 5. Re-read via double slash -> previously staged STAGED_NEW still intact
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_read.to_u16
+  req.intent_id = 1
+  req.call_site_id = 5
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub//f.txt")
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 37
+  end
+  if !bytes_eq_cstr(shm, resp.data_len.to_usize, "STAGED_NEW")
+    return 38
+  end
+
+  # 6. Staged delete on single slash, then read via double slash -> MUST fail (hidden)
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_delete.to_u16
+  req.intent_id = 1
+  req.call_site_id = 6
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub/f.txt")
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 39
+  end
+
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_read.to_u16
+  req.intent_id = 1
+  req.call_site_id = 7
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i34/sub//f.txt")
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.io_error.to_u16
+    return 40
+  end
+
+  # Abort exit (flags=0) so on-disk file stays clean
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.exit_intent.to_u16
+  req.intent_id = 1
+  req.flags = 0
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 41
+  end
+  0
+end
+
+def test_issue34_staged_slash_collapse_and_deferred_discard() -> Void
+  out = StaticArray[U8, 256].zero()
+  t.assert(brk.extract_rel_broker("/dir", "/dir/sub//f.txt", &out[0], 256), "extract double slash")
+  t.assert_eq(String.from_cstr(&out[0]), "sub/f.txt", "collapses internal double slash")
+  t.assert(brk.extract_rel_broker("/dir/", "/dir///sub///a//b///", &out[0], 256), "extract multi slash")
+  t.assert_eq(String.from_cstr(&out[0]), "sub/a/b", "collapses multiple slashes and trailing slashes")
+  run_issue34_posix()
+end
+
+@[cfg(not(windows))]
+def run_issue34_posix() -> Void
+  _ = fs.c_mkdir("/tmp/hv_rt_i34", 448)
+  _ = fs.c_mkdir("/tmp/hv_rt_i34/sub", 448)
+  _ = fs.write_file("/tmp/hv_rt_i34/sub/f.txt", "ON_DISK_OLD")
+
+  src = "meta W34\n  on Event.entropy_spike(cid, delta) do |ev|\n    return Action.degrade(Cap.env_read)\n  end\nend\n\ndef main() -> I32\n  with_intent(\n    label: \"i34_slashes\",\n    caps: [Cap.fs_read, Cap.fs_write, Cap.fs_delete],\n    mode: EffectMode.staged,\n    path_prefix: \"/tmp/hv_rt_i34\",\n    max_ops: 12,\n    max_entropy_delta: 2.0,\n    auth: CausalAuth.delegated\n  ) do |ctx|\n    _ = Fs.write(ctx, \"/tmp/hv_rt_i34/sub/f.txt\", \"STAGED_NEW\")\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i34/sub/f.txt\")\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i34/sub//f.txt\")\n    _ = Fs.write(ctx, \"/tmp/hv_rt_i34/sub///f.txt\", \"hi\")\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i34/sub//f.txt\")\n    _ = Fs.delete(ctx, \"/tmp/hv_rt_i34/sub/f.txt\")\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i34/sub//f.txt\")\n  end\n  0\nend\n"
+  hvbc = compile_hvbc_from_src(src)
+  rc = run_dual_plane_in_child(hvbc.as_slice, &target_issue34_staged_slashes)
+  t.assert_eq(rc, 0, "staged double-slash read/delete and deferred replacement discard")
+
+  _ = fs.c_remove_file("/tmp/hv_rt_i34/sub/f.txt")
+  _ = fs.c_fs_rmdir("/tmp/hv_rt_i34/sub")
+  _ = fs.c_fs_rmdir("/tmp/hv_rt_i34")
+end
+
+@[cfg(windows)]
+def run_issue34_posix() -> Void
+end
+
+def test_issue35_ledger_out_fail_closed_no_orphan_sig() -> Void
+  run_issue35_posix()
+end
+
+@[cfg(not(windows))]
+def run_issue35_posix() -> Void
+  hvbc = compile_hvbc_from_src("def main() -> I32\n  0\nend\n")
+  prev_lo = env.get("HV_LEDGER_OUT")
+  prev_ck = env.get("HV_LEDGER_CHECKPOINT")
+  prev_sg = env.get("HV_LEDGER_SIGN")
+
+  orphan_sig = "/tmp/hv_rt_i35_orphan.sig"
+  _ = fs.c_remove_file(orphan_sig.cstr)
+
+  # 1. Unwritable HV_LEDGER_OUT + writable HV_LEDGER_CHECKPOINT -> exit 126, no orphan .sig
+  _ = env.set("HV_LEDGER_OUT", "/tmp/hv_rt_i35_no_such_dir/audit.hvlg")
+  _ = env.set("HV_LEDGER_CHECKPOINT", orphan_sig)
+  _ = env.unset("HV_LEDGER_SIGN")
+  rc1 = run_dual_plane_in_child(hvbc.as_slice, &target_noop_ok)
+  t.assert_eq(rc1, 126, "unwritable HV_LEDGER_OUT exits 126")
+  t.assert_eq(fs.c_file_exists(orphan_sig.cstr), 0, "no orphaned .sig checkpoint created")
+
+  # 2. Writable HV_LEDGER_OUT + unwritable HV_LEDGER_CHECKPOINT -> exit 126
+  ok_ledger = "/tmp/hv_rt_i35_ok.hvlg"
+  _ = fs.c_remove_file(ok_ledger.cstr)
+  _ = env.set("HV_LEDGER_OUT", ok_ledger)
+  _ = env.set("HV_LEDGER_CHECKPOINT", "/tmp/hv_rt_i35_no_such_dir/c.sig")
+  rc2 = run_dual_plane_in_child(hvbc.as_slice, &target_noop_ok)
+  t.assert_eq(rc2, 126, "unwritable HV_LEDGER_CHECKPOINT exits 126")
+  _ = fs.c_remove_file(ok_ledger.cstr)
+
+  # 3. Unset HV_LEDGER_OUT + HV_LEDGER_CHECKPOINT set -> exit 126, no orphan .sig
+  _ = env.unset("HV_LEDGER_OUT")
+  _ = env.set("HV_LEDGER_CHECKPOINT", orphan_sig)
+  rc3 = run_dual_plane_in_child(hvbc.as_slice, &target_noop_ok)
+  t.assert_eq(rc3, 126, "HV_LEDGER_CHECKPOINT without HV_LEDGER_OUT exits 126")
+  t.assert_eq(fs.c_file_exists(orphan_sig.cstr), 0, "no orphaned .sig created without ledger")
+
+  if prev_lo != nil
+    _ = env.set("HV_LEDGER_OUT", prev_lo)
+  else
+    _ = env.unset("HV_LEDGER_OUT")
+  end
+  if prev_ck != nil
+    _ = env.set("HV_LEDGER_CHECKPOINT", prev_ck)
+  else
+    _ = env.unset("HV_LEDGER_CHECKPOINT")
+  end
+  if prev_sg != nil
+    _ = env.set("HV_LEDGER_SIGN", prev_sg)
+  else
+    _ = env.unset("HV_LEDGER_SIGN")
+  end
+end
+
+@[cfg(windows)]
+def run_issue35_posix() -> Void
+end
+
+@[nogc]
+def target_issue36_degrade() -> I32
+  shm = ipc.hv_os_shm_ptr()
+  req = ipc.IpcReq.zero()
+  resp = ipc.IpcResp.zero()
+
+  req.op = ipc.IpcOp.enter_intent.to_u16
+  req.intent_id = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 50
+  end
+
+  # Trigger Event.intent_violation via disallowed fs_write -> handler degrades Cap.fs_read
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_write.to_u16
+  req.intent_id = 1
+  req.call_site_id = 1
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i36/a.txt")
+  copy_bytes_to_shm(&shm[req.path_len.to_usize + 1], "x", 1)
+  req.data_len = 1
+  if !target_ipc_call(&req, &resp)
+    return 51
+  end
+  if resp.err_code != hvt.HvErr.intent_violation.to_u16 or resp.action_kind != hvt.ActionKind.degrade.to_u8
+    return 52
+  end
+
+  # Subsequent fs_read must now be denied (Cap.fs_read was degraded!)
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_read.to_u16
+  req.intent_id = 1
+  req.call_site_id = 1
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i36/a.txt")
+  if !target_ipc_call(&req, &resp)
+    return 53
+  end
+  if resp.err_code != hvt.HvErr.intent_violation.to_u16
+    return 54
+  end
+
+  # Non-FS violation path (ev_v2): disallowed env_get -> degrades Cap.fs_read and returns intent_violation
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.env_get.to_u16
+  req.intent_id = 1
+  req.call_site_id = 1
+  req.path_len = copy_cstr_to_shm(shm, "PATH")
+  if !target_ipc_call(&req, &resp)
+    return 55
+  end
+  if resp.err_code != hvt.HvErr.intent_violation.to_u16 or resp.action_kind != hvt.ActionKind.degrade.to_u8
+    return 56
+  end
+
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.exit_intent.to_u16
+  req.intent_id = 1
+  req.flags = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 57
+  end
+  0
+end
+
+def test_issue36_intent_violation_degrade_and_step_up_auth() -> Void
+  # Direct unit test of handle_intent_violation for Action.degrade and Action.step_up_auth
+  src_deg = "meta W36a\n  on Event.intent_violation(cid, intent_id, dca_state) do |ev|\n    return Action.degrade(Cap.fs_read)\n  end\nend\n\ndef main() -> I32\n  with_intent(\n    label: \"i36_deg\",\n    caps: [Cap.fs_read],\n    mode: EffectMode.immediate,\n    path_prefix: \"/tmp/hv_rt_i36\",\n    max_ops: 4,\n    auth: CausalAuth.delegated\n  ) do |ctx|\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i36/a.txt\")\n  end\n  0\nend\n"
+  hvbc_deg = compile_hvbc_from_src(src_deg)
+  layout_d = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(hvbc_deg.as_slice, &layout_d).to_u16, hvt.VerifyErr.ok.to_u16, "deg hvbc verifies")
+  slot_d = brk.ActiveIntent.zero()
+  slot_d.intent_id = 1
+  t.assert(brk.load_intent_desc(hvbc_deg.as_slice, &layout_d, 1, &slot_d.desc), "load deg intent")
+  fido_d = brk.BrokerFidoCred.zero()
+  resp_d = ipc.IpcResp.zero()
+  rc_d = brk.handle_intent_violation(hvbc_deg.as_slice, &layout_d, &slot_d, &fido_d, 5, hvt.cap_bit(hvt.Cap.fs_write), &resp_d)
+  t.assert_eq(rc_d, 1, "handle_intent_violation returns 1 for degrade")
+  t.assert_eq(resp_d.action_kind, hvt.ActionKind.degrade.to_u8, "degrade action_kind set")
+  t.assert_eq(resp_d.err_code, hvt.HvErr.intent_violation.to_u16, "err_code preserved as intent_violation")
+  t.assert((slot_d.degraded_caps & hvt.cap_bit(hvt.Cap.fs_read)) != 0, "Cap.fs_read added to degraded_caps")
+
+  src_step = "meta W36b\n  on Event.intent_violation(cid, intent_id, dca_state) do |ev|\n    return Action.step_up_auth(ev.cid, CausalAuth.live_human)\n  end\nend\n\ndef main() -> I32\n  with_intent(\n    label: \"i36_step\",\n    caps: [Cap.fs_read],\n    mode: EffectMode.immediate,\n    path_prefix: \"/tmp/hv_rt_i36\",\n    max_ops: 4,\n    auth: CausalAuth.delegated\n  ) do |ctx|\n    _ = Fs.read(ctx, \"/tmp/hv_rt_i36/a.txt\")\n  end\n  0\nend\n"
+  hvbc_step = compile_hvbc_from_src(src_step)
+  layout_s = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(hvbc_step.as_slice, &layout_s).to_u16, hvt.VerifyErr.ok.to_u16, "step hvbc verifies")
+  slot_s = brk.ActiveIntent.zero()
+  slot_s.intent_id = 1
+  t.assert(brk.load_intent_desc(hvbc_step.as_slice, &layout_s, 1, &slot_s.desc), "load step intent")
+  fido_s = brk.BrokerFidoCred.zero()
+  fido_s.loaded = 2
+  resp_s = ipc.IpcResp.zero()
+  rc_s = brk.handle_intent_violation(hvbc_step.as_slice, &layout_s, &slot_s, &fido_s, 6, hvt.cap_bit(hvt.Cap.fs_write), &resp_s)
+  t.assert_eq(rc_s, 1, "handle_intent_violation returns 1 for step_up_auth")
+  t.assert_eq(resp_s.action_kind, hvt.ActionKind.step_up_auth.to_u8, "step_up_auth action_kind set")
+  t.assert_eq(resp_s.err_code, hvt.HvErr.intent_violation.to_u16, "step_up_auth preserves intent_violation err_code")
+
+  run_issue36_posix(hvbc_deg.as_slice)
+end
+
+@[cfg(not(windows))]
+def run_issue36_posix(hvbc_deg: Slice[U8]) -> Void
+  _ = fs.c_mkdir("/tmp/hv_rt_i36", 448)
+  _ = fs.write_file("/tmp/hv_rt_i36/a.txt", "secret")
+  rc = run_dual_plane_in_child(hvbc_deg, &target_issue36_degrade)
+  t.assert_eq(rc, 0, "dual-plane intent_violation degrade blocks subsequent fs_read")
+  _ = fs.c_remove_file("/tmp/hv_rt_i36/a.txt")
+  _ = fs.c_fs_rmdir("/tmp/hv_rt_i36")
+end
+
+@[cfg(windows)]
+def run_issue36_posix(hvbc_deg: Slice[U8]) -> Void
+  _ = hvbc_deg
+end
+
+@[nogc]
+def target_issue37_post_commit() -> I32
+  shm = ipc.hv_os_shm_ptr()
+  req = ipc.IpcReq.zero()
+  resp = ipc.IpcResp.zero()
+
+  req.op = ipc.IpcOp.enter_intent.to_u16
+  req.intent_id = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 60
+  end
+
+  # 1. Stage a.txt = "AAA"
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_write.to_u16
+  req.intent_id = 1
+  req.call_site_id = 1
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i37/a.txt")
+  copy_bytes_to_shm(&shm[req.path_len.to_usize + 1], "AAA", 3)
+  req.data_len = 3
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 61
+  end
+
+  # 2. Explicit commit_intent
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.commit_intent.to_u16
+  req.intent_id = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 62
+  end
+
+  # 3. Stage b.txt = "BBB" AFTER explicit commit
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_write.to_u16
+  req.intent_id = 1
+  req.call_site_id = 2
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i37/b.txt")
+  copy_bytes_to_shm(&shm[req.path_len.to_usize + 1], "BBB", 3)
+  req.data_len = 3
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 63
+  end
+
+  # 4. Stage delete of del_me.txt AFTER explicit commit
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_delete.to_u16
+  req.intent_id = 1
+  req.call_site_id = 3
+  req.path_len = copy_cstr_to_shm(shm, "/tmp/hv_rt_i37/del_me.txt")
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 64
+  end
+
+  # 5. Clean exit_intent (flags = 1) must promote b.txt and delete del_me.txt
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.exit_intent.to_u16
+  req.intent_id = 1
+  req.flags = 1
+  if !target_ipc_call(&req, &resp) or resp.err_code != hvt.HvErr.ok.to_u16
+    return 65
+  end
+  0
+end
+
+def test_issue37_exit_intent_preserves_post_commit_staged_ops() -> Void
+  run_issue37_posix()
+end
+
+@[cfg(not(windows))]
+def run_issue37_posix() -> Void
+  _ = fs.c_mkdir("/tmp/hv_rt_i37", 448)
+  _ = fs.c_remove_file("/tmp/hv_rt_i37/a.txt")
+  _ = fs.c_remove_file("/tmp/hv_rt_i37/b.txt")
+  _ = fs.write_file("/tmp/hv_rt_i37/del_me.txt", "OLD")
+
+  src = "def main() -> I32\n  with_intent(\n    label: \"i37_post_commit\",\n    caps: [Cap.fs_write, Cap.fs_delete],\n    mode: EffectMode.staged,\n    path_prefix: \"/tmp/hv_rt_i37\",\n    max_ops: 8,\n    auth: CausalAuth.delegated\n  ) do |ctx|\n    _ = Fs.write(ctx, \"/tmp/hv_rt_i37/a.txt\", \"AAA\")\n    _ = Fs.write(ctx, \"/tmp/hv_rt_i37/b.txt\", \"BBB\")\n    _ = Fs.delete(ctx, \"/tmp/hv_rt_i37/del_me.txt\")\n  end\n  0\nend\n"
+  hvbc = compile_hvbc_from_src(src)
+  rc = run_dual_plane_in_child(hvbc.as_slice, &target_issue37_post_commit)
+  t.assert_eq(rc, 0, "post-commit staged write and delete execute cleanly")
+
+  a_opt = fs.read_file("/tmp/hv_rt_i37/a.txt")
+  b_opt = fs.read_file("/tmp/hv_rt_i37/b.txt")
+  t.assert_eq(a_opt ?? "", "AAA", "a.txt promoted by explicit commit")
+  t.assert_eq(b_opt ?? "", "BBB", "b.txt staged after commit promoted on clean exit_intent")
+  t.assert_eq(fs.c_file_exists("/tmp/hv_rt_i37/del_me.txt"), 0, "del_me.txt staged delete promoted on clean exit_intent")
+
+  _ = fs.c_remove_file("/tmp/hv_rt_i37/a.txt")
+  _ = fs.c_remove_file("/tmp/hv_rt_i37/b.txt")
+  _ = fs.c_remove_file("/tmp/hv_rt_i37/del_me.txt")
+  _ = fs.c_fs_rmdir("/tmp/hv_rt_i37")
+end
+
+@[cfg(windows)]
+def run_issue37_posix() -> Void
 end

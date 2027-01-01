@@ -361,6 +361,16 @@ def hash_prefix_u64(data: Slice[U8]) -> U64
 end
 
 @[nogc]
+def hash_header_and_payload_prefix_u64(header24: Slice[U8], payload: Slice[U8]) -> U64
+  h = Blake3Hasher.zero()
+  h.init_internal(blake3_iv, 0)
+  h.update(header24)
+  h.update(payload)
+  d = h.finalize()
+  binary.get_u64_le(d.as_slice, 0)
+end
+
+@[nogc]
 def keyed_hash32(key: StaticArray[U8, 32], data: Slice[U8]) -> StaticArray[U8, 32]
   kbuf = key
   kw = StaticArray[U32, 8].zero()

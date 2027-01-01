@@ -640,3 +640,110 @@ def test_guest_vm_hardening_regressions() -> Void
     t.assert_eq(iso.halt_pc_q8(), 256, "H4c: resume_bytes preserved pc_q8=256 in return reg")
   end
 end
+
+def test_vm_resume_bytes_preserves_joined_origin() -> Void
+  iso = sbx.SandboxIsolate.new(4096)
+
+  # Case 1: net_untrusted destination buffer offset in r3 with trusted path in arg0.
+  # vm_resume_bytes must propagate tag_origin(pending.joined_tag) == net_untrusted
+  # into both the written memory shadow tags and the return register tag.
+  src_untrusted_dst = join_lines([
+    ".pages 1",
+    "const p \"ok.txt\"",
+    "load_u16 r1, 0",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r11, 1",
+    "taint_widen r11, 4",
+    "load_u16 r12, 256",
+    "add r3, r12, r11",
+    "load_u16 r4, 16",
+    "host_call r0, fs_read",
+    "load_u16 r13, 257",
+    "mem_load_u8 r5, r13",
+    "halt r5"
+  ])
+  match sbx.assemble_hvsm(src_untrusted_dst)
+  when .err(m1)
+    t.assert(false, "asm untrusted dst: #{m1}")
+  when .ok(img1)
+    pol1 = sbx.default_policy()
+    pol1.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+    _ = iso.load(img1.as_slice, pol1)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "case 1 yields host_call")
+    t.assert_eq(iso.pending_origin().to_u8, hvt.Origin.net_untrusted.to_u8, "case 1 pending_origin is net_untrusted")
+    t.assert(iso.resume_str("X", hvt.Origin.trusted, 0), "case 1 resume_str succeeds")
+    t.assert_eq(iso.read_mem_origin(257).to_u8, hvt.Origin.net_untrusted.to_u8, "case 1 mem[257] shadow preserves net_untrusted")
+    t.assert_eq(gvm.tag_origin(iso.vm.rtags[0]).to_u8, hvt.Origin.net_untrusted.to_u8, "case 1 dst_reg preserves net_untrusted")
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "case 1 halts")
+    t.assert_eq(iso.halt_value(), 88, "case 1 loaded 'X'")
+    t.assert_eq(iso.halt_origin().to_u8, hvt.Origin.net_untrusted.to_u8, "case 1 halt_origin preserves net_untrusted")
+  end
+
+  # Case 2: delegated path in arg0 with trusted destination buffer in r3/r4.
+  # vm_resume_bytes must propagate delegated origin into both mem shadow and return register.
+  src_delegated_path = join_lines([
+    ".pages 1",
+    "load_u16 r1, 0",
+    "load_u16 r2, 6",
+    "load_u16 r3, 256",
+    "load_u16 r4, 16",
+    "host_call r0, fs_read",
+    "load_u16 r13, 256",
+    "mem_load_u8 r5, r13",
+    "halt r5"
+  ])
+  match sbx.assemble_hvsm(src_delegated_path)
+  when .err(m2)
+    t.assert(false, "asm delegated path: #{m2}")
+  when .ok(img2)
+    pol2 = sbx.default_policy()
+    pol2.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+    _ = iso.load(img2.as_slice, pol2)
+    _ = iso.seed_str(0, "ok.txt", hvt.Origin.delegated, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "case 2 yields host_call")
+    t.assert_eq(iso.pending_origin().to_u8, hvt.Origin.delegated.to_u8, "case 2 pending_origin is delegated")
+    t.assert(iso.resume_str("Y", hvt.Origin.trusted, 0), "case 2 resume_str succeeds")
+    t.assert_eq(iso.read_mem_origin(256).to_u8, hvt.Origin.delegated.to_u8, "case 2 mem[256] shadow preserves delegated")
+    t.assert_eq(gvm.tag_origin(iso.vm.rtags[0]).to_u8, hvt.Origin.delegated.to_u8, "case 2 dst_reg preserves delegated")
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "case 2 halts")
+    t.assert_eq(iso.halt_value(), 89, "case 2 loaded 'Y'")
+    t.assert_eq(iso.halt_origin().to_u8, hvt.Origin.delegated.to_u8, "case 2 halt_origin preserves delegated")
+  end
+end
+
+def test_issue29_hvgm_header_tamper_rejected() -> Void
+  src = join_lines([
+    "load_u16 r1, 111",
+    "halt r1",
+    "load_u16 r1, 999",
+    "halt r1"
+  ])
+  match sbx.assemble_hvsm(src)
+  when .err(msg)
+    t.assert(false, "#29: assemble_hvsm failed: #{msg}")
+  when .ok(img)
+    lay = gvm.HvgmLayout.zero()
+    t.assert_eq(gvm.verify_hvgm(img.as_slice, &lay).to_u8, gvm.VmVerifyErr.ok.to_u8, "#29: original HVGM passes")
+
+    # Patch header [16..24): mem_pages=16, entry_pc=2, max_branch_q8=65535, max_res_q8=65535.
+    tampered = Array[U8].new()
+    i: Usize = 0
+    while i < img.len
+      tampered.push(img[i])
+      i += 1
+    end
+    tampered[16] = 16
+    tampered[17] = 0
+    tampered[18] = 2
+    tampered[19] = 0
+    tampered[20] = 0xFF
+    tampered[21] = 0xFF
+    tampered[22] = 0xFF
+    tampered[23] = 0xFF
+
+    lay2 = gvm.HvgmLayout.zero()
+    t.assert_eq(gvm.verify_hvgm(tampered.as_slice, &lay2).to_u8, gvm.VmVerifyErr.bad_hash.to_u8, "#29: tampered HVGM header rejected with bad_hash")
+  end
+end

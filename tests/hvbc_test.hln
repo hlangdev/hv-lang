@@ -12,7 +12,9 @@ import "runtime/hv_crypto" as cry
 import "runtime/hv_verifier" as ver
 import "runtime/hv_vm" as vm
 import "runtime/hv_broker" as brk
+import "std/hv_sandbox" as sbx
 import "compiler/hvbc_gen" as bcg
+import "compiler/guest_emit" as ge
 
 def test_abi_struct_sizes() -> Void
   t.assert_eq(sizeof[hvt.LedgerEntry](), 64, "LedgerEntry size")
@@ -812,4 +814,68 @@ def test_ctor_archive_pt_dynamic_and_fat_macho_regressions() -> Void
   push_u32_be(fat_empty, 0xCAFEBABE)
   push_u32_be(fat_empty, 0)
   t.assert_eq(bcg.find_obj_init_ctor_any(fat_empty.as_slice), "unverified-link-input", "empty fat Mach-O fails closed")
+end
+
+def run_guest_src_i64(src: String) -> I64
+  gr = ge.compile_guest_source(src, "main", 2, -1, -1)
+  t.assert_eq(gr.errors.len, 0, "guest source compiles cleanly")
+  iso = sbx.SandboxIsolate.new(8192)
+  pol = sbx.default_policy()
+  pol.max_mem_bytes = 8192
+  match iso.load(gr.hvgm_bytes.as_slice, pol)
+  when .err(ve)
+    t.assert(false, "guest image load failed: #{sbx.verify_err_name(ve)}")
+    return -999999
+  when .ok(_)
+    st = iso.step()
+    t.assert_eq(st.to_u8, sbx.VmStatus.halted.to_u8, "guest program halts cleanly")
+    return iso.halt_value()
+  end
+end
+
+def test_issue23_guest_self_referencing_assignments() -> Void
+  v1 = run_guest_src_i64("def main() -> I64\n  x = 5\n  x = (x + 1) * x\n  x\nend\n")
+  t.assert_eq(v1, 30, "#23: x = (x + 1) * x with x=5 evaluates to 30 (not 36)")
+
+  v2 = run_guest_src_i64("def main() -> I64\n  x = 1\n  x = (x == 0) or (x == 1)\n  x\nend\n")
+  t.assert_eq(v2, 1, "#23: x = (x == 0) or (x == 1) with x=1 evaluates to 1 (not 0)")
+
+  v3 = run_guest_src_i64("def main() -> I64\n  x = 3\n  x = (x > 0) and (x * x == 9)\n  x\nend\n")
+  t.assert_eq(v3, 1, "#23: x = (x > 0) and (x * x == 9) with x=3 evaluates to 1")
+
+  v4 = run_guest_src_i64("def main() -> I64\n  x = 10\n  x = x - (x / 2)\n  x\nend\n")
+  t.assert_eq(v4, 5, "#23: x = x - (x / 2) with x=10 evaluates to 5")
+end
+
+def test_issue29_hvbc_header_tamper_rejected() -> Void
+  b = bcg.HvbcBuilder.new(1)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.abort.to_u8, 0, 0))
+  pc1 = b.current_pc()
+  b.add_handler(hvt.EventKind.pre_commit, pc0, pc1)
+  img = b.finalize()
+
+  lay = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img.as_slice, &lay).to_u16, hvt.VerifyErr.ok.to_u16, "#29: original HVBC passes")
+  t.assert_eq(lay.header.handler_count, 1, "#29: original handler_count is 1")
+  t.assert_eq(lay.header.insn_count, 1, "#29: original insn_count is 1")
+
+  # Repartition header [12..20): handler_count 1->0, insn_count 1->5 without changing payload [32..end).
+  tampered = Array[U8].new()
+  i: Usize = 0
+  while i < img.len
+    tampered.push(img[i])
+    i += 1
+  end
+  tampered[12] = 0
+  tampered[13] = 0
+  tampered[14] = 0
+  tampered[15] = 0
+  tampered[16] = 5
+  tampered[17] = 0
+  tampered[18] = 0
+  tampered[19] = 0
+
+  lay2 = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(tampered.as_slice, &lay2).to_u16, hvt.VerifyErr.bad_hash.to_u16, "#29: header repartitioning rejected with bad_hash")
 end

@@ -50,7 +50,7 @@ These fit inside strict HV Targets with no FFI flag required:
 
 ### Ambient Stdlib I/O, `std/rand`, or `std/ffi` Imports (no direct `extern "C"`)
 
-These packages contain no direct `extern "C"` declarations, though modules importing `std/fs`, `std/net`, `std/tls`, or `std/rand` trigger strict-policy rejection on transitive unannotated stdlib `extern "C"` declarations under `hvc 0.1.2` (and direct filesystem, socket, or dynamic-library calls remain blocked by the Target kernel sandbox at runtime):
+These packages contain no direct `extern "C"` declarations, though modules importing `std/fs`, `std/net`, `std/tls`, or `std/rand` trigger strict-policy rejection on transitive unannotated stdlib `extern "C"` declarations under `hvc 0.1.3` (and direct filesystem, socket, or dynamic-library calls remain blocked by the Target kernel sandbox at runtime):
 
 - `hl_audio`, `hl_auth` (`std/rand`), `hl_cli`, `hl_datetime`, `hl_dns` (`std/net`), `hl_glob` (`std/fs`), `hl_gltf`, `hl_metrics` (`std/rand`), `hl_pg` (`std/net`, `std/tls`, `std/rand`), `hl_redis`, `hl_sqlite` (loads `libsqlite3` dynamically via `std/ffi`), `hl_web`, `hl_ws`, `hlgui` (imports `std/fs`/`std/env` in `theme_io.hln` and depends on `hlwin`/`hlgraphics`)
 

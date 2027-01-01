@@ -1,4 +1,4 @@
 name = "hv-lang"
-version = "0.1.2"
+version = "0.1.3"
 entry = "compiler/main.hln"
 opt = 2
