@@ -23,6 +23,8 @@ All contributions to **HV** (`hlangdev/hv-lang`) are submitted under the [Apache
 
 ## Pull requests
 
+All pull request commits must carry a GitHub-verified commit signature (SSH or GPG).
+
 Build and test your changes locally before opening a pull request; untested AI-generated diffs will be closed.
 
 Say what changed and which of those commands you ran. Keep the change to the files that task needs. Do not add personal names, home paths, or machine names. Email addresses are okay if you are comfortable with having them in the repo forever (otherwise use a noreply address).
