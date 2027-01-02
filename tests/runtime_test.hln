@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Integration test compiling SPEC Section 10 ServiceGuard and verifying its
 # emitted HVBC policy handlers and DCA transitions.

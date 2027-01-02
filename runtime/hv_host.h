@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2026 buntatoes
+ * Copyright (c) 2026 The H Project Contributors
  *
  * Host-Broker embeddable worker IPC API for multi-threaded and GPU hosts.
  * Spawns standalone HV worker binaries via posix_spawn (Unix) or CreateProcessA

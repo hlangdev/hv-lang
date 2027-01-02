@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Target-side Hybrid HV Security Sandbox API.
 # Wraps the @[nogc] HVGM Guest Security VM with programmatic bytecode building,

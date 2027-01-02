@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H @[nogc] BLAKE3-256 cryptographic hash for HVBC integrity,
 # Causal Ledger digests, and .note.hv source Merkle roots.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Lightweight Target-side IPC types and C-ABI runtime declarations.
 # Separating these from runtime/hv_broker.hln allows Target binaries to link

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H host API for spawning and communicating with isolated HV worker
 # binaries without calling fork() inside a multi-threaded or GPU host process.

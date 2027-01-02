@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2026 buntatoes
+ * Copyright (c) 2026 The H Project Contributors
  *
  * Minimal OS syscall shim for HV Dual-Plane Broker / Target isolation:
  * - Anonymous shared-memory SPSC payload ring + AF_UNIX SOCK_SEQPACKET IPC

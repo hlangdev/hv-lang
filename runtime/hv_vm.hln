@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Deterministic @[nogc] HVBC register VM (Q8.8 fixed-point, zero FPU, zero heap).
 

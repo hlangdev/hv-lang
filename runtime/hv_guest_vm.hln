@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # @[nogc] HV Guest Security VM (HVGM v1).
 # Runs verified 32-bit guest bytecode inside HV's kernel-sandboxed Target plane

@@ -161,7 +161,7 @@ hvc keygen [-o <keyfile>]
 
 ## License
 
-Copyright 2026 buntatoes. The compiler, runtime, standard library, and tools are licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE); see [NOTICE](NOTICE)).
+Copyright 2026 The H Project Contributors. The compiler, runtime, standard library, and tools are licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE); see [NOTICE](NOTICE)).
 
 The **HV** logo (`logo.png`) and marks are trademarks of **buntatoes** (`All rights reserved`).
 

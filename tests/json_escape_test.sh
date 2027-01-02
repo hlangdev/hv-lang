@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Regression tests for RFC 8259 JSON escaping in `hvc check --format=json`
 # and `hvc inspect-ledger --json`.
