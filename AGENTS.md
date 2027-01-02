@@ -19,9 +19,9 @@ make test    # unit tests, dual-plane e2e tests, and adversarial sandbox tests
 Run `make install` to install locally when verifying CLI changes.
 
 ## Installing HV
-- Linux / macOS / FreeBSD: `curl -fsSL https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.sh | sh`
+- Linux / macOS / FreeBSD: `curl -fsSL https://raw.githubusercontent.com/hlangdev/HV/main/scripts/install.sh | sh`
 - Homebrew: `brew tap hlangdev/hlang && brew install hv-lang`
-- Release archives: https://github.com/hlangdev/hv-lang/releases
+- Release archives: https://github.com/hlangdev/HV/releases
 
 ## Key HV Concepts
 - **Dual-plane runtime:** `hvc` splits each binary into a supervising `@[nogc]` Broker and an OS-sandboxed Target (Linux `seccomp-bpf` + Landlock, FreeBSD Capsicum, macOS Seatbelt, Windows restricted token + Job Object).

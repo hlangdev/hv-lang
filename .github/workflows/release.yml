@@ -20,7 +20,7 @@ jobs:
       - name: Install H toolchain (hlc)
         run: |
           H_VER="0.5.4"
-          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
+          curl -fsSL "https://github.com/hlangdev/H/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-linux-x86_64/bin" >> "$GITHUB_PATH"
 
@@ -75,7 +75,7 @@ jobs:
       - name: Install H toolchain (hlc)
         run: |
           H_VER="0.5.4"
-          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-aarch64.tar.gz" -o /tmp/h.tar.gz
+          curl -fsSL "https://github.com/hlangdev/H/releases/download/v${H_VER}/h-${H_VER}-linux-aarch64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-linux-aarch64/bin" >> "$GITHUB_PATH"
 
@@ -130,7 +130,7 @@ jobs:
       - name: Install H toolchain (hlc)
         run: |
           H_VER="0.5.4"
-          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
+          curl -fsSL "https://github.com/hlangdev/H/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-macos-arm64/bin" >> "$GITHUB_PATH"
 
@@ -199,7 +199,7 @@ jobs:
           run: |
             set -eu
             H_VER="0.5.4"
-            curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-freebsd-x86_64.tar.gz" -o /tmp/h.tar.gz
+            curl -fsSL "https://github.com/hlangdev/H/releases/download/v${H_VER}/h-${H_VER}-freebsd-x86_64.tar.gz" -o /tmp/h.tar.gz
             tar -xzf /tmp/h.tar.gz -C /tmp
             export PATH="/tmp/h-${H_VER}-freebsd-x86_64/bin:$PATH"
             hlc --version
@@ -270,7 +270,7 @@ jobs:
           $hVer = '0.5.4'
           $zip = Join-Path $env:TEMP "h-$hVer-windows-x86_64.zip"
           $dest = Join-Path $env:TEMP 'h-toolchain'
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hlangdev/h-lang/releases/download/v$hVer/h-$hVer-windows-x86_64.zip" -OutFile $zip
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hlangdev/H/releases/download/v$hVer/h-$hVer-windows-x86_64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           $hBin = Join-Path $dest "h-$hVer-windows-x86_64\bin"
           "$hBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append

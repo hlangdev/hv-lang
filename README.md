@@ -4,7 +4,7 @@
 
 <div align="center">
 <p>
-  <a href="https://github.com/hlangdev/hv-lang"><img src="logo.png" alt="HV" width="96" /></a>
+  <a href="https://github.com/hlangdev/HV"><img src="logo.png" alt="HV" width="96" /></a>
 </p>
 <h1><strong>The HV ("H Vigil") Programming Language</strong></h1>
 
@@ -16,7 +16,7 @@
 | [H Language](https://h-lang.dev)
 
 <p>
-  <a href="https://github.com/hlangdev/hv-lang/actions/workflows/ci.yml"><img src="https://github.com/hlangdev/hv-lang/actions/workflows/ci.yml/badge.svg" alt="CI" height="18" /></a>
+  <a href="https://github.com/hlangdev/HV/actions/workflows/ci.yml"><img src="https://github.com/hlangdev/HV/actions/workflows/ci.yml/badge.svg" alt="CI" height="18" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" height="18" /></a>
   <img alt="Views" src="https://raw.githubusercontent.com/hlangdev/.github/main/badges/views-hv-lang.svg" height="18" />
   <img alt="OS: FreeBSD" src="assets/badges/os-freebsd.svg" height="18" />
@@ -112,13 +112,13 @@ Inspect quantitative provenance flow with `hvc check --explain-flow examples/ser
 Linux (`x86_64`, `aarch64`), macOS (`arm64`), and FreeBSD (`x86_64`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hlangdev/HV/main/scripts/install.sh | sh
 ```
 
 Windows (`x86_64`) via PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/hlangdev/HV/main/scripts/install.ps1 | iex
 ```
 
 Homebrew (macOS and Linux):
@@ -129,11 +129,11 @@ brew install hlangdev/hlang/hv-lang
 
 ## Building from Source
 
-Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` with LLVM 19+ recommended) and a C11 compiler (`cc`).
+Requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` with LLVM 19+ recommended) and a C11 compiler (`cc`).
 
 ```sh
-git clone https://github.com/hlangdev/hv-lang.git
-cd hv-lang
+git clone https://github.com/hlangdev/HV.git
+cd HV
 make build
 make test
 make install

@@ -11,7 +11,7 @@ This page covers installing `hvc`, building from source, and running the CLI.
 Supported prebuilt targets are Linux (`x86_64`, `aarch64`), macOS (`arm64`), and FreeBSD (`x86_64`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hlangdev/HV/main/scripts/install.sh | sh
 ```
 
 The installer downloads the release archive, checks it against `SHA256SUMS.txt`, and installs `hvc` and its runtime files under `~/.local/bin` and `~/.local/share/hv-lang`.
@@ -27,7 +27,7 @@ brew install hlangdev/hlang/hv-lang
 Run in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/hlangdev/hv-lang/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/hlangdev/HV/main/scripts/install.ps1 | iex
 ```
 
 The PowerShell script installs to `%LOCALAPPDATA%\hv` by default and adds `%LOCALAPPDATA%\hv\bin` to your user `PATH` (pass `-NoPath` to skip that). Building executables on Windows also requires `hlc.exe` and Visual Studio Build Tools with the C++ workload.
@@ -39,8 +39,8 @@ The PowerShell script installs to `%LOCALAPPDATA%\hv` by default and adds `%LOCA
 You need the H toolchain (`hlc` with LLVM 15+; LLVM 19+ recommended) and a C11 compiler (`cc`).
 
 ```sh
-git clone https://github.com/hlangdev/hv-lang.git
-cd hv-lang
+git clone https://github.com/hlangdev/HV.git
+cd HV
 make build
 make test
 make install

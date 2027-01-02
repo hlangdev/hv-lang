@@ -1,6 +1,6 @@
 # Benchmarks
 
-These are synthetic microbenchmarks from [`hlangdev/hbench`](https://github.com/hlangdev/hbench), not full applications. Full per-benchmark tables and parity checksums live in [`BENCHMARKS.md`](https://github.com/hlangdev/hv-lang/blob/main/BENCHMARKS.md) and [`h-lang/BENCHMARKS.md`](https://github.com/hlangdev/h-lang/blob/main/BENCHMARKS.md).
+These are synthetic microbenchmarks from [`hlangdev/hbench`](https://github.com/hlangdev/hbench), not full applications. Full per-benchmark tables and parity checksums live in [`BENCHMARKS.md`](https://github.com/hlangdev/HV/blob/main/BENCHMARKS.md) and [`H/BENCHMARKS.md`](https://github.com/hlangdev/H/blob/main/BENCHMARKS.md).
 
 ## `0.0.4` 14-Language Interleaved Suite (`hvc 0.0.4`, Precompiled `libhv_runtime.a`)
 
@@ -10,7 +10,7 @@ These are synthetic microbenchmarks from [`hlangdev/hbench`](https://github.com/
 - **Parity:** `20/20` exact checksum parity across all 14 languages (`1,400` timed samples)
 - **HV build:** `hvc 0.0.4` (`hvc build`, `--policy=strict`, `--backend=llvm` linking precompiled `@[nogc]` `libhv_runtime.a`, default `-O2`), running the full `_hv_entry` boot path and Linux default-deny `seccomp-bpf` allowlist + Landlock LSM on every timed invocation.
 
-Selected rows from the 14-language run (`gcc -O3` = `1.000x`, lower is faster; full 14-language table in [`h-lang/BENCHMARKS.md`](https://github.com/hlangdev/h-lang/blob/main/BENCHMARKS.md)):
+Selected rows from the 14-language run (`gcc -O3` = `1.000x`, lower is faster; full 14-language table in [`H/BENCHMARKS.md`](https://github.com/hlangdev/H/blob/main/BENCHMARKS.md)):
 
 | Rank | Language | All 20 vs C | ST (`01`–`15`) | MT (`16`–`20`) | Median Compile | Median Size |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: |

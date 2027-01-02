@@ -2,7 +2,7 @@
 # Download, verify SHA-256, and install a prebuilt HV ("H Vigil") release archive.
 set -eu
 
-REPO="hlangdev/hv-lang"
+REPO="hlangdev/HV"
 PREFIX="${PREFIX:-$HOME/.local}"
 VERSION="${HV_VERSION:-}"
 

@@ -10,7 +10,7 @@ You may use the **HV** / **H Vigil** name in plain text to accurately describe y
 
 - Stating that a project is written in **HV**, built with `hvc`, or compatible with **HV**.
 - Referring to **HV** in tutorials, blog posts, benchmarks, security reviews, talks, and package repositories.
-- Linking to `https://h-lang.dev/hv` or `https://github.com/hlangdev/hv-lang`.
+- Linking to `https://h-lang.dev/hv` or `https://github.com/hlangdev/HV`.
 - Using unmodified **HV** marks strictly inside factual directories, package indexes, or news coverage.
 
 ## Uses Requiring Written Permission
@@ -23,6 +23,6 @@ Please ask before doing any of the following:
 
 ## Contact
 
-For permission requests or questions, open an issue at `https://github.com/hlangdev/hv-lang/issues`.
+For permission requests or questions, open an issue at `https://github.com/hlangdev/HV/issues`.
 
 This policy describes how project marks may be used and is not formal legal advice. It may be updated as the project grows.

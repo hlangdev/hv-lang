@@ -20,10 +20,10 @@ The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the 
 
 ## Project Links
 
-- [Language Specification (`SPEC.md`)](https://github.com/hlangdev/hv-lang/blob/main/SPEC.md)
-- [Benchmarks (`BENCHMARKS.md`)](https://github.com/hlangdev/hv-lang/blob/main/BENCHMARKS.md)
-- [Changelog (`CHANGELOG.md`)](https://github.com/hlangdev/hv-lang/blob/main/CHANGELOG.md)
-- [Reference Examples (`examples/`)](https://github.com/hlangdev/hv-lang/tree/main/examples)
+- [Language Specification (`SPEC.md`)](https://github.com/hlangdev/HV/blob/main/SPEC.md)
+- [Benchmarks (`BENCHMARKS.md`)](https://github.com/hlangdev/HV/blob/main/BENCHMARKS.md)
+- [Changelog (`CHANGELOG.md`)](https://github.com/hlangdev/HV/blob/main/CHANGELOG.md)
+- [Reference Examples (`examples/`)](https://github.com/hlangdev/HV/tree/main/examples)
 - [HV Overview (`h-lang.dev/hv/`)](https://h-lang.dev/hv/)
 - [Browser Playground (`h-lang.dev/playground/?lang=hv`)](https://h-lang.dev/playground/?lang=hv)
-- [H Repository](https://github.com/hlangdev/h-lang)
+- [H Repository](https://github.com/hlangdev/H)

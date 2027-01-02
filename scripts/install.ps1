@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Repo = 'hlangdev/hv-lang'
+$Repo = 'hlangdev/HV'
 $Target = 'windows-x86_64'
 
 if (-not [Environment]::Is64BitOperatingSystem) {
